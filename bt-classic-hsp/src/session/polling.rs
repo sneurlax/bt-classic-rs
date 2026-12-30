@@ -46,6 +46,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
     }
 
+    pub(crate) const fn is_audio_pending(&self) -> bool {
+        self.sco_pending || self.sco_cancelled
+    }
+
     /// Ends the audio procedure when the stack refused to start its link.
     ///
     /// Without a synchronous link there is no completion event to wait for. Any

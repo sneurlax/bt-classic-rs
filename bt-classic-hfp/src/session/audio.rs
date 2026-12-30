@@ -222,7 +222,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return Ok(());
         }
-        if !self.config.accept_sco || self.sco_handle.is_some() {
+        if !self.config.accept_sco
+            || self.sco_handle.is_some()
+            || (self.sco_cancelled && self.dlci.is_none())
+        {
             warn!(
                 "hfp",
                 "audio request rejected",

@@ -816,6 +816,13 @@ impl<
         ))]
         {
             let sco = is_sco_event(&routed.event);
+            if matches!(routed.event, Event::ScoConnectionRequest { .. })
+                && self
+                    .active_audio
+                    .is_some_and(|slot| !self.has_audio_channel(slot))
+            {
+                self.select_connected_audio();
+            }
             #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
             if routed.is_for(HFP_OWNER)
                 && (!sco || matches!(self.active_audio, Some(Slot::Hfp)))
@@ -835,6 +842,10 @@ impl<
                     &mut error,
                     hsp.handle_core_event(now, &routed.event, &mut self.mux),
                 );
+            }
+            // A profile without a service connection only waited for this event.
+            if sco {
+                self.recompute_active_audio();
             }
         }
 
@@ -881,40 +892,54 @@ impl<
         }
 
         #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
-        if let Some(hfp) = self.hfp.as_mut() {
-            hfp.flush(&mut self.mux);
-            while let Some(action) = hfp.poll_action(&mut self.mux) {
-                let owner = match &action {
-                    HfpAction::L2cap(
-                        L2capAction::SdpConnect { .. }
-                        | L2capAction::SdpSearch { .. }
-                        | L2capAction::SdpContinue { .. }
-                        | L2capAction::SdpDisconnect { .. },
-                    ) => HFP_OWNER,
-                    _ => RFCOMM_OWNER,
-                };
-                if let Err(error) = action.apply_for(owner, core, now, &mut self.pending) {
-                    hfp.action_refused(error)?;
+        {
+            let mut refused = false;
+            if let Some(hfp) = self.hfp.as_mut() {
+                hfp.flush(&mut self.mux);
+                while let Some(action) = hfp.poll_action(&mut self.mux) {
+                    let owner = match &action {
+                        HfpAction::L2cap(
+                            L2capAction::SdpConnect { .. }
+                            | L2capAction::SdpSearch { .. }
+                            | L2capAction::SdpContinue { .. }
+                            | L2capAction::SdpDisconnect { .. },
+                        ) => HFP_OWNER,
+                        _ => RFCOMM_OWNER,
+                    };
+                    if let Err(error) = action.apply_for(owner, core, now, &mut self.pending) {
+                        hfp.action_refused(error)?;
+                        refused = true;
+                    }
                 }
+            }
+            if refused {
+                self.recompute_active_audio();
             }
         }
 
         #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
-        if let Some(hsp) = self.hsp.as_mut() {
-            hsp.flush(&mut self.mux);
-            while let Some(action) = hsp.poll_action(&mut self.mux) {
-                let owner = match &action {
-                    HspAction::L2cap(
-                        L2capAction::SdpConnect { .. }
-                        | L2capAction::SdpSearch { .. }
-                        | L2capAction::SdpContinue { .. }
-                        | L2capAction::SdpDisconnect { .. },
-                    ) => HSP_OWNER,
-                    _ => RFCOMM_OWNER,
-                };
-                if let Err(error) = action.apply_for(owner, core, now, &mut self.pending) {
-                    hsp.action_refused(error)?;
+        {
+            let mut refused = false;
+            if let Some(hsp) = self.hsp.as_mut() {
+                hsp.flush(&mut self.mux);
+                while let Some(action) = hsp.poll_action(&mut self.mux) {
+                    let owner = match &action {
+                        HspAction::L2cap(
+                            L2capAction::SdpConnect { .. }
+                            | L2capAction::SdpSearch { .. }
+                            | L2capAction::SdpContinue { .. }
+                            | L2capAction::SdpDisconnect { .. },
+                        ) => HSP_OWNER,
+                        _ => RFCOMM_OWNER,
+                    };
+                    if let Err(error) = action.apply_for(owner, core, now, &mut self.pending) {
+                        hsp.action_refused(error)?;
+                        refused = true;
+                    }
                 }
+            }
+            if refused {
+                self.recompute_active_audio();
             }
         }
 
@@ -1511,17 +1536,75 @@ impl<
         feature = "hsp-hs"
     ))]
     fn recompute_active_audio(&mut self) {
-        #[allow(unused_mut)]
-        let mut active = None;
+        if self.active_audio.is_some_and(|slot| self.uses_audio(slot)) {
+            return;
+        }
+        self.active_audio = None;
         #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
-        if self.hfp.as_ref().is_some_and(|hfp| hfp.dlci().is_some()) {
-            active = Some(Slot::Hfp);
+        if self.uses_audio(Slot::Hfp) {
+            self.active_audio = Some(Slot::Hfp);
         }
         #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
-        if active.is_none() && self.hsp.as_ref().is_some_and(|hsp| hsp.dlci().is_some()) {
-            active = Some(Slot::Hsp);
+        if self.active_audio.is_none() && self.uses_audio(Slot::Hsp) {
+            self.active_audio = Some(Slot::Hsp);
         }
-        self.active_audio = active;
+    }
+
+    /// Returns whether a voice profile has a service connection, active audio,
+    /// or still has to close an audio link that was being set up when the
+    /// connection ended.
+    #[cfg(any(
+        feature = "hfp-ag",
+        feature = "hfp-hf",
+        feature = "hsp-ag",
+        feature = "hsp-hs"
+    ))]
+    fn uses_audio(&self, slot: Slot) -> bool {
+        match slot {
+            #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
+            Slot::Hfp => self.hfp.as_ref().is_some_and(|hfp| {
+                hfp.dlci().is_some() || hfp.is_audio_active() || hfp.is_audio_pending()
+            }),
+            #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
+            Slot::Hsp => self.hsp.as_ref().is_some_and(|hsp| {
+                hsp.dlci().is_some() || hsp.is_audio_active() || hsp.is_audio_pending()
+            }),
+            _ => false,
+        }
+    }
+
+    #[cfg(any(
+        feature = "hfp-ag",
+        feature = "hfp-hf",
+        feature = "hsp-ag",
+        feature = "hsp-hs"
+    ))]
+    fn has_audio_channel(&self, slot: Slot) -> bool {
+        match slot {
+            #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
+            Slot::Hfp => self.hfp.as_ref().is_some_and(|hfp| hfp.dlci().is_some()),
+            #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
+            Slot::Hsp => self.hsp.as_ref().is_some_and(|hsp| hsp.dlci().is_some()),
+            _ => false,
+        }
+    }
+
+    #[cfg(any(
+        feature = "hfp-ag",
+        feature = "hfp-hf",
+        feature = "hsp-ag",
+        feature = "hsp-hs"
+    ))]
+    fn select_connected_audio(&mut self) {
+        #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
+        if self.has_audio_channel(Slot::Hfp) {
+            self.active_audio = Some(Slot::Hfp);
+            return;
+        }
+        #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
+        if self.has_audio_channel(Slot::Hsp) {
+            self.active_audio = Some(Slot::Hsp);
+        }
     }
 }
 

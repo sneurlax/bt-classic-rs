@@ -1892,3 +1892,39 @@ fn narrowband_hands_free_opens_the_audio_itself() {
     assert!(harness.hands_free.is_audio_active());
     assert_eq!(harness.hands_free.codec(), AudioCodec::Cvsd);
 }
+
+/// A controller may stop taking audio, for example because it does not report
+/// completed packets. Its clock may also be slower than the clock of the host,
+/// which fills the queues in a long call. Both cost packets, not the call.
+#[test]
+fn a_controller_that_takes_no_audio_does_not_end_the_call() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let start = harness.pair.now;
+    harness.agent.start_audio(start).unwrap();
+    harness.wait_for_audio();
+    let sco = harness.sco_handle;
+    let mut pending = PendingActions::new();
+    let mut buffer = [0; 256];
+    let mut sent = [0_u16; 2];
+    for ms in 0..1_000 {
+        let now = harness.pair.now.wrapping_add(Duration::from_millis(ms));
+        let resumed = usize::from(ms >= 500);
+        let _ = harness.agent.write_pcm(&[0; 60]);
+        harness.agent.handle_timeout(now);
+        drive(&mut harness.agent, &mut harness.pair.a, now, &mut pending).unwrap();
+        while harness.pair.a.poll_sco(&mut buffer).is_some() {
+            sent[resumed] += 1;
+        }
+        if resumed == 1 {
+            let outstanding = harness.pair.a.outstanding_sco_packets();
+            harness
+                .pair
+                .ca
+                .completed_packets(&mut harness.pair.a, now, sco, outstanding);
+        }
+        while harness.pair.a.poll_event().is_some() {}
+    }
+    assert!(pending.sco.dropped_sends() > 50, "{pending:?}");
+    assert!(sent[1] > 60, "{sent:?} packets");
+}

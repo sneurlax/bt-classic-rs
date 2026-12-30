@@ -415,7 +415,7 @@ impl<T: Copy> ObexDiscovery<T> {
         self.inner.owns_transaction(handle)
     }
 
-    /// Abandons an active discovery and queues a channel close.
+    /// Abandons an active discovery and closes its channel, once it is open.
     pub fn abort(&mut self, handle: ConnHandle) {
         self.inner.abort(handle);
     }
@@ -505,6 +505,7 @@ mod tests {
 
     #[test]
     fn failed_discovery_releases_the_sdp_channel() {
+        use bt_classic_core::sdp::SDP_PSM;
         use bt_core::ConnHandle;
 
         let handle = ConnHandle::new(0x0001).unwrap();
@@ -520,6 +521,9 @@ mod tests {
             discovery.pop_action(),
             Some(L2capAction::SdpConnect { handle })
         );
+        let cid = ChannelId::new(0x40).unwrap();
+        discovery.on_channel_opened(handle, cid, SDP_PSM, ChannelDirection::Outbound);
+        let _ = discovery.pop_action();
         discovery.abort(handle);
         assert_eq!(
             discovery.pop_action(),

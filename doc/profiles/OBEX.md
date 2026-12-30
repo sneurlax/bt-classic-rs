@@ -68,8 +68,9 @@ impl ObexSession<...> {
   Disconnect after a timeout if the peer may only have been slow.
 - A client facade reports one `Disconnected` event for each connection it was
   asked for, whatever ends it: a refused channel, a channel that closes before
-  `CONNECT` is answered, or a lost link, also while the client still searches for
-  the service. The next connection can be started before that event is read.
+  `CONNECT` is answered, or a lost link. A search for the service that fails
+  reports `Error` instead, also when it fails because the link is lost. The next
+  connection can be started before the event is read.
 - `abort` ends the active `GET` or `PUT` of a client. Requests and responses take
   turns outside single-response mode, so the `ABORT` may have to wait for the
   response that is still due. The operation ends with `ObexEvent::Complete`.

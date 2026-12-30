@@ -869,6 +869,15 @@ impl<
         Ok(())
     }
 
+    /// Returns whether a client neither has a channel nor waits for one.
+    ///
+    /// This checks the channel and pending connect state directly instead of
+    /// relying on [`Self::state`].
+    #[must_use]
+    pub fn is_unused(&self) -> bool {
+        self.cid.is_none() && !self.is_opening() && !self.connect_requested
+    }
+
     /// Returns whether a client's channel request has no answer yet.
     fn is_opening(&self) -> bool {
         self.role == ObexRole::Client && self.cid.is_none() && self.state == ObexState::Connecting

@@ -381,11 +381,11 @@ impl<
         {
             return Err(Error::UnexpectedState);
         }
-        self.handle = Some(handle);
-        self.error = None;
         self.discovery
             .start_with(handle, self.discovery_uuid)
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        self.handle = Some(handle);
+        Ok(())
     }
 
     /// Connects to a known cover-art OBEX PSM.
@@ -397,17 +397,16 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         self.cancel_discovery();
-        self.handle = Some(handle);
-        self.error = None;
         self.transport
-            .connect_direct(&mut self.core, now, handle, psm)
+            .connect_direct(&mut self.core, now, handle, psm)?;
+        self.handle = Some(handle);
+        Ok(())
     }
 
     /// Closes the connection.
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
         self.cancel_discovery();
-        self.handle = None;
         self.transport.disconnect(&mut self.core, now)
     }
 
@@ -527,10 +526,13 @@ impl<
                 handle,
                 connection_id,
                 ..
-            } => BipClientEvent::Connected {
-                handle,
-                connection_id,
-            },
+            } => {
+                self.active = None;
+                BipClientEvent::Connected {
+                    handle,
+                    connection_id,
+                }
+            }
             ObexEvent::Response { handle, response } => BipClientEvent::Response {
                 handle,
                 object: active,
@@ -578,14 +580,13 @@ impl<
         self.now = now;
         self.transport
             .handle_core_event(&mut self.core, now, event)?;
-        if let Some(LinkEvent::Disconnected { handle, reason }) = event.link()
+        if let Some(LinkEvent::Disconnected { handle, .. }) = event.link()
             && self.handle == Some(handle)
         {
-            if self.discovery.is_active() {
-                self.discovery.reset();
-                self.core
-                    .disconnected_with_link(now, u32::from(handle.raw()), reason.into());
+            if self.discovery.is_active() && self.error.is_none() {
+                self.error = Some(Error::NotFound);
             }
+            self.discovery.reset();
             self.handle = None;
         }
         match event.l2cap() {
@@ -612,7 +613,9 @@ impl<
                     .is_err();
                 if closed_early {
                     self.discovery.reset();
-                    self.error = Some(Error::NotFound);
+                    if self.error.is_none() {
+                        self.error = Some(Error::NotFound);
+                    }
                 }
             }
             _ => {}

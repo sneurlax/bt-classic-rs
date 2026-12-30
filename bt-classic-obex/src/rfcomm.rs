@@ -682,6 +682,15 @@ impl<
         None
     }
 
+    /// Returns whether a client neither has a DLC nor waits for one.
+    ///
+    /// This checks the DLC and pending connect state directly instead of
+    /// relying on [`Self::state`].
+    #[must_use]
+    pub fn is_unused(&self) -> bool {
+        self.dlci.is_none() && !self.is_opening() && !self.connect_requested
+    }
+
     /// Returns whether a client's request for a DLC has no answer yet.
     fn is_opening(&self) -> bool {
         self.role == ObexRole::Client && self.dlci.is_none() && self.state == ObexState::Connecting

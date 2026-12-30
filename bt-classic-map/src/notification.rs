@@ -404,12 +404,11 @@ impl<
                     self.handle = Some(handle);
                 }
             }
-            Some(LinkEvent::Disconnected { handle, reason }) if self.handle == Some(handle) => {
+            Some(LinkEvent::Disconnected { handle, .. }) if self.handle == Some(handle) => {
                 if self.discovery.is_active() {
-                    self.discovery.reset();
-                    self.core
-                        .disconnected_with_link(now, u32::from(handle.raw()), reason.into());
+                    self.set_error(Error::NotFound);
                 }
+                self.discovery.reset();
                 self.handle = None;
                 self.active = false;
             }
@@ -439,6 +438,7 @@ impl<
                     .is_err() =>
                 {
                     self.discovery.reset();
+                    self.set_error(Error::NotFound);
                 }
                 _ => {}
             }
@@ -502,9 +502,7 @@ impl<
         if let Some(error) = self.error.take() {
             return Some(NotificationClientEvent::Error(error));
         }
-        let idle = !self.discovery.is_active()
-            && self.l2cap.state() == ObexState::Idle
-            && self.rfcomm.state() == ObexState::Idle;
+        let idle = !self.discovery.is_active() && self.l2cap.is_unused() && self.rfcomm.is_unused();
         let event = match self.bearer {
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.poll_event(&mut self.core)?,
             Some(Bearer::L2cap { .. }) | None => self.l2cap.poll_event(&mut self.core)?,
@@ -514,10 +512,13 @@ impl<
                 handle,
                 connection_id,
                 ..
-            } => NotificationClientEvent::Connected {
-                handle,
-                connection_id,
-            },
+            } => {
+                self.active = false;
+                NotificationClientEvent::Connected {
+                    handle,
+                    connection_id,
+                }
+            }
             ObexEvent::Response { handle, response } => NotificationClientEvent::Response {
                 handle,
                 code: response.code,

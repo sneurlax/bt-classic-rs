@@ -518,12 +518,11 @@ impl<
                     self.handle = Some(handle);
                 }
             }
-            Some(LinkEvent::Disconnected { handle, reason }) if self.handle == Some(handle) => {
+            Some(LinkEvent::Disconnected { handle, .. }) if self.handle == Some(handle) => {
                 if self.discovery.is_active() {
-                    self.discovery.reset();
-                    self.core
-                        .disconnected_with_link(now, u32::from(handle.raw()), reason.into());
+                    self.set_error(Error::NotFound);
                 }
+                self.discovery.reset();
                 self.handle = None;
                 self.folder = None;
                 self.pending_folder_step = false;
@@ -583,10 +582,8 @@ impl<
                         .is_err();
                     if closed_early {
                         self.discovery.reset();
-                        if self.state == ClientState::Discovering {
-                            self.state = ClientState::Idle;
-                            self.set_error(Error::NotFound);
-                        }
+                        self.state = ClientState::Idle;
+                        self.set_error(Error::NotFound);
                     }
                 }
                 _ => {}
@@ -680,6 +677,9 @@ impl<
                 connection_id,
                 ..
             } => {
+                self.active = None;
+                self.folder = None;
+                self.pending_folder_step = false;
                 self.state = ClientState::Connected;
                 ClientEvent::Connected {
                     handle,
@@ -963,9 +963,7 @@ impl<
 
     /// Returns whether neither a search nor a bearer is in progress.
     fn is_idle(&self) -> bool {
-        !self.discovery.is_active()
-            && self.l2cap.state() == ObexState::Idle
-            && self.rfcomm.state() == ObexState::Idle
+        !self.discovery.is_active() && self.l2cap.is_unused() && self.rfcomm.is_unused()
     }
 
     fn require_connected(&self) -> Result<(), Error> {

@@ -91,6 +91,14 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HspCore<'a, SCO_PACKET, E
         self.engine.poll_action(rfcomm)
     }
 
+    /// Takes the error of the last polled action.
+    ///
+    /// A refused synchronous setup ends the audio procedure with
+    /// [`HspEvent::Error`]. Any other error is returned.
+    pub fn action_refused(&mut self, error: bt_core::Error) -> Result<(), bt_core::Error> {
+        self.engine.action_refused(error)
+    }
+
     /// Returns the next application event.
     pub fn poll_event(&mut self) -> Option<HspEvent> {
         self.engine.poll_event()

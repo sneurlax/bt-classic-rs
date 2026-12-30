@@ -893,7 +893,9 @@ impl<
                     ) => HFP_OWNER,
                     _ => RFCOMM_OWNER,
                 };
-                action.apply_for(owner, core, now, &mut self.pending)?;
+                if let Err(error) = action.apply_for(owner, core, now, &mut self.pending) {
+                    hfp.action_refused(error)?;
+                }
             }
         }
 
@@ -910,7 +912,9 @@ impl<
                     ) => HSP_OWNER,
                     _ => RFCOMM_OWNER,
                 };
-                action.apply_for(owner, core, now, &mut self.pending)?;
+                if let Err(error) = action.apply_for(owner, core, now, &mut self.pending) {
+                    hsp.action_refused(error)?;
+                }
             }
         }
 

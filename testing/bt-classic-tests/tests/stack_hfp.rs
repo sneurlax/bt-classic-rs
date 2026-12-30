@@ -5,8 +5,9 @@ mod support;
 
 use bt_classic_core::{
     Attribute, CodingFormat, EncryptionEnabled, Event, HostConfig, L2capAction, Listening,
-    PacketStatusFlag, PsmPolicy, ScoLinkType, ScoParams, SdpConfig, SecurityRequirements,
-    SecurityState, ServiceRecord, ServiceSet, Value, sdp_services_from_records,
+    PacketStatusFlag, PendingActions, PsmPolicy, ScoLinkType, ScoParams, SdpConfig,
+    SecurityRequirements, SecurityState, ServiceRecord, ServiceSet, Value, drive,
+    sdp_services_from_records,
 };
 use bt_classic_hfp::ServerChannel;
 use bt_classic_hfp::{
@@ -1159,6 +1160,49 @@ fn hands_free_requests_audio_with_bcc() {
 }
 
 #[test]
+fn hands_free_can_ask_again_after_a_refused_bcc() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+
+    // The gateway answers the first request with ERROR.
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    while harness.hands_free.poll_action().is_some() {}
+    harness.inject_at_from_agent(b"\r\nERROR\r\n");
+    harness.drive();
+    assert!(!harness.hands_free.is_audio_active());
+
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    harness.wait_for_audio();
+}
+
+#[test]
+fn a_setup_the_stack_refuses_is_reported_and_can_be_retried() {
+    let mut config = HfpConfig::audio_gateway(channel(SERVER_CHANNEL));
+    config.sco_cvsd = ScoParams::cvsd();
+    let mut harness = Harness::with_configs(config, HfpConfig::hands_free(), AG_DATABASE);
+    harness.wait_for_slc();
+
+    // An AES-CCM link carries no SCO packet types.
+    let (now, handle) = (harness.pair.now, harness.pair.handle);
+    harness.pair.ca.encryption_change_v2(
+        &mut harness.pair.a,
+        now,
+        Status::SUCCESS,
+        handle,
+        EncryptionEnabled::OnAesCcm,
+        16,
+    );
+    let mut pending = PendingActions::new();
+    for _ in 0..2 {
+        harness.agent.start_audio(now).unwrap();
+        drive(&mut harness.agent, &mut harness.pair.a, now, &mut pending).unwrap();
+        let refused = HfpEvent::Error(bt_core::Error::InsufficientSecurity.into());
+        let mut events = core::iter::from_fn(|| harness.agent.poll_event());
+        assert!(events.any(|event| event == refused));
+    }
+}
+
+#[test]
 fn failed_wideband_setup_falls_back_to_cvsd() {
     let mut harness = Harness::wideband();
     harness.wait_for_slc();
@@ -1785,4 +1829,55 @@ fn an_unsupported_codec_offer_makes_the_hands_free_re_advertise() {
         "the Hands-Free unit must re-advertise its codecs: {:?}",
         harness.at_trace
     );
+}
+
+/// Takes every queued action and counts the synchronous setups and disconnects.
+fn sco_requests(agent: &mut HfpAudioGateway<'_>) -> (usize, usize) {
+    let mut requests = (0, 0);
+    while let Some(action) = agent.poll_action() {
+        match action {
+            HfpAction::SetupSco { .. } => requests.0 += 1,
+            HfpAction::DisconnectSco { .. } => requests.1 += 1,
+            _ => {}
+        }
+    }
+    requests
+}
+
+#[test]
+fn hanging_up_during_the_setup_closes_the_link() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let link_up = Event::ScoConnected {
+        handle: harness.sco_handle,
+        acl_handle: harness.pair.handle,
+        addr: PEER_A,
+        link_type: ScoLinkType::Sco,
+    };
+
+    // The controller reports the link after the call has ended.
+    harness
+        .agent
+        .set_call_state(now, CallState::Active)
+        .unwrap();
+    assert_eq!(sco_requests(&mut harness.agent), (1, 0));
+    harness.agent.hang_up(now).unwrap();
+    harness.agent.handle_core_event(now, &link_up).unwrap();
+    assert!(!harness.agent.is_audio_active());
+    assert_eq!(sco_requests(&mut harness.agent), (0, 1));
+
+    // A call answered in the meantime uses the link that is coming up.
+    harness
+        .agent
+        .set_call_state(now, CallState::Active)
+        .unwrap();
+    harness.agent.hang_up(now).unwrap();
+    harness
+        .agent
+        .set_call_state(now, CallState::Active)
+        .unwrap();
+    assert_eq!(sco_requests(&mut harness.agent), (1, 0));
+    harness.agent.handle_core_event(now, &link_up).unwrap();
+    assert!(harness.agent.is_audio_active());
 }

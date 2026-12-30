@@ -4,9 +4,9 @@
 mod support;
 
 use bt_classic_core::{
-    EncryptionEnabled, Event, HostConfig, L2capAction, Listening, PacketStatusFlag, PsmPolicy,
-    ScoLinkType, SdpConfig, SecurityRequirements, SecurityState, ServiceRecord, ServiceSet,
-    sdp_services_from_records,
+    EncryptionEnabled, Event, HostConfig, L2capAction, Listening, PacketStatusFlag, PendingActions,
+    PsmPolicy, ScoLinkType, ScoParams, SdpConfig, SecurityRequirements, SecurityState,
+    ServiceRecord, ServiceSet, drive, sdp_services_from_records,
 };
 use bt_classic_hsp::{
     DefaultHspHeadset, HspAction, HspAudioGateway, HspConfig, HspEvent, HspFacade, HspHeadset,
@@ -779,6 +779,75 @@ fn incoming_sco_request_is_accepted_or_rejected_by_policy() {
         headset.poll_action(),
         Some(HspAction::RejectSco { handle: acl, .. }) if acl == handle
     ));
+}
+
+#[test]
+fn a_setup_the_stack_refuses_is_reported_and_can_be_retried() {
+    let mut config = HspConfig::audio_gateway(ServerChannel::new(SERVER_CHANNEL).unwrap());
+    config.sco = ScoParams::cvsd();
+    let mut harness = Harness::with_configs(config, HspConfig::headset());
+    harness.wait_for_slc();
+
+    // An AES-CCM link carries no SCO packet types.
+    let (now, handle) = (harness.pair.now, harness.pair.handle);
+    harness.pair.ca.encryption_change_v2(
+        &mut harness.pair.a,
+        now,
+        Status::SUCCESS,
+        handle,
+        EncryptionEnabled::OnAesCcm,
+        16,
+    );
+    let mut pending = PendingActions::new();
+    for _ in 0..2 {
+        harness.agent.answer(now).unwrap();
+        drive(&mut harness.agent, &mut harness.pair.a, now, &mut pending).unwrap();
+        let refused = HspEvent::Error(bt_core::Error::InsufficientSecurity.into());
+        let mut events = core::iter::from_fn(|| harness.agent.poll_event());
+        assert!(events.any(|event| event == refused));
+    }
+}
+
+/// Takes every queued action and counts the synchronous setups and disconnects.
+fn sco_requests(agent: &mut HspAudioGateway<'_>) -> (usize, usize) {
+    let mut requests = (0, 0);
+    while let Some(action) = agent.poll_action() {
+        match action {
+            HspAction::SetupSco { .. } => requests.0 += 1,
+            HspAction::DisconnectSco { .. } => requests.1 += 1,
+            _ => {}
+        }
+    }
+    requests
+}
+
+#[test]
+fn hanging_up_during_the_setup_closes_the_link() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let link_up = Event::ScoConnected {
+        handle: harness.sco_handle,
+        acl_handle: harness.pair.handle,
+        addr: PEER_A,
+        link_type: ScoLinkType::Sco,
+    };
+
+    // The controller reports the link after the call has ended.
+    harness.agent.answer(now).unwrap();
+    assert_eq!(sco_requests(&mut harness.agent), (1, 0));
+    harness.agent.hang_up(now).unwrap();
+    harness.agent.handle_core_event(now, &link_up).unwrap();
+    assert!(!harness.agent.is_audio_active());
+    assert_eq!(sco_requests(&mut harness.agent), (0, 1));
+
+    // A call answered in the meantime uses the link that is coming up.
+    harness.agent.answer(now).unwrap();
+    harness.agent.hang_up(now).unwrap();
+    harness.agent.answer(now).unwrap();
+    assert_eq!(sco_requests(&mut harness.agent), (1, 0));
+    harness.agent.handle_core_event(now, &link_up).unwrap();
+    assert!(harness.agent.is_audio_active());
 }
 
 #[test]

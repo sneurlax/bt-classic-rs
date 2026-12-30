@@ -64,6 +64,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             tx_underrun_reported: false,
             rx_underrun_reported: false,
             sco_pending: false,
+            sco_submitted: false,
+            sco_cancelled: false,
             sco_setup_fallback: false,
             control: Deque::new(),
             events: Deque::new(),

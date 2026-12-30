@@ -13,9 +13,14 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         &'b mut self,
         rfcomm: &'b mut RfcommSession<D, T, R, E>,
     ) -> Option<HspAction<'b>> {
+        self.sco_submitted = false;
         match self.next_action_kind(rfcomm)? {
             ActionKind::Control => {
                 let action = self.control.pop_front()?;
+                self.sco_submitted = matches!(
+                    action,
+                    ControlAction::Setup { .. } | ControlAction::Accept { .. }
+                );
                 Some(match action {
                     ControlAction::Setup { handle, params } => {
                         HspAction::SetupSco { handle, params }
@@ -33,6 +38,21 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             ActionKind::Audio => self.take_audio(),
             ActionKind::Rfcomm => rfcomm.poll_action().map(HspAction::L2cap),
         }
+    }
+
+    /// Ends the audio procedure when the stack refused to start its link.
+    ///
+    /// Without a synchronous link there is no completion event to wait for. Any
+    /// other refused action returns its error to the caller.
+    pub(crate) fn action_refused(&mut self, error: bt_core::Error) -> Result<(), bt_core::Error> {
+        if !core::mem::take(&mut self.sco_submitted) {
+            return Err(error);
+        }
+        self.sco_pending = false;
+        self.sco_cancelled = false;
+        warn!("hsp", "audio setup refused by the stack");
+        self.emit(HspEvent::Error(Error::Core(error)));
+        Ok(())
     }
 
     /// Returns whether [`Self::poll_action`] would produce an action.

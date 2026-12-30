@@ -259,13 +259,23 @@ pub trait ActionSource {
 
     /// Returns the next queued action.
     fn poll_action(&mut self) -> Option<Self::Action<'_>>;
+
+    /// Takes the error of the action that [`Self::poll_action`] returned last.
+    ///
+    /// [`drive`] calls this when the stack refuses an action for good. A facade
+    /// that waits for the outcome of the action ends that procedure here and
+    /// returns `Ok(())`. The default hands the error to the caller of [`drive`].
+    fn action_refused(&mut self, error: Error) -> Result<(), Error> {
+        Err(error)
+    }
 }
 
 /// Applies every action `facade` queued, then retries deferred operations.
 ///
 /// This is the apply loop every profile wrapper otherwise writes by hand. An
 /// [`Error::WouldBlock`] action is stored in `pending` and retried on the next
-/// call. Any other error stops the loop immediately, so the remaining actions
+/// call. Any other error goes to [`ActionSource::action_refused`]. If the facade
+/// does not handle it, it stops the loop immediately, so the remaining actions
 /// stay queued for the caller's next service pass.
 pub fn drive<F: ActionSource, S: HostOps>(
     facade: &mut F,
@@ -288,8 +298,14 @@ pub fn drive_for<F: ActionSource, S: HostOps>(
     now: Instant,
     pending: &mut PendingActions,
 ) -> Result<(), Error> {
-    while let Some(action) = facade.poll_action() {
-        action.apply_for(owner, stack, now, pending)?;
+    loop {
+        let result = match facade.poll_action() {
+            Some(action) => action.apply_for(owner, stack, now, pending),
+            None => break,
+        };
+        if let Err(error) = result {
+            facade.action_refused(error)?;
+        }
     }
     pending.retry(stack, now)
 }

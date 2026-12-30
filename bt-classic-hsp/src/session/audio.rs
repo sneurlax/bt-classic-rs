@@ -11,6 +11,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return Err(Error::UnexpectedState);
         };
         if self.sco_handle.is_some() || self.sco_pending {
+            // This includes a link that was cancelled but is still coming up.
+            self.sco_cancelled = false;
             return Ok(());
         }
         self.sco_pending = true;
@@ -28,6 +30,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             if let Some(acl) = self.handle {
                 self.emit(HspEvent::AudioDisconnected { handle: acl });
             }
+        } else {
+            // HCI cannot cancel a synchronous setup. Close the link if it still
+            // comes up.
+            self.sco_cancelled = self.sco_pending;
         }
         Ok(())
     }
@@ -85,8 +91,15 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return;
         }
-        self.sco_handle = Some(handle);
         self.sco_pending = false;
+        if core::mem::take(&mut self.sco_cancelled) {
+            info!("hsp", "audio no longer wanted", u16("handle", handle.raw()));
+            if let Err(error) = self.push_control(ControlAction::Disconnect { handle }) {
+                self.emit(HspEvent::Error(error));
+            }
+            return;
+        }
+        self.sco_handle = Some(handle);
         self.next_audio = Some(self.now);
         self.tx_underrun_reported = false;
         self.rx_underrun_reported = false;
@@ -100,6 +113,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return;
         }
         self.sco_pending = false;
+        if core::mem::take(&mut self.sco_cancelled) {
+            return;
+        }
         warn!("hsp", "audio setup failed", u8("status", status.raw()));
         self.emit(HspEvent::Error(Error::Status(status)));
     }

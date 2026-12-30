@@ -92,6 +92,11 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     tx_underrun_reported: bool,
     rx_underrun_reported: bool,
     sco_pending: bool,
+    /// The last polled action asked for a synchronous link.
+    sco_submitted: bool,
+    /// The audio was stopped while its link was still being set up. The link is
+    /// closed if it comes up, unless the audio is started again first.
+    sco_cancelled: bool,
     control: Deque<ControlAction, CONTROL_ACTIONS>,
     events: Deque<HspEvent, EVENTS>,
     events_dropped: u32,

@@ -13,6 +13,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         let Some(handle) = self.handle else {
             return Err(Error::UnexpectedState);
         };
+        if core::mem::take(&mut self.sco_cancelled) {
+            // The link requested before the audio was stopped is still coming
+            // up. It carries this audio; a second setup would only wait for it.
+            self.sco_pending = true;
+            return Ok(());
+        }
         // Each call gets its own single legacy fallback, so a call that failed
         // after the fallback does not disarm it for the next one.
         self.sco_setup_fallback = false;
@@ -45,12 +51,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.sco_handle.is_some() || self.sco_pending {
             return Ok(());
         }
-        self.sco_pending = true;
-        if self.codec_negotiation_supported()
-            && let Err(error) = self.send_command(b"AT+BCC", HfPending::User)
-        {
-            self.sco_pending = false;
-            return Err(error);
+        if self.codec_negotiation_supported() {
+            // The gateway may refuse the request, or accept it and still open
+            // nothing, so its reply ends the wait. The `+BCS` or synchronous
+            // request that follows starts the audio.
+            self.send_command(b"AT+BCC", HfPending::Bcc)?;
+            self.sco_pending = true;
         }
         Ok(())
     }
@@ -155,9 +161,20 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
     }
 
-    pub(super) fn stop_audio(&mut self) -> Result<(), Error> {
+    /// Gives up audio that is not up yet.
+    ///
+    /// HCI cannot cancel a synchronous setup, so a link that still completes is
+    /// closed by [`Self::on_sco_connected`].
+    pub(super) fn cancel_audio_setup(&mut self) {
+        let offered = matches!(self.ag_await, AgAwait::Bcs(_));
         self.ag_await = AgAwait::None;
+        self.sco_cancelled |= self.sco_pending && !offered;
+        self.sco_pending = false;
+    }
+
+    pub(super) fn stop_audio(&mut self) -> Result<(), Error> {
         if let Some(handle) = self.sco_handle.take() {
+            self.ag_await = AgAwait::None;
             self.next_audio = None;
             self.sco_pending = false;
             self.push_control(ControlAction::Disconnect { handle })?;
@@ -165,7 +182,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 self.emit(HfpEvent::AudioDisconnected { handle: acl });
             }
         } else {
-            self.sco_pending = false;
+            self.cancel_audio_setup();
         }
         Ok(())
     }
@@ -220,6 +237,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
         params.link_type = link_type;
         self.sco_pending = true;
+        self.sco_cancelled = false;
         self.push_control(ControlAction::Accept { handle, params })
     }
 
@@ -234,6 +252,13 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return;
         }
         if self.addr.is_some() && self.addr != Some(addr) {
+            return;
+        }
+        if core::mem::take(&mut self.sco_cancelled) {
+            info!("hfp", "audio no longer wanted", u16("handle", handle.raw()));
+            if let Err(error) = self.push_control(ControlAction::Disconnect { handle }) {
+                self.emit(HfpEvent::Error(error));
+            }
             return;
         }
         if link_type == ScoLinkType::Sco && self.selected_codec == AudioCodec::Msbc {
@@ -266,9 +291,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return;
         }
-        // The call may have ended while the link was being set up.
-        let wanted = self.sco_pending;
-        if wanted
+        // The audio is no longer wanted, so its failure needs no fallback.
+        if core::mem::take(&mut self.sco_cancelled) {
+            return;
+        }
+        if self.sco_pending
             && (self.try_basic_setup_after_enhanced(status)
                 || self.try_narrowband_after_failure(status))
         {

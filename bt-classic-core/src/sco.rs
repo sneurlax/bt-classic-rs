@@ -680,6 +680,65 @@ impl ScoParams {
         }
     }
 
+    /// Creates basic-setup parameters for a narrowband CVSD eSCO link.
+    ///
+    /// They allow EV3 and 2-EV3 packets and 12 ms of latency, which covers all
+    /// CVSD settings that HFP defines for eSCO. Unlike [`Self::cvsd`] they work
+    /// on a link that uses AES-CCM encryption.
+    #[must_use]
+    pub const fn cvsd_basic_esco() -> Self {
+        Self {
+            link_type: ScoLinkType::Esco,
+            packet_type: Self::ESCO_PACKET_MASK,
+            voice_setting: VoiceSetting::CVSD,
+            max_latency: 12,
+            retransmission_effort: RetransmissionEffort::OptimizeLinkQuality,
+            esco: None,
+        }
+    }
+
+    /// Returns the basic voice setting matching these CVSD parameters.
+    ///
+    /// When `esco` is present the outer `voice_setting` is unused and may hold
+    /// an arbitrary value, so the sample width comes from `esco` instead.
+    const fn basic_cvsd_voice_setting(&self) -> VoiceSetting {
+        match self.esco {
+            Some(esco) if esco.input_coded_data_size <= 8 => VoiceSetting::new(0x0040),
+            Some(_) => VoiceSetting::CVSD,
+            None => self.voice_setting,
+        }
+    }
+
+    /// Returns what to ask for after a CVSD link with these parameters could not
+    /// be set up.
+    ///
+    /// The initiator tries eSCO with the safe settings S1 (EV3, 7 ms) and then
+    /// SCO before it gives up (HFP 1.6 section 5.7.1). The voice setting stays
+    /// the same.
+    #[must_use]
+    pub fn cvsd_fallback(&self) -> Option<Self> {
+        if self.link_type == ScoLinkType::Sco {
+            return None;
+        }
+        let voice_setting = self.basic_cvsd_voice_setting();
+        let safe_settings = Self {
+            // Bit 6 rules out 2-EV3.
+            packet_type: Self::ESCO_PACKET_MASK | 0x0040,
+            voice_setting,
+            max_latency: 7,
+            retransmission_effort: RetransmissionEffort::OptimizePower,
+            ..Self::cvsd_basic_esco()
+        };
+        Some(if *self == safe_settings {
+            Self {
+                voice_setting,
+                ..Self::cvsd()
+            }
+        } else {
+            safe_settings
+        })
+    }
+
     /// Creates eSCO parameters for a controller-coded narrowband CVSD link.
     ///
     /// Used when accepting an incoming eSCO request for CVSD: a basic SCO
@@ -1240,6 +1299,40 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_cvsd_link_falls_back_to_the_safe_settings_and_then_to_sco() {
+        let enhanced = ScoParams::cvsd_esco(EscoParams::cvsd(
+            8_000,
+            60,
+            10,
+            RetransmissionEffort::OptimizePower,
+        ));
+        let eight_bit_samples = ScoParams {
+            voice_setting: VoiceSetting::new(0x0040),
+            ..ScoParams::cvsd_basic_esco()
+        };
+        for first in [ScoParams::cvsd_basic_esco(), enhanced, eight_bit_samples] {
+            assert_eq!(first.validate(), Ok(()));
+            // S1: only EV3 packets, 7 ms, and at least one retransmission.
+            let safe = first.cvsd_fallback().unwrap();
+            assert_eq!(safe.validate(), Ok(()));
+            assert_eq!(safe.packet_type, 0x03c8);
+            assert_eq!(safe.max_latency, 7);
+            assert_eq!(
+                safe.retransmission_effort,
+                RetransmissionEffort::OptimizePower
+            );
+            assert_eq!(safe.voice_setting, first.voice_setting);
+            assert_eq!(safe.esco, None);
+            let sco = ScoParams {
+                voice_setting: first.voice_setting,
+                ..ScoParams::cvsd()
+            };
+            assert_eq!(safe.cvsd_fallback(), Some(sco));
+            assert_eq!(sco.cvsd_fallback(), None);
+        }
+    }
+
+    #[test]
     fn transparent_esco_offers_the_hfp_wideband_packet_types() {
         // Packet_Type bits 0-5 select types; bits 6-9 forbid them. HFP T1/T2
         // use EV3 and 2-EV3, so EV3 is selected and the 2-EV3 forbid bit stays
@@ -1614,5 +1707,31 @@ mod tests {
             rx_queued: false,
         };
         assert_eq!(state.insert(link), None);
+    }
+
+    #[test]
+    fn cvsd_fallback_ignores_unused_outer_fields_on_enhanced_params() {
+        let mut esco = EscoParams::cvsd(8_000, 60, 12, RetransmissionEffort::OptimizeLinkQuality);
+        let mut params = ScoParams::cvsd_esco(esco);
+        params.max_latency = 0;
+        params.voice_setting = VoiceSetting::new(0x0300);
+        assert_eq!(params.validate(), Ok(()));
+
+        let fallback = params.cvsd_fallback().expect("safe eSCO settings");
+        assert_eq!(fallback.validate(), Ok(()));
+        assert_eq!(fallback.voice_setting, VoiceSetting::CVSD);
+        assert_eq!(fallback.pcm_sample_octets(), 2);
+
+        // 8-bit enhanced CVSD keeps 8-bit PCM through the fallback chain.
+        esco.input_bandwidth = 8_000;
+        esco.output_bandwidth = 8_000;
+        esco.input_coded_data_size = 8;
+        esco.output_coded_data_size = 8;
+        let mut narrow = ScoParams::cvsd_esco(esco);
+        narrow.voice_setting = VoiceSetting::new(0x0300);
+        assert_eq!(narrow.validate(), Ok(()));
+        let narrow_fallback = narrow.cvsd_fallback().expect("safe eSCO settings");
+        assert_eq!(narrow_fallback.validate(), Ok(()));
+        assert_eq!(narrow_fallback.pcm_sample_octets(), 1);
     }
 }

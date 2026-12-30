@@ -67,6 +67,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         let cancelled = core::mem::take(&mut self.sco_cancelled);
         self.sco_pending = has_queued;
         self.sco_reused = false;
+        if !has_queued {
+            self.sco_fallback = None;
+        }
         if cancelled && !has_queued {
             return Ok(());
         }

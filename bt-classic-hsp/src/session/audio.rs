@@ -14,6 +14,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             // This includes a link that was cancelled but is still coming up.
             if core::mem::take(&mut self.sco_cancelled) {
                 self.sco_reused = true;
+                self.sco_fallback = self.config.sco.cvsd_fallback();
             }
             return Ok(());
         }
@@ -23,10 +24,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         })?;
         self.sco_pending = true;
         self.sco_reused = false;
+        self.sco_fallback = self.config.sco.cvsd_fallback();
         Ok(())
     }
 
     pub(super) fn stop_audio(&mut self) -> Result<(), Error> {
+        self.sco_fallback = None;
         if let Some(handle) = self.sco_handle.take() {
             self.next_audio = None;
             self.sco_pending = false;
@@ -72,16 +75,37 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             });
         }
         let mut params = self.config.sco;
-        if link_type == ScoLinkType::Esco && params.esco.is_none() {
-            // A peer may request eSCO for narrowband CVSD. Basic SCO parameters
-            // select only SCO packet types, so the accept must carry an eSCO
-            // block (Vol 4 Part E §7.1.46).
-            params = ScoParams::cvsd_esco(EscoParams::cvsd(
-                8_000,
-                60,
-                params.max_latency,
-                params.retransmission_effort,
-            ));
+        if link_type == ScoLinkType::Esco {
+            if params.esco.is_none() {
+                // Accept an incoming eSCO request with an enhanced eSCO block
+                // (Vol 4 Part E §7.1.46), keeping the configured PCM sample
+                // size.
+                let mut esco = EscoParams::cvsd(8_000, 60, 0xffff, RetransmissionEffort::DontCare);
+                if !params.voice_setting.input_sample_size_16() {
+                    esco.input_bandwidth = 8_000;
+                    esco.output_bandwidth = 8_000;
+                    esco.input_coded_data_size = 8;
+                    esco.output_coded_data_size = 8;
+                }
+                params = ScoParams {
+                    voice_setting: params.voice_setting,
+                    ..ScoParams::cvsd_esco(esco)
+                };
+            }
+            // The initiator chooses the latency and the retransmissions.
+            if let Some(esco) = params.esco.as_mut() {
+                esco.max_latency = 0xffff;
+                esco.retransmission_effort = RetransmissionEffort::DontCare;
+            }
+            params.max_latency = 0xffff;
+            params.retransmission_effort = RetransmissionEffort::DontCare;
+        }
+        if link_type == ScoLinkType::Sco && params.link_type == ScoLinkType::Esco {
+            // eSCO parameters select no SCO packet type.
+            params = ScoParams {
+                voice_setting: params.voice_setting,
+                ..ScoParams::cvsd()
+            };
         }
         params.link_type = link_type;
         for _ in 0..self.control.len() {
@@ -95,6 +119,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.sco_pending = true;
         self.sco_cancelled = false;
         self.sco_reused = false;
+        // The initiator is the one who tries again.
+        self.sco_fallback = None;
         Ok(())
     }
 
@@ -113,6 +139,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
         self.sco_pending = false;
         self.sco_reused = false;
+        self.sco_fallback = None;
         if core::mem::take(&mut self.sco_cancelled) {
             info!("hsp", "audio no longer wanted", u16("handle", handle.raw()));
             if let Err(error) = self.push_control(ControlAction::Disconnect { handle }) {
@@ -136,6 +163,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         let pending = core::mem::take(&mut self.sco_pending);
         if core::mem::take(&mut self.sco_cancelled) {
             self.sco_reused = false;
+            self.sco_fallback = None;
             return;
         }
         if core::mem::take(&mut self.sco_reused) && pending {
@@ -146,8 +174,30 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             }
             return;
         }
+        if pending && self.try_fallback(status) {
+            return;
+        }
+        self.sco_fallback = None;
         warn!("hsp", "audio setup failed", u8("status", status.raw()));
         self.emit(HspEvent::Error(Error::Status(status)));
+    }
+
+    /// Asks for the next kind of link after a setup of this side has failed.
+    fn try_fallback(&mut self, status: Status) -> bool {
+        let (Some(handle), Some(params)) = (self.handle, self.sco_fallback) else {
+            return false;
+        };
+        warn!(
+            "hsp",
+            "audio setup failed, trying the next settings",
+            u8("status", status.raw()),
+            u16("packet_type", params.packet_type)
+        );
+        self.sco_fallback = params.cvsd_fallback();
+        self.sco_pending = self
+            .push_control(ControlAction::Setup { handle, params })
+            .is_ok();
+        self.sco_pending
     }
 
     pub(super) fn on_sco_disconnected(&mut self, handle: ConnHandle, _reason: Status) {
@@ -158,6 +208,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.next_audio = None;
         self.sco_pending = false;
         self.sco_reused = false;
+        self.sco_fallback = None;
         if self.state == HspState::Audio {
             self.state = HspState::Connected;
         }

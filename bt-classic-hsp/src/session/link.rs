@@ -177,6 +177,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.sco_submitted = false;
         self.sco_cancelled = false;
         self.sco_reused = false;
+        self.sco_fallback = None;
         self.control.clear();
     }
 

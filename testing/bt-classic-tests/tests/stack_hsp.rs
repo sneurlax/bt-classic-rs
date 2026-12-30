@@ -724,8 +724,10 @@ fn incoming_sco_request_is_accepted_or_rejected_by_policy() {
     let handle = ConnHandle::new(1).unwrap();
     let now = Instant::from_micros(0);
 
+    let mut config = HspConfig::headset();
+    config.sco.voice_setting = VoiceSetting::new(0x0040);
     let mut headset: DefaultHspHeadset<'static> =
-        HspHeadset::new(HspConfig::headset(), shared_pcm::pcm_u8()).unwrap();
+        HspHeadset::new(config, shared_pcm::pcm_u8()).unwrap();
     headset
         .handle_core_event(
             now,
@@ -746,9 +748,14 @@ fn incoming_sco_request_is_accepted_or_rejected_by_policy() {
             },
         )
         .unwrap();
+    // The configured parameters ask for eSCO and cannot answer this request.
+    let expected = ScoParams {
+        voice_setting: config.sco.voice_setting,
+        ..ScoParams::cvsd()
+    };
     assert!(matches!(
         headset.poll_action(),
-        Some(HspAction::AcceptSco { handle: acl, .. }) if acl == handle
+        Some(HspAction::AcceptSco { handle: acl, params }) if acl == handle && params == expected
     ));
 
     let mut config = HspConfig::headset();
@@ -1167,4 +1174,103 @@ fn gateway_emits_one_at_line_per_rfcomm_frame() {
             "a frame carried more than one AT line: {info:?}"
         );
     }
+}
+
+/// Takes every queued action and returns the parameters of the setups.
+fn requested_links(agent: &mut HspAudioGateway<'_>) -> Vec<ScoParams> {
+    let mut links = Vec::new();
+    while let Some(action) = agent.poll_action() {
+        if let HspAction::SetupSco { params, .. } = action {
+            links.push(params);
+        }
+    }
+    links
+}
+
+#[test]
+fn a_failed_setup_goes_on_to_sco() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let status = Status::UNSUPPORTED_REMOTE_FEATURE;
+    let failed = Event::ScoConnectionFailed {
+        addr: PEER_A,
+        status,
+    };
+    let failure = HspEvent::Error(bt_classic_hsp::Error::Status(status));
+
+    // A second call starts over.
+    for _ in 0..2 {
+        harness.agent.answer(now).unwrap();
+        let mut expected = Some(ScoParams::cvsd_basic_esco());
+        while let Some(params) = expected {
+            assert_eq!(requested_links(&mut harness.agent), [params]);
+            let mut events = core::iter::from_fn(|| harness.agent.poll_event());
+            assert!(!events.any(|event| event == failure));
+            harness.agent.handle_core_event(now, &failed).unwrap();
+            expected = params.cvsd_fallback();
+        }
+        // Only the last failure reaches the application.
+        assert_eq!(requested_links(&mut harness.agent), []);
+        let mut events = core::iter::from_fn(|| harness.agent.poll_event());
+        assert!(events.any(|event| event == failure));
+    }
+}
+
+#[test]
+fn audio_works_on_an_aes_ccm_link() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let (now, handle) = (harness.pair.now, harness.pair.handle);
+    let cipher = EncryptionEnabled::OnAesCcm;
+    let pair = &mut harness.pair;
+    pair.ca
+        .encryption_change_v2(&mut pair.a, now, Status::SUCCESS, handle, cipher, 16);
+    pair.cb
+        .encryption_change_v2(&mut pair.b, now, Status::SUCCESS, handle, cipher, 16);
+
+    harness.agent.answer(now).unwrap();
+    harness.wait_for_audio();
+}
+
+#[test]
+fn incoming_esco_request_keeps_eight_bit_sample_size() {
+    let handle = ConnHandle::new(1).unwrap();
+    let now = Instant::from_micros(0);
+
+    let mut config = HspConfig::headset();
+    config.sco.voice_setting = VoiceSetting::new(0x0040);
+    let mut headset: DefaultHspHeadset<'static> =
+        HspHeadset::new(config, shared_pcm::pcm_u8()).unwrap();
+    headset
+        .handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: PEER_B,
+                role: Role::Central,
+                encryption: Default::default(),
+            },
+        )
+        .unwrap();
+    headset
+        .handle_core_event(
+            now,
+            &Event::ScoConnectionRequest {
+                addr: PEER_B,
+                link_type: ScoLinkType::Esco,
+            },
+        )
+        .unwrap();
+    let Some(HspAction::AcceptSco { params, .. }) = headset.poll_action() else {
+        panic!("expected an accept action");
+    };
+    assert_eq!(params.validate(), Ok(()));
+    assert_eq!(params.pcm_sample_octets(), 1);
+    let esco = params.esco.expect("CVSD accept carries an eSCO block");
+    assert_eq!(esco.max_latency, 0xffff);
+    assert_eq!(
+        esco.retransmission_effort,
+        bt_classic_core::RetransmissionEffort::DontCare
+    );
 }

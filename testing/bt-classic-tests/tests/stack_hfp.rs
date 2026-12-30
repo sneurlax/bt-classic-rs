@@ -4,10 +4,10 @@
 mod support;
 
 use bt_classic_core::{
-    Attribute, CodingFormat, EncryptionEnabled, Event, HostConfig, L2capAction, Listening,
-    PacketStatusFlag, PendingActions, PsmPolicy, ScoLinkType, ScoParams, SdpConfig,
-    SecurityRequirements, SecurityState, ServiceRecord, ServiceSet, Value, VoiceSetting, drive,
-    sdp_services_from_records,
+    Attribute, CodingFormat, EncryptionEnabled, EscoParams, Event, HostConfig, L2capAction,
+    Listening, PacketStatusFlag, PendingActions, PsmPolicy, RetransmissionEffort, ScoLinkType,
+    ScoParams, SdpConfig, SecurityRequirements, SecurityState, ServiceRecord, ServiceSet, Value,
+    VoiceSetting, drive, sdp_services_from_records,
 };
 use bt_classic_hfp::ServerChannel;
 use bt_classic_hfp::{
@@ -1776,8 +1776,10 @@ fn incoming_sco_request_is_accepted_or_rejected_by_policy() {
     let handle = ConnHandle::new(1).unwrap();
     let now = Instant::from_micros(0);
 
+    let mut config = HfpConfig::hands_free();
+    config.sco_cvsd.voice_setting = VoiceSetting::new(0x0040);
     let mut hands_free: DefaultHfpHandsFree<'static> =
-        HfpHandsFree::new(HfpConfig::hands_free(), shared_pcm::pcm_i16()).unwrap();
+        HfpHandsFree::new(config, shared_pcm::pcm_i16()).unwrap();
     hands_free
         .handle_core_event(
             now,
@@ -1798,9 +1800,14 @@ fn incoming_sco_request_is_accepted_or_rejected_by_policy() {
             },
         )
         .unwrap();
+    // The configured parameters ask for eSCO and cannot answer this request.
+    let expected = ScoParams {
+        voice_setting: config.sco_cvsd.voice_setting,
+        ..ScoParams::cvsd()
+    };
     assert!(matches!(
         hands_free.poll_action(),
-        Some(HfpAction::AcceptSco { handle: acl, .. }) if acl == handle
+        Some(HfpAction::AcceptSco { handle: acl, params }) if acl == handle && params == expected
     ));
 
     let mut config = HfpConfig::hands_free();
@@ -1874,6 +1881,9 @@ fn incoming_esco_request_accepts_with_cvsd_esco_parameters() {
         0,
         "the accept must select an eSCO packet type"
     );
+    // Anything narrower could turn down settings that the gateway may use.
+    assert_eq!(esco.max_latency, 0xffff);
+    assert_eq!(esco.retransmission_effort, RetransmissionEffort::DontCare);
 }
 
 #[test]
@@ -2310,6 +2320,7 @@ fn narrowband_hands_free_opens_the_audio_itself() {
     assert!(harness.hands_free.is_audio_active());
     assert_eq!(harness.hands_free.codec(), AudioCodec::Cvsd);
 }
+
 /// The hands-free unit does not hear of everything that goes wrong at the gateway,
 /// so it can ask for audio again at any time.
 fn assert_asks_for_audio_again(harness: &mut Harness) {
@@ -2473,4 +2484,233 @@ fn both_sides_can_open_the_narrowband_audio_at_once() {
         assert_eq!(opcodes, [op::ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST]);
         assert!(pending.is_empty());
     }
+}
+
+/// Takes every queued action and returns the parameters of the setups.
+fn requested_links(agent: &mut HfpAudioGateway<'_>) -> Vec<ScoParams> {
+    let mut links = Vec::new();
+    while let Some(action) = agent.poll_action() {
+        if let HfpAction::SetupSco { params, .. } = action {
+            links.push(params);
+        }
+    }
+    links
+}
+
+#[test]
+fn a_failed_narrowband_setup_goes_on_to_sco() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let status = Status::UNSUPPORTED_REMOTE_FEATURE;
+    let failed = Event::ScoConnectionFailed {
+        addr: PEER_A,
+        status,
+    };
+    let failure = HfpEvent::Error(bt_classic_hfp::Error::Status(status));
+
+    // A second call starts over.
+    for _ in 0..2 {
+        harness.agent.start_audio(now).unwrap();
+        let mut expected = Some(ScoParams::cvsd_basic_esco());
+        while let Some(params) = expected {
+            assert_eq!(requested_links(&mut harness.agent), [params]);
+            let mut events = core::iter::from_fn(|| harness.agent.poll_event());
+            assert!(!events.any(|event| event == failure));
+            harness.agent.handle_core_event(now, &failed).unwrap();
+            expected = params.cvsd_fallback();
+        }
+        // Only the last failure reaches the application.
+        assert_eq!(requested_links(&mut harness.agent), []);
+        let mut events = core::iter::from_fn(|| harness.agent.poll_event());
+        assert!(events.any(|event| event == failure));
+    }
+}
+
+#[test]
+fn a_rejected_enhanced_cvsd_setup_stays_with_cvsd() {
+    let mut config = HfpConfig::audio_gateway(channel(SERVER_CHANNEL));
+    config.sco_cvsd = ScoParams::cvsd_esco(EscoParams::cvsd(
+        8_000,
+        60,
+        12,
+        RetransmissionEffort::OptimizeLinkQuality,
+    ));
+    let mut harness = Harness::with_configs(config, HfpConfig::hands_free(), AG_DATABASE);
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+
+    harness.agent.start_audio(now).unwrap();
+    assert_eq!(requested_links(&mut harness.agent), [config.sco_cvsd]);
+    let failed = Event::ScoConnectionFailed {
+        addr: PEER_A,
+        status: Status::INVALID_HCI_COMMAND_PARAMETERS,
+    };
+    harness.agent.handle_core_event(now, &failed).unwrap();
+    // The legacy command asks for the same link.
+    assert_eq!(
+        requested_links(&mut harness.agent),
+        [ScoParams::cvsd_basic_esco()]
+    );
+}
+
+#[test]
+fn narrowband_audio_works_on_an_aes_ccm_link() {
+    for from_gateway in [true, false] {
+        let mut harness = Harness::new();
+        harness.wait_for_slc();
+        let (now, handle) = (harness.pair.now, harness.pair.handle);
+        let cipher = EncryptionEnabled::OnAesCcm;
+        let pair = &mut harness.pair;
+        pair.ca
+            .encryption_change_v2(&mut pair.a, now, Status::SUCCESS, handle, cipher, 16);
+        pair.cb
+            .encryption_change_v2(&mut pair.b, now, Status::SUCCESS, handle, cipher, 16);
+
+        if from_gateway {
+            harness.agent.start_audio(now).unwrap();
+            harness.wait_for_audio();
+        } else {
+            harness.hands_free.start_audio(now).unwrap();
+            harness.drive();
+            assert!(harness.hands_free.is_audio_active());
+        }
+    }
+}
+
+#[test]
+fn failed_wideband_setup_falls_back_to_cvsd_esco_on_an_aes_ccm_link() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let (now, handle) = (harness.pair.now, harness.pair.handle);
+    let cipher = EncryptionEnabled::OnAesCcm;
+    harness.pair.ca.encryption_change_v2(
+        &mut harness.pair.a,
+        now,
+        Status::SUCCESS,
+        handle,
+        cipher,
+        16,
+    );
+    harness.pair.cb.encryption_change_v2(
+        &mut harness.pair.b,
+        now,
+        Status::SUCCESS,
+        handle,
+        cipher,
+        16,
+    );
+    harness.pair.ca.set_status(
+        op::ENHANCED_SETUP_SYNCHRONOUS_CONNECTION,
+        Status::UNSUPPORTED_FEATURE.raw(),
+    );
+
+    harness.agent.start_audio(now).unwrap();
+    harness.wait_for_audio();
+
+    let offers: Vec<_> = harness
+        .at_lines(AtOrigin::AudioGateway)
+        .filter(|line| line.starts_with(b"+BCS"))
+        .collect();
+    assert_eq!(offers, [b"+BCS: 2", b"+BCS: 1"]);
+    assert_eq!(harness.agent.codec(), AudioCodec::Cvsd);
+    assert_eq!(harness.hands_free.codec(), AudioCodec::Cvsd);
+    assert!(harness.agent.is_audio_active());
+    assert!(harness.hands_free.is_audio_active());
+}
+
+#[test]
+fn incoming_esco_request_keeps_eight_bit_sample_size_and_relaxes_msbc_latency() {
+    let handle = ConnHandle::new(1).unwrap();
+    let now = Instant::from_micros(0);
+
+    // 8-bit CVSD voice setting must stay 8-bit when accepting eSCO.
+    let mut config = HfpConfig::hands_free();
+    config.sco_cvsd.voice_setting = VoiceSetting::new(0x0040);
+    let mut hands_free: DefaultHfpHandsFree<'static> =
+        HfpHandsFree::new(config, shared_pcm::pcm_i16()).unwrap();
+    hands_free
+        .handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: PEER_B,
+                role: Role::Central,
+                encryption: Default::default(),
+            },
+        )
+        .unwrap();
+    hands_free
+        .handle_core_event(
+            now,
+            &Event::ScoConnectionRequest {
+                addr: PEER_B,
+                link_type: ScoLinkType::Esco,
+            },
+        )
+        .unwrap();
+    let Some(HfpAction::AcceptSco { params, .. }) = hands_free.poll_action() else {
+        panic!("expected an accept action");
+    };
+    assert_eq!(params.validate(), Ok(()));
+    assert_eq!(params.pcm_sample_octets(), 1);
+    let esco = params.esco.expect("CVSD accept carries an eSCO block");
+    assert_eq!(esco.max_latency, 0xffff);
+    assert_eq!(esco.retransmission_effort, RetransmissionEffort::DontCare);
+
+    // Wideband mSBC accept also leaves latency and retransmissions to the initiator.
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    harness.agent.start_audio(now).unwrap();
+    harness.wait_for_audio();
+    assert_eq!(harness.hands_free.codec(), AudioCodec::Msbc);
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+
+    harness
+        .hands_free
+        .handle_core_event(
+            now,
+            &Event::ScoConnectionRequest {
+                addr: PEER_B,
+                link_type: ScoLinkType::Esco,
+            },
+        )
+        .unwrap();
+    let Some(HfpAction::AcceptSco { params, .. }) = harness.hands_free.poll_action() else {
+        panic!("expected an mSBC accept action");
+    };
+    assert_eq!(params.validate(), Ok(()));
+    let esco = params.esco.expect("mSBC accept carries an eSCO block");
+    assert_eq!(esco.max_latency, 0xffff);
+    assert_eq!(esco.retransmission_effort, RetransmissionEffort::DontCare);
+}
+
+#[test]
+fn a_rejected_enhanced_cvsd_setup_ignores_unused_outer_fields() {
+    let mut config = HfpConfig::audio_gateway(channel(SERVER_CHANNEL));
+    config.sco_cvsd = ScoParams::cvsd_esco(EscoParams::cvsd(
+        8_000,
+        60,
+        12,
+        RetransmissionEffort::OptimizeLinkQuality,
+    ));
+    config.sco_cvsd.max_latency = 0;
+    config.sco_cvsd.voice_setting = VoiceSetting::new(0x0300);
+    assert_eq!(config.sco_cvsd.validate(), Ok(()));
+
+    let mut harness = Harness::with_configs(config, HfpConfig::hands_free(), AG_DATABASE);
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+
+    harness.agent.start_audio(now).unwrap();
+    assert_eq!(requested_links(&mut harness.agent), [config.sco_cvsd]);
+    let failed = Event::ScoConnectionFailed {
+        addr: PEER_A,
+        status: Status::INVALID_HCI_COMMAND_PARAMETERS,
+    };
+    harness.agent.handle_core_event(now, &failed).unwrap();
+    let fallback = requested_links(&mut harness.agent);
+    assert_eq!(fallback, [ScoParams::cvsd_basic_esco()]);
+    assert_eq!(fallback[0].validate(), Ok(()));
 }

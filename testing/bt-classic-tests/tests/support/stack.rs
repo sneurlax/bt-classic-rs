@@ -247,13 +247,14 @@ pub fn service_sco_commands(
                 let packet_type = u16::from_le_bytes([command.packet[18], command.packet[19]]);
                 assert!(
                     packet_type == ScoParams::SCO_PACKET_HV3
-                        || packet_type == ScoParams::ESCO_PACKET_MASK,
+                        || packet_type == ScoParams::ESCO_PACKET_MASK
+                        || packet_type == (ScoParams::ESCO_PACKET_MASK | 0x0040),
                     "unexpected packet type 0x{packet_type:04x}"
                 );
-                let link_type = if voice_setting == VoiceSetting::TRANSPARENT.raw() {
-                    enhanced_link_type
-                } else {
+                let link_type = if packet_type == ScoParams::SCO_PACKET_HV3 {
                     ScoLinkType::Sco
+                } else {
+                    enhanced_link_type
                 };
                 controller.command_status(stack, now, command.opcode, status);
                 if status.is_success() {

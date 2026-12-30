@@ -222,6 +222,12 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   gateway's own advertisement: a unit that needs
   the Audio Gateway's list keeps its narrowband audio path and plays noise
   when the host then sends mSBC frames over a transparent eSCO link.
+- **Narrowband link type:** the HFP and HSP facades ask for eSCO first
+  (`ScoParams::cvsd_basic_esco()`), then for eSCO with the safe settings S1, then
+  for SCO, as HFP 1.6 section 5.7.1 describes. Asking for SCO alone is not
+  enough: a link with AES-CCM encryption allows no SCO packet, and some headsets
+  refuse HV3. An accepted request leaves latency and retransmissions to the
+  initiator.
 - **HFP incoming eSCO:** when accepting an incoming eSCO request, use the codec
   selected by the `+BCS`/`AT+BCS` exchange. Re-deriving it from the peer's
   advertised codec list falls back to CVSD after a successful mSBC negotiation.

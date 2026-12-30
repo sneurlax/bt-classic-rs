@@ -1991,3 +1991,34 @@ fn hands_free_asks_again_after_a_refusal() {
     harness.drive();
     assert_asks_for_audio_again(&mut harness);
 }
+
+/// The request of the gateway is answered although a setup of this side waits.
+#[test]
+fn both_sides_can_open_the_narrowband_audio_at_once() {
+    for setup_was_polled in [false, true] {
+        let mut harness = Harness::new();
+        harness.wait_for_slc();
+        let now = harness.pair.now;
+        let cod = bt_core::ClassOfDevice::UNSPECIFIED;
+        let pair = &mut harness.pair;
+        pair.b.set_sco_acceptance(true);
+        pair.cb
+            .connection_request(&mut pair.b, now, PEER_B, cod, 0x00);
+
+        // The host knows of the request, the application does not yet.
+        let mut pending = PendingActions::new();
+        harness.hands_free.start_audio(now).unwrap();
+        if setup_was_polled {
+            drive(&mut harness.hands_free, &mut pair.b, now, &mut pending).unwrap();
+        }
+        for event in drain_core(&mut pair.b) {
+            let event = shared_hfp::input(&event).unwrap();
+            harness.hands_free.handle_core_event(now, &event).unwrap();
+        }
+        drive(&mut harness.hands_free, &mut pair.b, now, &mut pending).unwrap();
+        let commands: Vec<_> = pair.cb.poll_commands(&mut pair.b);
+        let opcodes: Vec<_> = commands.iter().map(|command| command.opcode).collect();
+        assert_eq!(opcodes, [op::ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST]);
+        assert!(pending.is_empty());
+    }
+}

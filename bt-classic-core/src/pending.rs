@@ -381,6 +381,8 @@ impl PendingSco {
     }
 
     /// Accepts an inbound synchronous request or queues it for a later retry.
+    ///
+    /// The accepted link takes the place of a deferred setup for the same ACL link.
     pub fn accept(
         &mut self,
         stack: &mut impl HostOps,
@@ -388,6 +390,7 @@ impl PendingSco {
         handle: ConnHandle,
         params: ScoParams,
     ) -> Result<(), Error> {
+        self.take_setup(handle);
         if !self.control.is_empty() {
             return self.push_control(PendingScoControl::Accept { handle, params });
         }
@@ -401,22 +404,29 @@ impl PendingSco {
     }
 
     /// Rejects an inbound synchronous request or queues the rejection.
+    ///
+    /// The rejection goes ahead of a deferred setup for the same ACL link.
     pub fn reject(
         &mut self,
         stack: &mut impl HostOps,
         handle: ConnHandle,
         reason: HostRejectReason,
     ) -> Result<(), Error> {
-        if !self.control.is_empty() {
-            return self.push_control(PendingScoControl::Reject { handle, reason });
-        }
-        match stack.reject_sco(handle, reason) {
+        let setup = self.take_setup(handle);
+        let result = if self.control.is_empty() {
+            stack.reject_sco(handle, reason)
+        } else {
+            Err(Error::WouldBlock)
+        };
+        let result = match result {
             Ok(()) | Err(Error::NotFound) => Ok(()),
             Err(Error::WouldBlock) => {
                 self.push_control(PendingScoControl::Reject { handle, reason })
             }
             Err(error) => Err(error),
-        }
+        };
+        setup.map_or(Ok(()), |setup| self.push_control(setup))?;
+        result
     }
 
     /// Disconnects the synchronous link or queues the request for a later retry.
@@ -439,6 +449,23 @@ impl PendingSco {
         self.control
             .push_back(action)
             .map_err(|_| Error::NoResources)
+    }
+
+    /// Takes a deferred setup for `handle` out of the queue.
+    ///
+    /// Both sides may ask for audio at the same time. The setup cannot start before
+    /// the request of the peer has its answer, so it must not wait in front of it.
+    fn take_setup(&mut self, handle: ConnHandle) -> Option<PendingScoControl> {
+        let mut setup = None;
+        for _ in 0..self.control.len() {
+            let action = self.control.pop_front()?;
+            if matches!(action, PendingScoControl::Setup { handle: link, .. } if link == handle) {
+                setup = Some(action);
+            } else {
+                let _ = self.control.push_back(action);
+            }
+        }
+        setup
     }
 
     /// Sends one SCO packet or queues it for a later retry, in place of the oldest
@@ -1306,6 +1333,27 @@ mod tests {
         pending.retry(&mut fake, now).unwrap();
         assert_eq!(&*fake.calls.borrow(), &["send"]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn an_answer_to_the_peer_does_not_wait_behind_a_sco_setup() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let params = ScoParams::cvsd();
+        let mut fake = Fake::default();
+        fake.sco_defer.set(true);
+        let mut pending = PendingSco::new();
+        pending.setup(&mut fake, now, handle, params).unwrap();
+
+        // The setup is still wanted after a rejection, and not after an accept.
+        fake.sco_defer.set(false);
+        fake.calls.borrow_mut().clear();
+        let reason = HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES;
+        pending.reject(&mut fake, handle, reason).unwrap();
+        assert!(!pending.is_empty());
+        pending.accept(&mut fake, now, handle, params).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(&*fake.calls.borrow(), &["reject", "accept"]);
     }
 
     #[test]

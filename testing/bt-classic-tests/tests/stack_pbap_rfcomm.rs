@@ -427,14 +427,14 @@ fn pbap_pulls_over_rfcomm_with_a_shared_session() {
 }
 
 #[test]
-fn rfcomm_server_rejects_a_foreign_server_channel() {
+fn rfcomm_server_leaves_a_foreign_server_channel_alone() {
     let mut harness = Harness::new();
     harness.start();
     assert!(harness.server.is_connected());
 
-    // A second DLC on a different server channel must not become the PBAP
-    // session. The shared RFCOMM session reports it as Incoming; the PBAP
-    // adapter rejects it because it only owns SERVER_CHANNEL.
+    // A second DLC on a different server channel belongs to the profile that
+    // listens on it. The PBAP adapter neither takes it as its session nor
+    // refuses it.
     let handle = harness.pair.handle;
     let foreign = bt_classic_rfcomm::frame::dlci_for(4, false);
     harness
@@ -448,9 +448,6 @@ fn rfcomm_server_rejects_a_foreign_server_channel() {
             },
         )
         .unwrap();
-    let action = harness.server.poll_action().expect("reject action");
-    assert!(matches!(
-        action,
-        ObexAction::Rfcomm(RfcommObexAction::Reject { dlci }) if dlci == foreign
-    ));
+    assert!(harness.server.poll_action().is_none());
+    assert!(harness.server.is_connected());
 }

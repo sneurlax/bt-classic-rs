@@ -552,10 +552,7 @@ impl<
         event: &RfcommEvent<'_>,
     ) -> Result<(), Error> {
         if matches!(self.active, Some(Bearer::L2cap { .. })) {
-            if let RfcommEvent::Incoming { dlci, .. } = event {
-                ObexRfcommTransport::reject_dlci(&mut self.rfcomm, *dlci)?;
-            }
-            return Ok(());
+            return self.rfcomm.refuse_while_busy(self.l2cap.handle(), event);
         }
         ObexRfcommTransport::handle_rfcomm_event(&mut self.rfcomm, core, now, event)
     }

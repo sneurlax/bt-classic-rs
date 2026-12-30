@@ -1192,4 +1192,48 @@ mod tests {
         b.send(11, b"hello").unwrap();
         assert_eq!(settle(&mut b, &mut a).1, 5);
     }
+
+    fn closed(session: &mut Session) -> std::vec::Vec<u8> {
+        let mut closed = std::vec::Vec::new();
+        while let Some(event) = session.poll_event() {
+            if let RfcommEvent::Closed { dlci, .. } = event {
+                closed.push(dlci);
+            }
+        }
+        closed.sort_unstable();
+        closed
+    }
+
+    #[test]
+    fn a_refused_l2cap_channel_closes_every_waiting_channel() {
+        let (mut a, _) = sessions(config());
+        for _ in 0..2 {
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            a.connect(Instant::ZERO, handle(1), server(4)).unwrap();
+            let refused = Event::L2capChannelClosed {
+                handle: handle(1),
+                cid: channel(0x40),
+                psm: frame::PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_SECURITY_REASONS,
+            };
+            a.handle_core_event(Instant::ZERO, &refused).unwrap();
+            // DLCI 0 is the multiplexer. The session can be used again.
+            assert_eq!(closed(&mut a), [0, 6, 8]);
+        }
+    }
+
+    #[test]
+    fn a_silent_peer_closes_every_waiting_channel() {
+        let (mut a, mut b) = sessions(config());
+        b.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(4)).unwrap();
+        open_l2cap(&mut a, &mut b);
+        while let Some(deadline) = a.next_deadline() {
+            a.handle_timeout(deadline);
+            while a.poll_action().is_some() {}
+        }
+        assert_eq!(closed(&mut a), [0, 6, 8]);
+    }
 }

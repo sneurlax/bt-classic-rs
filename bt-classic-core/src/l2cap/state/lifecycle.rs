@@ -46,6 +46,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
         self.connections.clear();
         self.deferred_effects = Effects::new();
         self.next_cid = MIN_DYNAMIC_CID;
+        self.next_tx_conn = 0;
     }
 
     /// Recovers or releases in-flight TX state after a controller flush.

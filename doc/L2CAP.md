@@ -396,7 +396,9 @@ RX:
     final `Success`, `l2cap_reject` sends the failure.
 - `l2cap_send` copies the SDU into the channel TX buffer and returns
   `WouldBlock` if busy.
-- `poll_acl` drains one fragment at a time.
+- `poll_acl` drains one fragment at a time. Links take turns after every
+  fragment, and the channels of one link after every PDU, so a busy one does not
+  hold up the others. Signaling goes first on its link.
 - Received data is surfaced as `Event::L2capData`; lifecycle and backpressure
   use `L2capChannelOpened`, `L2capChannelReconfiguring`,
   `L2capChannelReconfigured`, `L2capChannelClosed`, `L2capChannelUnreliable`,

@@ -22,17 +22,9 @@ impl<
         ) {
             return Err(Error::UnexpectedState);
         }
-        self.addr = Some(addr);
-        self.connect_requested = true;
-        match self.handle {
-            Some(handle) => {
-                if !self.security_satisfied() {
-                    self.require_security();
-                    return Ok(());
-                }
-                self.connect_requested = false;
-                self.begin_discovery(handle)
-            }
+        self.wanted = Some(addr);
+        match self.links.by_addr(addr) {
+            Some(link) => self.use_link(link),
             None => {
                 self.state = AvrcpState::WaitingForLink;
                 Ok(())
@@ -45,7 +37,8 @@ impl<
         if self.role != AvrcpRole::Controller || self.control.is_open() {
             return Err(Error::UnexpectedState);
         }
-        self.handle = Some(handle);
+        self.wanted = None;
+        self.follow(handle);
         self.begin_control(handle, CONTROL_PSM, None)
     }
 
@@ -114,7 +107,7 @@ impl<
 
     pub(crate) fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
-        self.connect_requested = false;
+        self.wanted = None;
         self.pending_browsing_psm = None;
         self.end_session();
         if let Some(handle) = self.handle {

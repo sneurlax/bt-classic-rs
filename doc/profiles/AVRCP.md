@@ -67,6 +67,9 @@ return the one-element array form. Each record builder accepts an optional
 - `disconnect` also ends an attempt to connect. The controller forgets a connect
   that waits for the link or for security, and closes a channel that opens
   afterwards.
+- A controller follows one ACL link at a time. `connect` uses only the link of
+  the device that it names, and waits for that link if it is not up yet. Other
+  devices that connect or leave meanwhile change nothing.
 
 ## Cover art
 

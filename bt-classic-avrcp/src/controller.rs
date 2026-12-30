@@ -126,8 +126,11 @@ impl<
         self.engine.protocol_errors()
     }
 
-    /// Connects to a target, starting with SDP discovery once the ACL link
-    /// exists.
+    /// Connects to the target at `addr`, starting with SDP discovery once the
+    /// ACL link to it exists.
+    ///
+    /// The controller follows one ACL link at a time. It turns to the link of
+    /// `addr`, whichever one it followed before.
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         self.engine.connect(now, addr)
     }

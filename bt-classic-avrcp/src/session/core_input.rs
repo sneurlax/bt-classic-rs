@@ -18,6 +18,7 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.links.update(link);
             return match link {
                 LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr),
                 LinkEvent::Disconnected { handle, reason } => self.on_disconnected(handle, reason),
@@ -26,6 +27,9 @@ impl<
                     handle,
                     requirements,
                 } => {
+                    if self.handle != Some(handle) {
+                        return Ok(());
+                    }
                     self.awaiting_security = true;
                     self.emit(QueuedEvent::SecurityRequired {
                         handle,
@@ -164,11 +168,14 @@ impl<
                     handle,
                     psm,
                     params,
-                } => L2capAction::Connect {
-                    handle,
-                    psm,
-                    params,
-                },
+                } => {
+                    let _ = self.requests.push(handle);
+                    L2capAction::Connect {
+                        handle,
+                        psm,
+                        params,
+                    }
+                }
                 ControlAction::Accept { cid, params } => L2capAction::Accept { cid, params },
                 ControlAction::Reject { cid, result } => L2capAction::Reject { cid, result },
                 ControlAction::Disconnect { cid } => L2capAction::Disconnect { cid },

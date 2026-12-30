@@ -28,14 +28,17 @@ use crate::profile::{
 use crate::sdp::{RecordInfo, discovery};
 use bt_classic_core::{
     ChannelDirection, ChannelId, ConnectionResult, DEFAULT_MTU, Event, L2capAction,
-    L2capChannelParams, L2capEvent, LinkEvent, SecurityRequirements, SecurityState, sdp::SDP_PSM,
-    sdp::SdpProbe, sdp::SdpProbeOutcome,
+    L2capChannelParams, L2capEvent, Link, LinkEvent, Links, SecurityRequirements, SecurityState,
+    sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
 };
-use bt_core::collections::Deque;
+use bt_core::collections::{Deque, Vec};
 use bt_core::{BdAddr, ConnHandle, Instant, Status};
 
 /// Maximum number of queued control L2CAP operations.
 const MAX_ACTIONS: usize = 8;
+
+/// Maximum number of channel requests to remember until the peer answers.
+const MAX_REQUESTS: usize = 4;
 
 /// Maximum number of outstanding controller transactions.
 const MAX_TRANSACTIONS: usize = 8;
@@ -341,12 +344,16 @@ pub(crate) struct Engine<
     pending_browsing_psm: Option<u16>,
     peer_cover_art_psm: Option<u16>,
     now: Instant,
+    links: Links,
+    /// The link of each channel request that has left and has no answer yet.
+    requests: Vec<ConnHandle, MAX_REQUESTS>,
     handle: Option<ConnHandle>,
     addr: Option<BdAddr>,
+    /// The device that a `connect` waits for.
+    wanted: Option<BdAddr>,
     state: AvrcpState,
     security: SecurityState,
     awaiting_security: bool,
-    connect_requested: bool,
     /// The application or the peer ended the session. A channel that was still
     /// opening is closed once it opens.
     ended: bool,

@@ -98,18 +98,51 @@ impl<
     pub(super) fn reset_link(&mut self) {
         self.discovery.reset();
         self.handle = None;
-        self.addr = None;
-        self.state = AvrcpState::Idle;
+        // A `connect` to another device still waits for its link.
+        if self.wanted == self.addr.take() {
+            self.wanted = None;
+        }
+        self.state = if self.wanted.is_some() {
+            AvrcpState::WaitingForLink
+        } else {
+            AvrcpState::Idle
+        };
         self.security = SecurityState::NONE;
         self.awaiting_security = false;
-        self.connect_requested = false;
         self.control.accepted = None;
         self.browsing.accepted = None;
         self.session_active = false;
+        self.forget_peer();
+    }
+
+    /// Forgets what the record of the peer said.
+    fn forget_peer(&mut self) {
         self.peer_features = 0;
         self.peer_version = 0;
         self.pending_browsing_psm = None;
         self.peer_cover_art_psm = None;
+    }
+
+    /// Turns to the ACL link `handle`.
+    pub(super) fn follow(&mut self, handle: ConnHandle) {
+        if self.handle == Some(handle) {
+            return;
+        }
+        if let Some(last) = self.handle.replace(handle) {
+            self.discovery.abort(last);
+        }
+        self.addr = None;
+        self.awaiting_security = false;
+        self.forget_peer();
+    }
+
+    /// Returns whether a channel request on `handle` had no answer until now.
+    pub(super) fn take_request(&mut self, handle: ConnHandle) -> bool {
+        let Some(index) = self.requests.iter().position(|link| *link == handle) else {
+            return false;
+        };
+        let _ = self.requests.remove(index);
+        true
     }
 
     pub(super) fn push_action(&mut self, action: ControlAction) -> Result<(), Error> {

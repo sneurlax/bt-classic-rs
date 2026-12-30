@@ -11,12 +11,27 @@ impl<
     const BROWSING_PACKET: usize,
 > Engine<CONTROL_MESSAGE, BROWSING_MESSAGE, PACKET, METADATA, EVENTS, BROWSING_PACKET>
 {
+    /// Uses the link if a `connect` waits for its device, or if there is
+    /// neither a `connect` nor another link.
     pub(super) fn on_connected(&mut self, handle: ConnHandle, addr: BdAddr) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        let expected = match self.wanted {
+            Some(wanted) => wanted == addr,
+            None => self.handle.is_none(),
+        };
+        if !expected {
             return Ok(());
         }
-        self.handle = Some(handle);
-        self.addr = Some(addr);
+        self.use_link(Link {
+            handle,
+            addr,
+            security: SecurityState::NONE,
+        })
+    }
+
+    pub(super) fn use_link(&mut self, link: Link) -> Result<(), Error> {
+        self.follow(link.handle);
+        self.addr = Some(link.addr);
+        self.security = link.security;
         self.session_active = false;
         if !self.security_satisfied() {
             self.require_security();
@@ -30,16 +45,16 @@ impl<
         handle: ConnHandle,
         reason: Status,
     ) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        self.requests.retain(|link| *link != handle);
+        if self.handle != Some(handle) {
             return Ok(());
         }
-        let acl = self.handle.unwrap_or(handle);
         let active = self.session_active;
         if active {
             info!(
                 "avrcp",
                 "session down",
-                u16("handle", acl.raw()),
+                u16("handle", handle.raw()),
                 text("link disconnected")
             );
         }
@@ -50,10 +65,7 @@ impl<
         self.clear_transactions();
         self.reset_registrations();
         if active {
-            self.emit(QueuedEvent::Disconnected {
-                handle: acl,
-                reason,
-            });
+            self.emit(QueuedEvent::Disconnected { handle, reason });
         }
         self.reset_link();
         Ok(())
@@ -64,7 +76,8 @@ impl<
         handle: ConnHandle,
         state: SecurityState,
     ) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        // The state of another link says nothing about the next one.
+        if self.handle != Some(handle) {
             return Ok(());
         }
         self.security = state;
@@ -81,8 +94,8 @@ impl<
         };
         match self.role {
             AvrcpRole::Controller => {
-                if self.connect_requested {
-                    self.connect_requested = false;
+                if self.wanted.is_some() && self.wanted == self.addr {
+                    self.wanted = None;
                     self.begin_discovery(handle)?;
                 }
             }
@@ -196,8 +209,20 @@ impl<
             return Ok(());
         }
 
+        let requested = direction == ChannelDirection::Outbound && self.take_request(handle);
         if self.handle.is_some() && self.handle != Some(handle) {
-            return Ok(());
+            if !requested {
+                return Ok(());
+            }
+            // The application turned to another device while this channel was
+            // still opening.
+            let closing = if psm == CONTROL_PSM {
+                &mut self.control.closing
+            } else {
+                &mut self.browsing.closing
+            };
+            *closing = Some(cid);
+            return self.push_action(ControlAction::Disconnect { cid });
         }
         self.handle = Some(handle);
 
@@ -362,8 +387,12 @@ impl<
             {
                 return self.on_discovery_failed(error.into());
             }
-            if direction == ChannelDirection::Outbound && self.handle == Some(handle) {
-                self.on_channel_refused(handle, psm, reason);
+            if direction == ChannelDirection::Outbound && matches!(psm, CONTROL_PSM | BROWSING_PSM)
+            {
+                self.take_request(handle);
+                if self.handle == Some(handle) {
+                    self.on_channel_refused(handle, psm, reason);
+                }
             }
         }
         Ok(())

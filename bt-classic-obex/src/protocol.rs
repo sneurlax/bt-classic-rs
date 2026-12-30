@@ -41,12 +41,6 @@ enum ClientOperation {
     SetPath,
 }
 
-struct ActiveOperation {
-    kind: ClientOperation,
-    first_request: bool,
-    deadline: Instant,
-}
-
 struct OutMessage<const N: usize> {
     len: u16,
     data: [u8; N],
@@ -213,7 +207,7 @@ pub struct ObexSession<
     srm: SrmState,
     server_srmp_wait: bool,
     server_continue_pending: bool,
-    active: Option<ActiveOperation>,
+    active: Option<ClientOperation>,
     events: Deque<QueuedEvent<BODY>, EVENTS>,
     out: Deque<OutMessage<PACKET>, OUT>,
     current_out: Option<OutMessage<PACKET>>,
@@ -374,7 +368,7 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         self.out.clear();
         self.actions_clear();
         self.state = ObexState::Negotiating;
-        self.deadline = Some(self.now.wrapping_add(self.config.response_timeout));
+        self.arm_deadline();
         if self.role == ObexRole::Client
             && let Err(error) = self.send_connect_request()
         {
@@ -458,6 +452,11 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
     /// Returns the next timer deadline.
     pub const fn next_deadline(&self) -> Option<Instant> {
         self.deadline
+    }
+
+    /// Starts the wait for the peer's next packet.
+    fn arm_deadline(&mut self) {
+        self.deadline = Some(self.now.wrapping_add(self.config.response_timeout));
     }
 
     /// Returns the next complete outbound OBEX packet.
@@ -598,11 +597,6 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         if self.active.is_some() {
             return Err(Error::UnexpectedState);
         }
-        let active = ActiveOperation {
-            kind: ClientOperation::Get,
-            first_request: true,
-            deadline: self.now.wrapping_add(self.config.response_timeout),
-        };
         self.srm = if self.config.srm {
             SrmState::Requested
         } else {
@@ -612,8 +606,7 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
             self.srm = SrmState::Disabled;
             return Err(error);
         }
-        self.active = Some(active);
-        self.state = ObexState::Receiving;
+        self.begin(ClientOperation::Get);
         Ok(())
     }
 
@@ -644,25 +637,14 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
     pub fn put_with(&mut self, now: Instant, request: PutRequest<'_>) -> Result<(), Error> {
         self.now = now;
         self.require_client_connected()?;
-        let first = match self.active.as_ref().map(|active| active.kind) {
+        let first = match self.active {
             None => true,
             Some(ClientOperation::Put) => false,
             Some(_) => return Err(Error::UnexpectedState),
         };
-        let deadline = self.now.wrapping_add(self.config.response_timeout);
         self.send_put(&request, first)?;
-        if first {
-            self.active = Some(ActiveOperation {
-                kind: ClientOperation::Put,
-                first_request: true,
-                deadline,
-            });
-            self.srm = SrmState::Disabled;
-        } else if let Some(active) = self.active.as_mut() {
-            active.first_request = false;
-            active.deadline = deadline;
-        }
-        self.state = ObexState::Receiving;
+        self.srm = SrmState::Disabled;
+        self.begin(ClientOperation::Put);
         Ok(())
     }
 
@@ -673,14 +655,8 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         if self.active.is_some() {
             return Err(Error::UnexpectedState);
         }
-        let active = ActiveOperation {
-            kind: ClientOperation::Abort,
-            first_request: true,
-            deadline: self.now.wrapping_add(self.config.response_timeout),
-        };
         self.send_abort()?;
-        self.active = Some(active);
-        self.state = ObexState::Receiving;
+        self.begin(ClientOperation::Abort);
         Ok(())
     }
 
@@ -701,14 +677,8 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         if self.active.is_some() {
             return Err(Error::UnexpectedState);
         }
-        let active = ActiveOperation {
-            kind: ClientOperation::SetPath,
-            first_request: true,
-            deadline: self.now.wrapping_add(self.config.response_timeout),
-        };
         self.send_set_path(flags, name)?;
-        self.active = Some(active);
-        self.state = ObexState::Receiving;
+        self.begin(ClientOperation::SetPath);
         Ok(())
     }
 
@@ -728,11 +698,7 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
                     return Err(Error::UnexpectedState);
                 }
                 self.send_disconnect()?;
-                self.active = Some(ActiveOperation {
-                    kind: ClientOperation::Disconnect,
-                    first_request: true,
-                    deadline: self.now.wrapping_add(self.config.response_timeout),
-                });
+                self.begin(ClientOperation::Disconnect);
                 self.state = ObexState::Disconnecting;
                 Ok(())
             }
@@ -1065,12 +1031,9 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
 
     fn handle_client_response(&mut self, message: Message<'_>) -> Result<(), Error> {
         let code = message.response_code();
-        let kind = match self.active.as_ref() {
-            Some(active) => active.kind,
-            None => {
-                self.protocol_errors = self.protocol_errors.saturating_add(1);
-                return Ok(());
-            }
+        let Some(kind) = self.active else {
+            self.protocol_errors = self.protocol_errors.saturating_add(1);
+            return Ok(());
         };
 
         let mut body: Vec<u8, BODY> = Vec::new();
@@ -1122,14 +1085,9 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
 
         if code.is_continue() {
             if kind == ClientOperation::Get && !matches!(self.srm, SrmState::Active) {
-                if let Some(active) = self.active.as_mut() {
-                    active.first_request = false;
-                    active.deadline = self.now.wrapping_add(self.config.response_timeout);
-                }
                 self.send_get_continuation()?;
-            } else if let Some(active) = self.active.as_mut() {
-                active.deadline = self.now.wrapping_add(self.config.response_timeout);
             }
+            self.arm_deadline();
             return Ok(());
         }
 
@@ -1324,6 +1282,13 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         if matches!(self.srm, SrmState::Waiting) && headers.srmp != Some(1) {
             self.srm = SrmState::Active;
         }
+    }
+
+    /// Records a request that was queued and starts the wait for its response.
+    fn begin(&mut self, operation: ClientOperation) {
+        self.active = Some(operation);
+        self.state = ObexState::Receiving;
+        self.arm_deadline();
     }
 
     fn require_client_connected(&self) -> Result<(), Error> {
@@ -1655,5 +1620,35 @@ mod tests {
         session.connected(Instant::ZERO, 99);
         assert_eq!(session.link_id(), Some(99));
         let _ = ConnHandle::new(1).unwrap();
+    }
+
+    #[test]
+    fn every_client_request_waits_a_bounded_time_for_its_response() {
+        type Send = fn(&mut TestSession, Instant) -> Result<(), Error>;
+        let requests: [(Send, bool); 4] = [
+            (|session, now| session.get(now, b"type", None, None), true),
+            (
+                |session, now| session.put(now, None, None, None, b"body", true),
+                true,
+            ),
+            (|session, now| session.set_path(now, 0), true),
+            (|session, now| session.disconnect(now), false),
+        ];
+        let now = Instant::from_micros(5_000_000);
+        for (index, (send, keeps_session)) in requests.into_iter().enumerate() {
+            let mut session = connected_client();
+            assert_eq!(session.next_deadline(), None);
+            send(&mut session, now).unwrap();
+            while session.poll_packet().is_some() {}
+            let deadline = now.wrapping_add(ObexConfig::default().response_timeout);
+            assert_eq!(session.next_deadline(), Some(deadline), "request {index}");
+            session.handle_timeout(deadline);
+            assert!(matches!(
+                session.poll_event(),
+                Some(ObexEvent::Error(Error::Timeout))
+            ));
+            assert_eq!(session.is_connected(), keeps_session, "request {index}");
+            assert_eq!(session.take_disconnect(), !keeps_session);
+        }
     }
 }

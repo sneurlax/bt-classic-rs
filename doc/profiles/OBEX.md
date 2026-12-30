@@ -59,6 +59,11 @@ impl ObexSession<...> {
   `current_packet`/`packet_delivered` let the RFCOMM adapter retry the same
   packet without loss or duplication. `take_disconnect` is only true after the
   outbound queue has drained, so a final response reaches the peer first.
+- A client request that gets no response within `ObexConfig::response_timeout`
+  ends with `Error::Timeout`. An operation leaves the session connected, `CONNECT`
+  and `DISCONNECT` close the channel. OBEX packets carry no request identifier, so
+  a response that arrives after its request was given up counts for the next one.
+  Disconnect after a timeout if the peer may only have been slow.
 - Time comes only from the caller. `Instant::reached` makes deadline checks
   wrap-safe.
 

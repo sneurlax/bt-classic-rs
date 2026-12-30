@@ -629,6 +629,7 @@ impl<
             return Some(ClientEvent::Error(error));
         }
         let active = self.active;
+        let connected = self.core.is_connected();
         let event = match self.bearer {
             Some(Bearer::L2cap { .. }) => self.l2cap.poll_event(&mut self.core)?,
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.poll_event(&mut self.core)?,
@@ -718,14 +719,20 @@ impl<
             }
             ObexEvent::Request { .. } => ClientEvent::Error(Error::UnexpectedState),
             ObexEvent::Error(error) => {
-                if !matches!(error, bt_classic_obex::Error::Timeout) {
-                    self.active = None;
-                    if matches!(
-                        self.state,
-                        ClientState::Connecting | ClientState::Discovering
-                    ) {
-                        self.state = ClientState::Idle;
-                    }
+                self.active = None;
+                if matches!(error, bt_classic_obex::Error::Timeout) {
+                    // The session gave up the operation, or the connection.
+                    self.folder = None;
+                    self.state = if connected {
+                        ClientState::Connected
+                    } else {
+                        ClientState::Idle
+                    };
+                } else if matches!(
+                    self.state,
+                    ClientState::Connecting | ClientState::Discovering
+                ) {
+                    self.state = ClientState::Idle;
                 }
                 ClientEvent::Error(error.into())
             }

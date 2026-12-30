@@ -29,6 +29,8 @@ depends on the profile crate.
   `SinkConfig::jitter_target` deadline expires; loss and `RtpLoss` are reported
   only after that deadline, and each packet is decoded transactionally so a
   malformed packet never leaves partial PCM or advances the receive timeline.
+  A packet far from the expected position is dropped. When three of them follow
+  each other the source itself moved, and the sink continues from there.
 - The sink is a decoder into a caller ring, not a playback clock: the
   application paces `read_pcm`, compensates clock drift with `discard_pcm` or
   `discard_frames`, and reports delay (for example from `buffered_delay` plus

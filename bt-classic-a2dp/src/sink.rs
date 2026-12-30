@@ -60,6 +60,14 @@ const MAX_REORDER_PAYLOAD: usize = 672;
 /// malformed instead of moving the receive timeline far into the future.
 const MAX_GAP_FRAMES: u32 = 4096;
 
+/// Consecutive packets outside the receive window after which the sink follows
+/// the sender to its new position.
+///
+/// One stray packet must not move the timeline. A sender that did move, because
+/// it skipped audio after a radio stall or numbers its packets afresh, goes on
+/// counting from there (compare RFC 3550 Appendix A.1).
+const RESYNC_PACKETS: u8 = 3;
+
 /// One out-of-order packet held until its sequence turn or the jitter deadline.
 struct ReorderSlot {
     sequence: u16,
@@ -260,6 +268,9 @@ pub struct A2dpSink<'a> {
     seen: u32,
     /// Whether the first media packet established the receive timeline.
     have_sequence: bool,
+    /// Next sequence number expected from a sender outside the window, and how
+    /// many of its packets came in a row.
+    outside: Option<(u16, u8)>,
     /// Bounded out-of-order hold buffer.
     reorder: [Option<ReorderSlot>; MAX_REORDER_PACKETS],
     /// When the oldest held gap must be declared lost and released.
@@ -353,6 +364,7 @@ impl<'a> A2dpSink<'a> {
             highest_sequence: 0,
             seen: 0,
             have_sequence: false,
+            outside: None,
             reorder: core::array::from_fn(|_| None),
             jitter_deadline: None,
             ssrc: None,
@@ -1847,6 +1859,9 @@ impl<'a> A2dpSink<'a> {
             if diff >= 0x8000 {
                 // Behind the next sequence number and not a known duplicate:
                 // it arrived after its reorder slot had already been skipped.
+                if self.follow_sender(header.sequence) {
+                    continue;
+                }
                 self.stats.late = self.stats.late.saturating_add(1);
                 return;
             }
@@ -1854,12 +1869,18 @@ impl<'a> A2dpSink<'a> {
             let delta = header.timestamp.wrapping_sub(self.next_timestamp) as i32;
             if diff == 0 {
                 if delta < 0 && delta.unsigned_abs() > self.config.jitter_target {
+                    if self.follow_sender(header.sequence) {
+                        continue;
+                    }
                     self.stats.late = self.stats.late.saturating_add(1);
                     return;
                 }
                 if delta > 0 {
                     let frames = (delta as u32) / samples_per_frame;
                     if frames > u32::from(rtp::MAX_FRAMES as u8) {
+                        if self.follow_sender(header.sequence) {
+                            continue;
+                        }
                         self.stats.malformed = self.stats.malformed.saturating_add(1);
                         return;
                     }
@@ -1885,6 +1906,9 @@ impl<'a> A2dpSink<'a> {
             // packet, which bounds both forward timestamp jumps and sequence
             // jumps that the timestamp does not support.
             if delta < 0 {
+                if self.follow_sender(header.sequence) {
+                    continue;
+                }
                 self.stats.late = self.stats.late.saturating_add(1);
                 return;
             }
@@ -1895,6 +1919,9 @@ impl<'a> A2dpSink<'a> {
                 || delta_frames > max_frames
                 || delta_frames > MAX_GAP_FRAMES
             {
+                if self.follow_sender(header.sequence) {
+                    continue;
+                }
                 self.stats.malformed = self.stats.malformed.saturating_add(1);
                 return;
             }
@@ -1932,6 +1959,25 @@ impl<'a> A2dpSink<'a> {
         }
     }
 
+    /// Notes a packet outside the receive window.
+    ///
+    /// Returns `true` when [`RESYNC_PACKETS`] of them followed each other. The
+    /// old position is gone then and the packet is the first of a new one;
+    /// decoded PCM stays.
+    fn follow_sender(&mut self, sequence: u16) -> bool {
+        let count = match self.outside {
+            Some((next, count)) if next == sequence => count + 1,
+            _ => 1,
+        };
+        if count < RESYNC_PACKETS {
+            self.outside = Some((sequence.wrapping_add(1), count));
+            return false;
+        }
+        info!("rtp", "following the sender to a new position");
+        self.reset_timeline();
+        true
+    }
+
     /// Decodes and commits the packet that is next in sequence order.
     ///
     /// The PCM append is rolled back on any SBC failure, and a malformed
@@ -1962,6 +2008,7 @@ impl<'a> A2dpSink<'a> {
             }
         };
 
+        self.outside = None;
         self.stats.received = self.stats.received.saturating_add(1);
         self.stats.lost = self.stats.lost.saturating_add(lost_frames);
         let dropped_u32 = u32::try_from(dropped).unwrap_or(u32::MAX);
@@ -2194,17 +2241,23 @@ impl<'a> A2dpSink<'a> {
     }
 
     fn reset_reception(&mut self) {
+        self.reset_timeline();
+        self.ssrc = None;
+        self.pcm.clear();
+    }
+
+    /// Forgets the RTP position, so the next valid packet sets a new one.
+    fn reset_timeline(&mut self) {
         self.next_sequence = 0;
         self.next_timestamp = 0;
         self.highest_sequence = 0;
         self.seen = 0;
         self.have_sequence = false;
+        self.outside = None;
         self.jitter_deadline = None;
         for slot in &mut self.reorder {
             *slot = None;
         }
-        self.ssrc = None;
-        self.pcm.clear();
     }
 
     fn stop_stream(&mut self) {
@@ -2712,6 +2765,27 @@ mod tests {
         sink.receive_media(&packet(2, 128, &frame));
         assert_eq!(sink.stats().received, 2);
         assert_eq!(sink.stats().lost, 0);
+    }
+
+    #[test]
+    fn sender_that_moved_is_followed() {
+        let frame = frame();
+        // Skipped audio (the sequence goes on), a restart from zero, and a
+        // restart with the sequence behind but the timestamp ahead.
+        for (sequence, timestamp) in [(41, 1_000_000), (0, 0), (0, 1_000_000)] {
+            let mut sink = ready_sink::<16384>();
+            for index in 0..41u16 {
+                sink.receive_media(&packet(index, 50_000 + u32::from(index) * 128, &frame));
+            }
+            assert_eq!(sink.stats().received, 41);
+            let buffered = sink.buffered_samples();
+            for index in 0..10u16 {
+                let timestamp = timestamp + u32::from(index) * 128;
+                sink.receive_media(&packet(sequence + index, timestamp, &frame));
+            }
+            assert_eq!(sink.stats().received, 49, "{sequence} {timestamp}");
+            assert!(sink.buffered_samples() > buffered);
+        }
     }
 
     #[test]

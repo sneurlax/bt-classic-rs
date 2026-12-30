@@ -1396,6 +1396,24 @@ fn sink_counts_malformed_rtp_and_sbc_packets() {
 }
 
 #[test]
+fn sink_plays_on_after_the_source_skipped_audio() {
+    let mut harness = Harness::new();
+    harness.setup();
+    let frame = sbc_frame(&harness);
+    let payload_type = SourceConfig::default().payload_type;
+    // Ten seconds of audio are missing after packet 20. The source dropped them
+    // before it numbered its packets, so the sequence numbers go on.
+    for sequence in 0..40u16 {
+        let skipped = if sequence < 20 { 0 } else { 441_000 };
+        let timestamp = skipped + u32::from(sequence) * 128;
+        let packet = media_packet(sequence, timestamp, 0x1234_5678, payload_type, &frame, 1);
+        harness.send_media(&packet);
+    }
+    // It takes three packets to tell the new position from a stray packet.
+    assert_eq!(harness.sink.stats().received, 38);
+}
+
+#[test]
 fn sink_rejects_a_first_media_packet_that_is_not_rtp() {
     let mut harness = Harness::new();
     harness.setup();

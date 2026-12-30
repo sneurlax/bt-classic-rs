@@ -761,6 +761,10 @@ where
             info!("runner", "initializing host");
             host.init(now);
             *initialized = true;
+        } else {
+            // `run` was dropped and called again. Requests made through
+            // `host_mut` in between take their deadlines from the host's clock.
+            host.handle_timeout(now);
         }
 
         // The last application deadline the runner serviced, in microseconds.

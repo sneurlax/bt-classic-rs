@@ -203,14 +203,6 @@ where
             }
         }
 
-        while let Some(event) = host.poll_routed_event() {
-            app.handle_event(now, event);
-        }
-        app.service(now, host).map_err(Error::Host)?;
-        while let Some(action) = app.poll_host_action() {
-            apply_host_action(host, action).map_err(Error::Host)?;
-        }
-
         match transport.read::<ControllerToHostPacket>(buffers.rx()) {
             Ok(packet) => {
                 if let Err(error) = ingest_controller_packet(host, now, packet) {
@@ -222,12 +214,22 @@ where
         }
 
         let deadline = bt_core::earliest([host.next_deadline(), app.next_deadline()]);
-        if let Some(deadline) = deadline
-            && Instant::reached(now, deadline)
-        {
+        // Called even when no timer is due: it also sets the host's clock, from
+        // which the requests below take their deadlines. While the controller is
+        // silent nothing else moves that clock. It comes after the read, so an
+        // answer that is already waiting is not taken for a timeout.
+        host.handle_timeout(now);
+        if deadline.is_some_and(|deadline| Instant::reached(now, deadline)) {
             debug!("runner", "timer due");
-            host.handle_timeout(now);
             app.handle_timeout(now);
+        }
+
+        while let Some(event) = host.poll_routed_event() {
+            app.handle_event(now, event);
+        }
+        app.service(now, host).map_err(Error::Host)?;
+        while let Some(action) = app.poll_host_action() {
+            apply_host_action(host, action).map_err(Error::Host)?;
         }
 
         if pending_command.is_none() {

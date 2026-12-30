@@ -62,6 +62,9 @@ impl From<ReadHciError<Infallible>> for FakeError {
 struct State {
     inbound: VecDeque<Vec<u8>>,
     outbound: Vec<(u8, Vec<u8>)>,
+    /// Blocking reads that find nothing yet after each command.
+    latency: usize,
+    busy_reads: usize,
 }
 
 /// An in-memory async `bt-hci` transport.
@@ -157,7 +160,12 @@ impl ErrorType for BlockingFake {
 
 impl bt_hci::transport::blocking::Transport for BlockingFake {
     fn read<'a, P: PacketToHost<'a>>(&self, rx: &'a mut [u8]) -> Result<P, TryError<Self::Error>> {
-        let Some(packet) = self.state.lock().unwrap().inbound.pop_front() else {
+        let mut state = self.state.lock().unwrap();
+        if state.busy_reads > 0 {
+            state.busy_reads -= 1;
+            return Err(TryError::Busy);
+        }
+        let Some(packet) = state.inbound.pop_front() else {
             return Err(TryError::Busy);
         };
         let (kind, body) = packet.split_first().expect("H4 packet has an indicator");
@@ -176,6 +184,9 @@ impl bt_hci::transport::blocking::Transport for BlockingFake {
             .outbound
             .push((P::KIND as u8, body.clone()));
         if P::KIND == PacketKind::Cmd {
+            let mut state = self.state.lock().unwrap();
+            state.busy_reads = state.latency;
+            drop(state);
             for response in responses_for_command(&body) {
                 self.push(response);
             }
@@ -536,6 +547,71 @@ fn blocking_runner_initializes_the_stack() {
     }
     assert!(runner.is_finished(), "initialization did not finish");
     assert!(runner.app().ready);
+}
+
+/// A request without a `now` argument takes its command deadline from the
+/// host's clock, which must not stand still while the controller is silent.
+#[test]
+fn blocking_runner_moves_the_clock_of_an_idle_host() {
+    let mut runner = BlockingRunner::new(
+        DefaultHost::new(HostConfig::default()),
+        BlockingFake::new(),
+        InitApp { ready: false },
+    );
+    runner.transport().state.lock().unwrap().latency = 3;
+    for millis in 0..3_000 {
+        runner
+            .step(Instant::from_micros(millis * 1_000))
+            .expect("blocking step");
+    }
+    assert!(runner.app().ready);
+
+    runner.host_mut().set_discoverable(true).unwrap();
+    for millis in 3_000..3_010 {
+        runner
+            .step(Instant::from_micros(millis * 1_000))
+            .expect("blocking step");
+    }
+    assert!(!runner.host().is_faulted(), "the command timed out at once");
+}
+
+/// An answer that is already waiting when a late `step` comes is not a timeout.
+#[test]
+fn blocking_runner_reads_before_it_expires_a_command() {
+    let mut runner = BlockingRunner::new(
+        DefaultHost::new(HostConfig::default()),
+        BlockingFake::new(),
+        InitApp { ready: false },
+    );
+    for second in 0..100 {
+        runner
+            .step(Instant::from_micros(second * 2_000_000))
+            .expect("blocking step");
+    }
+    assert!(runner.app().ready);
+    assert!(!runner.host().is_faulted());
+}
+
+/// `run` can be dropped and called again, with requests made in between.
+#[test]
+fn async_runner_moves_the_clock_when_it_is_run_again() {
+    let config = HostConfig {
+        command_timeout: bt_core::Duration::from_millis(50),
+        ..HostConfig::default()
+    };
+    let mut runner = Runner::new(
+        DefaultHost::new(config),
+        FakeTransport::new(),
+        InitApp { ready: false },
+    );
+    let first = block_on(with_timeout(Duration::from_secs(2), runner.run()));
+    assert!(matches!(first, Ok(Ok(()))), "{first:?}");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    runner.app_mut().ready = false;
+    runner.host_mut().set_discoverable(true).unwrap();
+    let _ = block_on(with_timeout(Duration::from_millis(20), runner.run()));
+    assert!(!runner.host().is_faulted(), "the command timed out at once");
 }
 
 struct A2dpApp {

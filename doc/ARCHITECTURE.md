@@ -221,7 +221,10 @@ scheduling and flow control in detail.
 - `next_deadline()` returns the minimum active deadline; `handle_timeout(now)`
   expires all due timers.
 - The stack records the most recent `Instant` supplied to ingress or request
-  methods because `poll_command()` has no `now` parameter.
+  methods because `poll_command()` has no `now` parameter. A command takes its
+  deadline from that value, so a loop calls `handle_timeout(now)` before it makes
+  a request without a `now` parameter, even when no timer is due. Otherwise a
+  request after a quiet period times out at once.
 
 ## Event delivery and borrow model
 

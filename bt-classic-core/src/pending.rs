@@ -363,12 +363,6 @@ impl PendingSco {
         self.control.is_empty() && self.sends.is_empty()
     }
 
-    /// Returns whether one more packet can be deferred.
-    #[must_use]
-    pub fn can_defer_send(&self) -> bool {
-        !self.sends.is_full()
-    }
-
     /// Sets up a synchronous link or queues the request for a later retry.
     pub fn setup(
         &mut self,
@@ -881,9 +875,12 @@ impl PendingActions {
     /// `poll_action` hands the action over for good, so an apply loop checks
     /// this before every poll. What it leaves in the facade is still there for
     /// the next service pass, and the facade sees the back-pressure.
+    ///
+    /// Waiting audio packets do not count. A controller that takes none would
+    /// otherwise hold back the commands that end the call.
     #[must_use]
     pub fn can_defer(&self, owner: OwnerId) -> bool {
-        self.l2cap.can_defer_send(owner) && self.sco.can_defer_send()
+        self.l2cap.can_defer_send(owner)
     }
 
     /// Retries every deferred operation that can make progress.

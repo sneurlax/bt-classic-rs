@@ -26,6 +26,7 @@ impl<
             server_channels: 0,
             abandoned: false,
             flow_off: false,
+            channel_opened: false,
             dlcs: Vec::new(),
             pending_outbound: Vec::new(),
             tx_cursor: 0,

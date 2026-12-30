@@ -42,7 +42,7 @@ impl<
     /// may be queued before the multiplexer becomes ready.
     ///
     /// On a multiplexer that the peer started, this returns
-    /// [`Error::UnexpectedState`] until a first channel is open. The peer is
+    /// [`Error::UnexpectedState`] until a first channel has opened. The peer is
     /// about to open one, and it may be for the same profile. Two devices that
     /// connect to each other would then use one channel each.
     pub fn connect(
@@ -55,7 +55,7 @@ impl<
         self.bind_handle(handle)?;
         if matches!(self.role, Some(RfcommRole::Acceptor))
             && !matches!(self.mux_state, MuxState::Closed)
-            && self.dlcs.iter().all(|dlc| dlc.state != DlcState::Open)
+            && !self.channel_opened
         {
             return Err(Error::UnexpectedState);
         }

@@ -882,6 +882,46 @@ mod tests {
     }
 
     #[test]
+    fn a_signaling_channel_given_up_before_it_opens_leaves_room_for_the_next() {
+        let mut session = Session::new(SessionConfig::default()).unwrap();
+        let handle = ConnHandle::new(1).unwrap();
+        for raw in [0x40, 0x41] {
+            let cid = ChannelId::new(raw).unwrap();
+            session
+                .handle_core_event(
+                    Instant::ZERO,
+                    &CoreEvent::L2capChannelRequest {
+                        handle,
+                        cid,
+                        psm: AVDTP_PSM,
+                    },
+                )
+                .unwrap();
+            assert!(matches!(
+                session.poll_action(),
+                Some(L2capAction::Accept { cid: accepted, .. }) if accepted == cid
+            ));
+            session
+                .handle_core_event(
+                    Instant::ZERO,
+                    &CoreEvent::L2capChannelClosed {
+                        handle,
+                        cid,
+                        psm: AVDTP_PSM,
+                        direction: bt_classic_core::ChannelDirection::Inbound,
+                        reason: Status::SUCCESS,
+                    },
+                )
+                .unwrap();
+            assert!(matches!(
+                session.poll_event(),
+                Some(Event::SignalingClosed { handle: closed, .. }) if closed == handle
+            ));
+        }
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+    }
+
+    #[test]
     fn signaling_close_clears_pending_channels_and_detaches_the_link() {
         let mut session = Session::new(SessionConfig::default()).unwrap();
         let handle = ConnHandle::new(1).unwrap();

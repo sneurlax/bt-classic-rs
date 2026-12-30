@@ -182,6 +182,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.rx_pcm.clear();
         self.encoder.reset();
         self.decoder.reset();
+        self.deframer.reset();
         self.next_audio = None;
         self.tx_underrun_reported = false;
         self.rx_underrun_reported = false;

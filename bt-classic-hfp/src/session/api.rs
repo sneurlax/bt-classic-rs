@@ -57,6 +57,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             rx_pcm: PcmRing::new(rx_pcm),
             encoder: MsbcEncoder::new(),
             decoder: MsbcDecoder::new(),
+            deframer: MsbcDeframer::new(),
             tx_pcm_scratch: [0; MSBC_PCM_SAMPLES],
             rx_pcm_scratch: [0; MSBC_PCM_SAMPLES],
             tx_scratch: [0; SCO_PACKET],

@@ -133,6 +133,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.next_audio = None;
         self.encoder.reset();
         self.decoder.reset();
+        self.deframer.reset();
 
         let audio = self.sco_handle.take();
         if let Some(sco) = audio {

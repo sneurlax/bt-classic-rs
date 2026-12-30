@@ -84,6 +84,10 @@ Audio:
 - `bt-classic-sbc` implements the fixed mSBC configuration, the H2 packet
   layout, sequence-gap reporting, and simple concealment in its `msbc` module.
   HFP only has to negotiate the codec, route SCO/eSCO packets, and pace PCM.
+- The controller picks the size of the HCI payloads, and the peer may place the
+  H2 header anywhere in them (HFP 1.9 section 6.7.2). `MsbcDeframer` finds the
+  packets in the received octets, and reports the time of damaged ones so HFP
+  can conceal them.
 - PCM rings are caller-provided and bounded: every facade takes a
   `PcmBuffers` pair by borrow, so the application places the storage and picks
   the capacity (the slice length). The profile reports underrun/overrun.

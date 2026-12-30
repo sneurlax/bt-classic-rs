@@ -7,7 +7,7 @@
 use bt_classic_sbc::{
     AllocationMethod, BitpoolPolicy, Blocks, Capabilities, ChannelMode, Config, Decoder, Encoder,
     Error, MAX_FRAME_LEN, MSBC_PACKET_LEN, MSBC_PCM_SAMPLES, MSBC_SYNC_WORD, MsbcDecoder,
-    MsbcEncoder, Preferences, SamplingFrequency, Subbands,
+    MsbcDeframer, MsbcEncoder, MsbcUnit, Preferences, SamplingFrequency, Subbands,
 };
 
 const FREQUENCIES: [SamplingFrequency; 4] = [
@@ -570,6 +570,65 @@ fn msbc_concealment_halves_the_last_good_frame() {
         decoder.conceal(&mut concealed).unwrap();
         assert_eq!(concealed, good.map(|sample| sample / divisor));
     }
+}
+
+#[test]
+fn msbc_deframer_ignores_payload_boundaries() {
+    let mut encoder = MsbcEncoder::new();
+    let mut stream = Vec::new();
+    for _ in 0..8 {
+        let mut packet = [0u8; MSBC_PACKET_LEN];
+        encoder
+            .encode_packet(&[1_000; MSBC_PCM_SAMPLES], &mut packet)
+            .unwrap();
+        stream.extend_from_slice(&packet);
+    }
+
+    // The link may start anywhere, here inside the first packet.
+    for start in [0, 1, 20, 58] {
+        let mut deframer = MsbcDeframer::new();
+        let mut packets = Vec::new();
+        for &octet in &stream[start..] {
+            match deframer.push(Some(octet)) {
+                Some(MsbcUnit::Packet(packet)) => packets.push(packet.to_vec()),
+                Some(MsbcUnit::Missing) => panic!("no packet is missing"),
+                None => {}
+            }
+        }
+        let whole = stream[start.next_multiple_of(MSBC_PACKET_LEN)..].chunks(MSBC_PACKET_LEN);
+        let whole: Vec<_> = whole.map(|packet| packet[..59].to_vec()).collect();
+        assert_eq!(packets, whole, "start at octet {start}");
+    }
+}
+
+#[test]
+fn msbc_deframer_reports_the_time_of_damaged_packets() {
+    let mut encoder = MsbcEncoder::new();
+    let mut deframer = MsbcDeframer::new();
+    let mut units = String::new();
+    for index in 0..12 {
+        let mut packet = [0u8; MSBC_PACKET_LEN];
+        encoder
+            .encode_packet(&[1_000; MSBC_PCM_SAMPLES], &mut packet)
+            .unwrap();
+        for (position, octet) in packet.into_iter().enumerate() {
+            // Packet 2 is marked as lost, packet 4 arrives as zeros, half of
+            // packet 6 is marked as lost, and packets 8 and 9 never arrive.
+            let octet = match index {
+                2 => None,
+                4 => Some(0),
+                6 if position >= 30 => None,
+                8 | 9 => continue,
+                _ => Some(octet),
+            };
+            match deframer.push(octet) {
+                Some(MsbcUnit::Packet(_)) => units.push('p'),
+                Some(MsbcUnit::Missing) => units.push('m'),
+                None => {}
+            }
+        }
+    }
+    assert_eq!(units, "ppmpmpmpmmpp");
 }
 
 #[test]

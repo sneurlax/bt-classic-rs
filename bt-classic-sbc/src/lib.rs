@@ -94,5 +94,6 @@ pub use encoder::Encoder;
 pub use error::Error;
 pub use msbc::{
     H2_HEADER_LEN, MSBC_FRAME_LEN, MSBC_PACKET_LEN, MSBC_PADDING_LEN, MSBC_PCM_SAMPLES,
-    MsbcDecoder, MsbcEncoder, MsbcFrame, h2_header, h2_second_byte, h2_sequence,
+    MsbcDecoder, MsbcDeframer, MsbcEncoder, MsbcFrame, MsbcUnit, h2_header, h2_second_byte,
+    h2_sequence,
 };

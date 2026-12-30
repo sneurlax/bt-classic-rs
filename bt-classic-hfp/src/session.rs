@@ -7,7 +7,9 @@ use bt_classic_core::{
     ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
 };
 use bt_classic_rfcomm::{MAX_DATA_EVENT, RfcommEvent, RfcommSession, ServerChannel};
-use bt_classic_sbc::msbc::{MSBC_PACKET_LEN, MSBC_PCM_SAMPLES, MsbcDecoder, MsbcEncoder};
+use bt_classic_sbc::msbc::{
+    MSBC_PACKET_LEN, MSBC_PCM_SAMPLES, MsbcDecoder, MsbcDeframer, MsbcEncoder, MsbcUnit,
+};
 use bt_core::collections::Deque;
 use bt_core::{BdAddr, ConnHandle, Duration, HostRejectReason, Instant, Status};
 
@@ -147,6 +149,7 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     rx_pcm: PcmRing<'a, i16>,
     encoder: MsbcEncoder,
     decoder: MsbcDecoder,
+    deframer: MsbcDeframer,
     tx_pcm_scratch: [i16; MSBC_PCM_SAMPLES],
     rx_pcm_scratch: [i16; MSBC_PCM_SAMPLES],
     tx_scratch: [u8; SCO_PACKET],

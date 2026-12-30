@@ -9,13 +9,14 @@
 //!
 //! - the two-octet H2 synchronization and sequence header;
 //! - the fixed 60-octet SCO/eSCO packet layout (H2, SBC frame, one pad octet);
+//! - reassembly of those packets from HCI payloads of any size;
 //! - sequence-gap reporting and simple repeat-and-decay packet-loss
 //!   concealment.
 //!
 //! H2 packets are produced by [`MsbcEncoder::encode_packet`] and consumed by
-//! [`MsbcDecoder::decode_packet`]. Use [`MsbcEncoder::encode_frame`] and
-//! [`MsbcDecoder::decode_frame`] when the surrounding transport already
-//! handles H2 framing.
+//! [`MsbcDecoder::decode_packet`]. [`MsbcDeframer`] finds them in the received
+//! octets. Use [`MsbcEncoder::encode_frame`] and [`MsbcDecoder::decode_frame`]
+//! when the surrounding transport already handles H2 framing.
 //!
 //! # Example
 //!
@@ -175,6 +176,106 @@ impl MsbcEncoder {
         out[1] = header[1];
         out[MSBC_PACKET_LEN - 1] = 0;
         Ok(MSBC_PACKET_LEN)
+    }
+}
+
+/// What [`MsbcDeframer::push`] found in the received octets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsbcUnit<'a> {
+    /// An H2 header and its SBC frame, for [`MsbcDecoder::decode_packet`].
+    Packet(&'a [u8]),
+    /// The time of one packet passed without one. Fill it with
+    /// [`MsbcDecoder::conceal`].
+    Missing,
+}
+
+/// Finds H2-framed mSBC packets in the octets of a synchronous link.
+///
+/// The controller picks the HCI payload size, and neither it nor the peer has to
+/// align an mSBC packet with the start of a payload.
+#[derive(Clone, Debug)]
+pub struct MsbcDeframer {
+    packet: [u8; H2_HEADER_LEN + MSBC_FRAME_LEN],
+    len: usize,
+    /// Octets since the last packet.
+    idle: usize,
+    /// The next sequence number, once there was a packet.
+    sequence: Option<u8>,
+    /// Packets that the sequence number shows were never delivered.
+    skipped: u8,
+}
+
+impl Default for MsbcDeframer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MsbcDeframer {
+    /// Creates a deframer that searches for the first packet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            packet: [0; H2_HEADER_LEN + MSBC_FRAME_LEN],
+            len: 0,
+            idle: 0,
+            sequence: None,
+            skipped: 0,
+        }
+    }
+
+    /// Drops a partial packet and searches again.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Takes the next received octet, or `None` for one that was lost.
+    pub fn push(&mut self, octet: Option<u8>) -> Option<MsbcUnit<'_>> {
+        self.idle += 1;
+        let expected = match (self.len, octet) {
+            (_, None) => false,
+            (0, Some(octet)) => octet == H2_SYNC,
+            (1, Some(octet)) => h2_sequence(octet).is_some(),
+            (2, Some(octet)) => octet == MSBC_SYNC_WORD,
+            _ => true,
+        };
+        if !expected {
+            self.len = 0;
+        }
+        if let Some(octet) = octet
+            && (expected || octet == H2_SYNC)
+        {
+            self.packet[self.len] = octet;
+            self.len += 1;
+        }
+        if self.len == H2_HEADER_LEN + 1 {
+            let sequence = h2_sequence(self.packet[1]);
+            if let (Some(sequence), Some(next)) = (sequence, self.sequence) {
+                self.skipped = sequence.wrapping_sub(next) & 0x03;
+            }
+            self.sequence = sequence;
+        }
+        if self.skipped > 0 {
+            self.skipped -= 1;
+            return Some(MsbcUnit::Missing);
+        }
+        if self.len == self.packet.len() {
+            self.len = 0;
+            self.idle = 0;
+            self.count_packet();
+            return Some(MsbcUnit::Packet(&self.packet));
+        }
+        // A packet that has started may only be out of step with the last one.
+        if self.len == 0 && self.idle >= MSBC_PACKET_LEN {
+            self.idle -= MSBC_PACKET_LEN;
+            self.count_packet();
+            return Some(MsbcUnit::Missing);
+        }
+        None
+    }
+
+    fn count_packet(&mut self) {
+        self.sequence = self.sequence.map(|sequence| (sequence + 1) & 0x03);
     }
 }
 

@@ -133,6 +133,10 @@ struct Harness {
     /// Drop Hands-Free commands containing this pattern before the Audio
     /// Gateway facade sees them, emulating a gateway that never answers.
     suppress_agent_input: Option<Vec<u8>>,
+    /// HCI payload size of the Hands-Free unit's controller, unless it hands
+    /// over the packets as they were sent, and the octets it still holds.
+    sco_payload: Option<usize>,
+    sco_stream: Vec<u8>,
 }
 
 impl Harness {
@@ -301,6 +305,8 @@ impl Harness {
             sco_handle: ConnHandle::new(2).unwrap(),
             hands_free_audio: false,
             suppress_agent_input: None,
+            sco_payload: None,
+            sco_stream: Vec::new(),
         };
         harness.drain_initial_events();
         harness
@@ -412,17 +418,23 @@ impl Harness {
             .expect("apply Hands-Free action");
         }
 
-        while let Some(data) = self.sco_a.captured.pop_front() {
-            self.hands_free
-                .handle_core_event(
-                    now,
-                    &Event::ScoData {
-                        handle: self.sco_handle,
-                        packet_status: PacketStatusFlag::CorrectlyReceived,
-                        data: &data,
-                    },
-                )
-                .unwrap();
+        while let Some(sent) = self.sco_a.captured.pop_front() {
+            self.sco_stream.extend_from_slice(&sent);
+            let size = self.sco_payload.unwrap_or(sent.len());
+            let whole = self.sco_stream.len() / size * size;
+            for data in self.sco_stream[..whole].chunks(size) {
+                self.hands_free
+                    .handle_core_event(
+                        now,
+                        &Event::ScoData {
+                            handle: self.sco_handle,
+                            packet_status: PacketStatusFlag::CorrectlyReceived,
+                            data,
+                        },
+                    )
+                    .unwrap();
+            }
+            self.sco_stream.drain(..whole);
         }
         while let Some(data) = self.sco_b.captured.pop_front() {
             self.agent
@@ -977,7 +989,22 @@ fn wideband_codec_negotiation_uses_msbc() {
 
 #[test]
 fn wideband_pcm_round_trip_keeps_the_tone() {
-    let mut harness = Harness::wideband();
+    check_wideband_tone(Harness::wideband());
+}
+
+/// The controller picks the payload size, and the packets of the peer can start
+/// anywhere in a payload.
+#[test]
+fn wideband_audio_does_not_depend_on_the_payload_size() {
+    for (size, start) in [(60, 20), (24, 0), (30, 0), (48, 7)] {
+        let mut harness = Harness::wideband();
+        harness.sco_payload = Some(size);
+        harness.sco_stream = vec![0; start];
+        check_wideband_tone(harness);
+    }
+}
+
+fn check_wideband_tone(mut harness: Harness) {
     harness.wait_for_slc();
 
     harness.agent.incoming_call(harness.pair.now, None).unwrap();

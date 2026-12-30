@@ -29,6 +29,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.selected_codec = codec;
         self.encoder.reset();
         self.decoder.reset();
+        self.deframer.reset();
         self.tx_pcm.clear();
         self.rx_pcm.clear();
         self.next_audio = None;

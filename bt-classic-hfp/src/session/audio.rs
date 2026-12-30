@@ -339,11 +339,13 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         packet_status: PacketStatusFlag,
         data: &[u8],
     ) {
-        if self.sco_handle != Some(handle) || packet_status != PacketStatusFlag::CorrectlyReceived {
+        if self.sco_handle != Some(handle) {
             return;
         }
+        let good = packet_status == PacketStatusFlag::CorrectlyReceived;
         let mut dropped = 0;
         match self.selected_codec {
+            AudioCodec::Cvsd if !good => return,
             AudioCodec::Cvsd => {
                 for &byte in data {
                     if self.rx_pcm.push_back((byte as i8 as i16) << 8).is_err() {
@@ -354,20 +356,24 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             AudioCodec::Msbc => {
                 let Self {
                     decoder,
+                    deframer,
                     rx_pcm_scratch,
                     rx_pcm,
                     ..
                 } = self;
-                let samples = match decoder.decode_packet(data, rx_pcm_scratch) {
-                    Ok(frame) => frame.samples,
-                    Err(_) => {
-                        let _ = decoder.conceal(rx_pcm_scratch);
-                        MSBC_PCM_SAMPLES
-                    }
-                };
-                for &sample in &rx_pcm_scratch[..samples] {
-                    if rx_pcm.push_back(sample).is_err() {
-                        dropped += 1;
+                for &octet in data {
+                    // A damaged payload still takes up its time on the link.
+                    let result = match deframer.push(good.then_some(octet)) {
+                        Some(MsbcUnit::Packet(packet)) => decoder
+                            .decode_packet(packet, rx_pcm_scratch)
+                            .map(|frame| frame.samples),
+                        Some(MsbcUnit::Missing) => decoder.conceal(rx_pcm_scratch),
+                        None => continue,
+                    };
+                    for &sample in &rx_pcm_scratch[..result.unwrap_or(0)] {
+                        if rx_pcm.push_back(sample).is_err() {
+                            dropped += 1;
+                        }
                     }
                 }
             }

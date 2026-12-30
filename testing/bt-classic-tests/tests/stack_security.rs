@@ -2632,13 +2632,16 @@ fn security_manager_reinitiates_authentication_after_a_non_bonded_failure() {
     security.handle_event(&event);
     assert!(security.failed());
 
-    // Re-initiation is held by the authentication-failure backoff.
+    // Re-initiation is held by the authentication-failure backoff. No event
+    // reports the end of it, only the deadline does.
     security.service(now, &mut stack);
     assert_eq!(stack.poll_command(), None);
     let later = now.wrapping_add(Duration::from_millis(1_000));
+    assert_eq!(security.next_deadline(), Some(later));
     security.service(later, &mut stack);
     assert_eq!(poll_one(&mut stack).opcode(), op::AUTHENTICATION_REQUESTED);
     assert_eq!(security.stage(), SecurityStage::Authenticating);
+    assert_eq!(security.next_deadline(), None);
 }
 
 /// Forwards every host event to the manager.
@@ -2706,6 +2709,8 @@ fn security_manager_holds_back_only_the_failing_peer() {
     let now = Instant::from_micros(0);
     let controller = FakeController::default();
     let (mut stack, mut security, _) = failing_and_bonded_peer(&controller, now);
+    assert_eq!(security.next_deadline(), None, "nothing waits yet");
+
     controller.link_key_request(&mut stack, now, PEER);
     controller.link_key_request(&mut stack, now, PEER_TWO);
     forward_events(&mut stack, &mut security);
@@ -2715,10 +2720,12 @@ fn security_manager_holds_back_only_the_failing_peer() {
     );
 
     let end = now.wrapping_add(Duration::from_millis(1_000));
+    assert_eq!(security.next_deadline(), Some(end));
     assert_eq!(
         link_key_replies(&mut stack, &controller, &mut security, end),
         [(op::LINK_KEY_REQUEST_NEGATIVE_REPLY, PEER)]
     );
+    assert_eq!(security.next_deadline(), None);
 }
 
 #[test]
@@ -2747,6 +2754,7 @@ fn security_manager_drops_only_the_replies_of_the_lost_link() {
             "follows the lost link: {follows_lost_link}"
         );
         // Nothing is left for the peer that is gone.
+        assert_eq!(security.next_deadline(), None);
         assert_eq!(security.pop_action(), None);
     }
 }
@@ -2801,4 +2809,22 @@ fn security_manager_keeps_the_order_of_waiting_actions() {
         ),
         "{waiting:?}"
     );
+}
+
+/// The link can still be busy when the backoff ends. The event loop must not
+/// spin on a deadline that has passed.
+#[test]
+fn security_manager_reports_no_deadline_that_has_passed() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let (mut stack, mut security, handles) = failing_and_bonded_peer(&controller, now);
+    security.retry_authentication().unwrap();
+    security.service(now, &mut stack);
+    let end = now.wrapping_add(Duration::from_millis(1_000));
+    assert_eq!(security.next_deadline(), Some(end));
+
+    stack.encrypt(end, handles[0], true).unwrap();
+    security.service(end, &mut stack);
+    assert_eq!(security.stage(), SecurityStage::Authenticating);
+    assert_eq!(security.next_deadline(), None);
 }

@@ -545,6 +545,314 @@ mod tests {
     }
 
     #[test]
+    fn fresh_label_reregistration_frees_the_old_label_without_timeout() {
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        for fresh_label in [9u8, 10u8] {
+            let command = Command::RegisterNotification {
+                event: NotificationEvent::TrackChanged,
+                interval: 0,
+            };
+            engine.send_command(Instant::ZERO, command).unwrap();
+            assert!(matches!(
+                engine.poll_action(),
+                Some(L2capAction::Send { .. })
+            ));
+            let interim = [
+                (fresh_label << 4) | 2,
+                0x11,
+                0x0e,
+                0x0f,
+                0x48,
+                0x00,
+                0x00,
+                0x19,
+                0x58,
+                0x31,
+                0,
+                0,
+                9,
+                NotificationEvent::TrackChanged.as_raw(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            engine
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capData {
+                        handle,
+                        cid,
+                        data: &interim,
+                    },
+                )
+                .unwrap();
+            assert_eq!(engine.next_deadline(), None);
+            assert_eq!(engine.pending.iter().flatten().count(), 1);
+        }
+        engine.handle_timeout(Instant::from_micros(60_000_000));
+        assert_eq!(engine.protocol_errors(), 0);
+
+        let changed = [
+            (11u8 << 4) | 2,
+            0x11,
+            0x0e,
+            0x0d,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            0x31,
+            0,
+            0,
+            9,
+            NotificationEvent::TrackChanged.as_raw(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &changed,
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.pending.iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn fresh_label_notifications_do_not_hijack_other_or_replaced_registrations() {
+        // Case 1: all 13 events registered (tx 0..=12); ChangedStable for
+        // VolumeChanged arrives under fresh label 0 (owned by PlaybackStatusChanged).
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        for raw in 1..=13u8 {
+            let event = NotificationEvent::from_raw(raw);
+            engine
+                .send_command(
+                    Instant::ZERO,
+                    Command::RegisterNotification { event, interval: 0 },
+                )
+                .unwrap();
+            let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+                panic!("no command for event {raw}");
+            };
+            let interim = [
+                data[0] | 2,
+                0x11,
+                0x0e,
+                0x0f,
+                0x48,
+                0x00,
+                0x00,
+                0x19,
+                0x58,
+                0x31,
+                0,
+                0,
+                1,
+                raw,
+            ];
+            engine
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capData {
+                        handle,
+                        cid,
+                        data: &interim,
+                    },
+                )
+                .unwrap();
+        }
+        while engine.poll_event().is_some() {}
+
+        let vol_changed_on_tx0 = [
+            0x02,
+            0x11,
+            0x0e,
+            0x0d,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            0x31,
+            0,
+            0,
+            2,
+            NotificationEvent::VolumeChanged.as_raw(),
+            0x42,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &vol_changed_on_tx0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Notification {
+                event: NotificationEvent::VolumeChanged,
+                ..
+            })
+        ));
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Volume { absolute: 0x42, .. })
+        ));
+        assert_eq!(engine.pending.iter().flatten().count(), 12);
+        assert!(engine.pending_by_transaction(0).is_some());
+        assert!(engine.pending_by_transaction(12).is_none());
+
+        // Case 2: PlaybackStatusChanged established on tx 0, TrackChanged awaiting
+        // Interim on tx 1; Interim for TrackChanged arrives under fresh label 0.
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        engine
+            .send_command(
+                Instant::ZERO,
+                Command::RegisterNotification {
+                    event: NotificationEvent::PlaybackStatusChanged,
+                    interval: 0,
+                },
+            )
+            .unwrap();
+        let _ = engine.poll_action();
+        let playback_interim = [
+            0x02,
+            0x11,
+            0x0e,
+            0x0f,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            0x31,
+            0,
+            0,
+            2,
+            NotificationEvent::PlaybackStatusChanged.as_raw(),
+            0x01,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &playback_interim,
+                },
+            )
+            .unwrap();
+        engine
+            .send_command(
+                Instant::ZERO,
+                Command::RegisterNotification {
+                    event: NotificationEvent::TrackChanged,
+                    interval: 0,
+                },
+            )
+            .unwrap();
+        let _ = engine.poll_action();
+        while engine.poll_event().is_some() {}
+
+        let track_interim_on_tx0 = [
+            0x02,
+            0x11,
+            0x0e,
+            0x0f,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            0x31,
+            0,
+            0,
+            9,
+            NotificationEvent::TrackChanged.as_raw(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &track_interim_on_tx0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Notification {
+                event: NotificationEvent::TrackChanged,
+                ..
+            })
+        ));
+        assert_eq!(engine.next_deadline(), None);
+        engine.handle_timeout(Instant::from_micros(60_000_000));
+        assert_eq!(engine.protocol_errors(), 0);
+        assert_eq!(engine.pending.iter().flatten().count(), 2);
+
+        // Case 3: TrackChanged established on tx 0, re-registered on tx 1 (awaiting
+        // Interim); peer answers Interim for TrackChanged under label 0.
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        for _ in 0..2 {
+            engine
+                .send_command(
+                    Instant::ZERO,
+                    Command::RegisterNotification {
+                        event: NotificationEvent::TrackChanged,
+                        interval: 0,
+                    },
+                )
+                .unwrap();
+            let _ = engine.poll_action();
+            engine
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capData {
+                        handle,
+                        cid,
+                        data: &track_interim_on_tx0,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.next_deadline(), None);
+        assert_eq!(engine.pending.iter().flatten().count(), 1);
+        assert!(engine.pending_by_transaction(1).is_some());
+        assert!(engine.pending_by_transaction(0).is_none());
+        engine.handle_timeout(Instant::from_micros(60_000_000));
+        assert_eq!(engine.protocol_errors(), 0);
+    }
+
+    #[test]
     fn offered_mtu_fits_the_message_buffers() {
         let default =
             Engine::<512, 512, 672, 512, 16>::new(AvrcpRole::Controller, AvrcpConfig::default())

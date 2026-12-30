@@ -182,21 +182,9 @@ impl<
         if pdu == PDU_REGISTER_NOTIFICATION
             && matches!(ctype, Ctype::Interim | Ctype::ChangedStable)
         {
-            // Prefer the registration that owns this label, if any.
-            if let Some(pending) = self.pending_by_transaction(transaction)
-                && matches!(
-                    pending.kind,
-                    PendingKind::Vendor {
-                        notification: Some(_),
-                        ..
-                    }
-                )
-            {
-                return Some(transaction);
-            }
             if let Some(&raw) = params.first() {
                 let event = NotificationEvent::from_raw(raw);
-                if let Some(pending) = self.pending.iter().flatten().find(|pending| {
+                let matches_event = |pending: &&Pending| {
                     matches!(
                         pending.kind,
                         PendingKind::Vendor {
@@ -204,10 +192,42 @@ impl<
                             ..
                         } if registered == event
                     )
-                }) {
-                    return Some(pending.transaction);
-                }
+                };
+                let prefer_awaiting = ctype == Ctype::Interim;
+                let found = self
+                    .pending
+                    .iter()
+                    .flatten()
+                    .find(|pending| {
+                        matches_event(pending)
+                            && pending.transaction == transaction
+                            && pending.deadline.is_some() == prefer_awaiting
+                    })
+                    .or_else(|| {
+                        self.pending.iter().flatten().find(|pending| {
+                            matches_event(pending) && pending.deadline.is_some() == prefer_awaiting
+                        })
+                    })
+                    .or_else(|| {
+                        self.pending.iter().flatten().find(|pending| {
+                            matches_event(pending) && pending.transaction == transaction
+                        })
+                    })
+                    .or_else(|| self.pending.iter().flatten().find(matches_event));
+                return found.map(|pending| pending.transaction);
             }
+            return self
+                .pending_by_transaction(transaction)
+                .filter(|pending| {
+                    matches!(
+                        pending.kind,
+                        PendingKind::Vendor {
+                            notification: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .map(|_| transaction);
         }
         self.pending_by_transaction(transaction)
             .map(|_| transaction)

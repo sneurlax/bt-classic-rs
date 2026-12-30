@@ -856,6 +856,15 @@ impl<
         Ok(())
     }
 
+    /// Returns whether a client neither has a channel nor waits for one.
+    ///
+    /// The link's security also moves the state of a transport that nobody uses,
+    /// so [`Self::state`] does not tell.
+    #[must_use]
+    pub fn is_unused(&self) -> bool {
+        self.cid.is_none() && !self.is_opening() && !self.connect_requested
+    }
+
     /// Returns whether a client's channel request has no answer yet.
     fn is_opening(&self) -> bool {
         self.role == ObexRole::Client

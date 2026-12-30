@@ -407,7 +407,6 @@ impl<
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
         self.cancel_discovery();
-        self.handle = None;
         self.transport.disconnect(&mut self.core, now)
     }
 
@@ -582,10 +581,10 @@ impl<
             && self.handle == Some(handle)
         {
             if self.discovery.is_active() {
-                self.discovery.reset();
                 self.core
                     .disconnected_with_link(now, u32::from(handle.raw()), reason.into());
             }
+            self.discovery.reset();
             self.handle = None;
         }
         match event.l2cap() {

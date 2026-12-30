@@ -12,8 +12,8 @@ use bt_classic_avrcp::{
     DefaultAvrcpCoverArt,
 };
 use bt_classic_core::{
-    ChannelDirection, ChannelId, ConnectionResult, Event, L2capAction, L2capChannelParams,
-    PendingActions,
+    ChannelDirection, ChannelId, ConnectionResult, EncryptionEnabled, Event, L2capAction,
+    L2capChannelParams, PendingActions, SecurityState,
 };
 use bt_classic_hfp::{DefaultHfpHandsFree, HfpConfig, HfpFacade};
 use bt_classic_hid::{
@@ -644,6 +644,40 @@ fn obex_clients_report_every_end_of_an_rfcomm_connection() {
     }
 }
 
+/// The peer refuses the SDP channel, while the link still waits for security.
+#[test]
+fn obex_clients_report_a_failed_search() {
+    let now = Instant::from_micros(0);
+    let handle = ConnHandle::new(2).unwrap();
+    let secure = Event::SecurityRequired {
+        handle,
+        addr: BdAddr::new([2; 6]),
+        psm: bt_classic_obex::PSM,
+        requirements: PbapConfig::DEFAULT.security.unwrap(),
+    };
+    let refused = Event::L2capChannelClosed {
+        handle,
+        cid: ChannelId::new(0x0040).unwrap(),
+        psm: bt_classic_core::sdp::SDP_PSM,
+        direction: ChannelDirection::Outbound,
+        reason: Status::SUCCESS,
+    };
+    for_each_obex_client!(|client| {
+        client.handle_core_event(now, &link_up(2)).unwrap();
+        client.connect(now, handle).unwrap();
+        while client.poll_action().is_some() {}
+        client.handle_core_event(now, &secure).unwrap();
+        client.handle_core_event(now, &refused).unwrap();
+        let mut errors = 0;
+        while let Some(event) = client.poll_event() {
+            errors += usize::from(format!("{event:?}").starts_with("Error"));
+        }
+        assert_eq!(errors, 1);
+        client.connect(now, handle).unwrap();
+        assert!(client.poll_action().is_some());
+    });
+}
+
 /// The user cancels while the client looks for the service, and while its
 /// channel opens.
 #[test]
@@ -685,6 +719,95 @@ fn obex_clients_stop_connecting_on_disconnect() {
         assert!(action.contains("Disconnect"), "{action}");
         assert!(client.poll_action().is_none(), "`CONNECT` was sent");
     });
+}
+
+/// The security of the link reaches both bearers of a client. The one that is not
+/// used does not keep the client from becoming idle.
+#[test]
+fn obex_clients_are_idle_after_a_session_on_a_secured_link() {
+    let now = Instant::from_micros(0);
+    let handle = ConnHandle::new(2).unwrap();
+    let encryption = EncryptionEnabled::On;
+    let secured = Event::EncryptionChanged {
+        handle,
+        status: Status::SUCCESS,
+        encryption,
+        key_size: Some(16),
+        security: SecurityState {
+            authenticated: true,
+            encryption,
+            key_size: 16,
+            ..SecurityState::NONE
+        },
+    };
+    macro_rules! check {
+        ($client:expr) => {{
+            let mut client = $client;
+            client.handle_core_event(now, &link_up(2)).unwrap();
+            client.handle_core_event(now, &secured).unwrap();
+            client
+                .connect_direct(now, handle, bt_classic_obex::PSM)
+                .unwrap();
+            for event in [
+                obex_channel_opened(),
+                obex_accepted(),
+                obex_channel_closed(),
+            ] {
+                while client.poll_action().is_some() {}
+                client.handle_core_event(now, &event).unwrap();
+                while client.poll_event().is_some() {}
+            }
+            assert_eq!(format!("{:?}", client.state()), "Idle");
+            assert_eq!(client.bearer(), None);
+        }};
+    }
+    check!(DefaultPbapClient::new(PbapConfig::DEFAULT).unwrap());
+    check!(DefaultMapClient::new(MapConfig::DEFAULT).unwrap());
+}
+
+/// A download fills the event queue of the client, so the end of its session is not
+/// reported. The next session still starts without the old operation.
+#[test]
+fn map_client_pushes_a_message_after_its_queue_was_full() {
+    let now = Instant::from_micros(0);
+    let handle = ConnHandle::new(2).unwrap();
+    let parameters = bt_classic_map::ApplicationParameters::new();
+    let config = MapConfig {
+        security: None,
+        ..MapConfig::DEFAULT
+    };
+    let mut client = DefaultMapClient::new(config).unwrap();
+    for push in [false, true] {
+        client.handle_core_event(now, &link_up(2)).unwrap();
+        client
+            .connect_direct(now, handle, bt_classic_obex::PSM)
+            .unwrap();
+        for event in [obex_channel_opened(), obex_accepted()] {
+            while client.poll_action().is_some() {}
+            client.handle_core_event(now, &event).unwrap();
+            while client.poll_event().is_some() {}
+        }
+        if push {
+            client
+                .push_message(now, b"telecom", &parameters, b"text", true)
+                .unwrap();
+            break;
+        }
+        client.get_message(now, b"1", &parameters).unwrap();
+        while client.poll_action().is_some() {}
+        // Continue, single-response mode on, one octet of body.
+        let part = Event::L2capData {
+            handle,
+            cid: ChannelId::new(0x0050).unwrap(),
+            data: &[0x90, 0, 9, 0x97, 1, 0x48, 0, 4, b'a'],
+        };
+        for _ in 0..4 {
+            client.handle_core_event(now, &part).unwrap();
+        }
+        client.handle_core_event(now, &link_down(2)).unwrap();
+        assert_ne!(client.events_dropped(), 0);
+        while client.poll_event().is_some() {}
+    }
 }
 
 /// Cover art comes from the device that plays the music. The host has links to

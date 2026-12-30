@@ -36,7 +36,10 @@ enum SrmState {
 enum ClientOperation {
     Disconnect,
     Get,
-    Put,
+    /// `last` tells whether the packet with the end of the body was sent.
+    Put {
+        last: bool,
+    },
     Abort,
     SetPath,
 }
@@ -275,6 +278,12 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
     #[must_use]
     pub const fn state(&self) -> ObexState {
         self.state
+    }
+
+    /// Returns whether a client multi-packet `PUT` is waiting for more body chunks.
+    #[must_use]
+    pub const fn is_putting(&self) -> bool {
+        matches!(self.active, Some(ClientOperation::Put { last: false }))
     }
 
     /// Returns the opaque link identifier, once connected.
@@ -639,12 +648,14 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         self.require_client_connected()?;
         let first = match self.active {
             None => true,
-            Some(ClientOperation::Put) => false,
+            Some(ClientOperation::Put { .. }) => false,
             Some(_) => return Err(Error::UnexpectedState),
         };
         self.send_put(&request, first)?;
         self.srm = SrmState::Disabled;
-        self.begin(ClientOperation::Put);
+        self.begin(ClientOperation::Put {
+            last: request.end_of_body,
+        });
         Ok(())
     }
 
@@ -1096,7 +1107,13 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         }
 
         if code.is_continue() {
-            if kind == ClientOperation::Get && !matches!(self.srm, SrmState::Active) {
+            if kind == (ClientOperation::Put { last: false }) {
+                // The next packet is the application's.
+                self.state = ObexState::Connected;
+                self.deadline = None;
+                return Ok(());
+            }
+            if kind == ClientOperation::Get && !self.srm_active() {
                 self.send_get_continuation()?;
             }
             self.arm_deadline();
@@ -1684,5 +1701,46 @@ mod tests {
             assert_eq!(session.is_connected(), keeps_session, "request {index}");
             assert_eq!(session.take_disconnect(), !keeps_session);
         }
+    }
+
+    /// Queues one response for a client session and returns what it sends next.
+    fn answer(session: &mut TestSession, code: u8, srm: bool, body: Option<&[u8]>) -> Option<u8> {
+        let mut buffer = [0u8; 64];
+        let mut writer = PacketWriter::response(&mut buffer, code).unwrap();
+        if srm {
+            writer.add_srm(1).unwrap();
+        }
+        if let Some(body) = body {
+            writer
+                .add_body(body, code == packet::response::SUCCESS)
+                .unwrap();
+        }
+        let packet = writer.finish().unwrap();
+        session.received(Instant::ZERO, packet).unwrap();
+        session.poll_packet().map(|packet| packet[0])
+    }
+
+    #[test]
+    fn put_continues_when_the_peer_asks_for_more() {
+        let mut session = connected_client();
+        let now = Instant::ZERO;
+        session.put(now, None, None, None, b"one", false).unwrap();
+        session.poll_packet().unwrap();
+        assert!(session.put(now, None, None, None, b"two", true).is_err());
+
+        assert_eq!(
+            answer(&mut session, packet::response::CONTINUE, false, None),
+            None
+        );
+        // The application may take its time, but it cannot start anything else.
+        assert_eq!(session.next_deadline(), None);
+        assert!(session.get(now, b"type", None, None).is_err());
+        session.put(now, None, None, None, b"two", true).unwrap();
+        let packet = session.poll_packet().unwrap();
+        assert_eq!(packet[0], packet::opcode::PUT_FINAL);
+        assert!(session.next_deadline().is_some());
+
+        answer(&mut session, packet::response::SUCCESS, false, None);
+        session.get(now, b"type", None, None).unwrap();
     }
 }

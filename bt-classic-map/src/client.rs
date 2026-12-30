@@ -470,7 +470,7 @@ impl<
     pub fn put_body(&mut self, now: Instant, body: &[u8], end_of_body: bool) -> Result<(), Error> {
         self.now = now;
         self.require_connected()?;
-        if !matches!(self.active, Some(ObjectType::Message)) {
+        if !matches!(self.active, Some(ObjectType::Message)) || !self.core.is_putting() {
             return Err(Error::UnexpectedState);
         }
         match self.bearer {
@@ -822,6 +822,10 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         self.require_connected()?;
+        if self.active.is_some() {
+            // The session would take this for the next chunk of that object.
+            return Err(Error::UnexpectedState);
+        }
         let mut encoded = [0u8; bt_classic_obex::MAX_APPLICATION_PARAMETERS];
         let parameter_length = parameters.encode(&mut encoded)?;
         let request = PutRequest {

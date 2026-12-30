@@ -365,7 +365,7 @@ impl<
     /// Continues the active event report with another body chunk.
     pub fn put_body(&mut self, now: Instant, body: &[u8], end_of_body: bool) -> Result<(), Error> {
         self.now = now;
-        if !self.active {
+        if !self.active || !self.core.is_putting() {
             return Err(Error::UnexpectedState);
         }
         match self.bearer {

@@ -274,18 +274,9 @@ impl<
         now: Instant,
         attributes: &[u8],
     ) -> Result<(), Error> {
-        if attributes.len() > usize::from(u8::MAX) {
-            return Err(Error::InvalidParameter);
-        }
-        let mut encoded = [0u8; 256];
-        encoded[0] = attributes.len() as u8;
-        encoded[1..1 + attributes.len()].copy_from_slice(attributes);
-        let len = 1 + attributes.len();
         self.engine.send_command(
             now,
-            Command::GetCurrentPlayerApplicationSettingValue {
-                attributes: AttributeIds::new(&encoded[1..len]),
-            },
+            Command::GetCurrentPlayerApplicationSettingValue { attributes },
         )
     }
 

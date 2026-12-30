@@ -140,26 +140,36 @@ fn the_controller_can_change_the_device_at_any_point() {
 }
 
 /// Turns to the other target and back before the first one has answered.
-#[test]
-fn the_controller_can_come_back_at_any_point() {
-    for (first, second) in (0..144).map(|index| (index % 12, index / 12)) {
+fn comes_back_to_the_target(connect: fn(&mut AvrcpNet, usize)) {
+    for (first, second) in (0..400).map(|index| (index % 20, index / 20)) {
         let mut net = net(None);
         net.link_up(OTHER);
         net.link_up(NAMED);
         for (peer, steps) in [(NAMED, first), (OTHER, second)] {
-            let facade = &mut net.local.facade;
-            facade.connect_direct(net.now, handle(peer)).unwrap();
+            connect(&mut net, peer);
             for _ in 0..steps {
                 net.step();
             }
             net.local.facade.disconnect(net.now).unwrap();
         }
-        let facade = &mut net.local.facade;
-        facade.connect_direct(net.now, handle(NAMED)).unwrap();
+        connect(&mut net, NAMED);
         net.settle();
         let channels = net.channels();
         assert!(is_up_with(&net, NAMED), "{first}, {second}: {channels:?}");
     }
+}
+
+#[test]
+fn the_controller_can_come_back_at_any_point() {
+    comes_back_to_the_target(connect);
+}
+
+#[test]
+fn a_direct_connection_can_come_back_at_any_point() {
+    comes_back_to_the_target(|net, peer| {
+        let facade = &mut net.local.facade;
+        facade.connect_direct(net.now, handle(peer)).unwrap();
+    });
 }
 
 /// A direct connection does not wait for the end of the attempt before it.

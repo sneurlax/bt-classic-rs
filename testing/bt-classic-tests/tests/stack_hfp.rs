@@ -1261,6 +1261,52 @@ fn security_is_required_before_discovery() {
 }
 
 #[test]
+fn disconnect_ends_a_connect_that_is_still_waiting() {
+    let handle = ConnHandle::new(1).unwrap();
+    let now = Instant::from_micros(0);
+    let connected = Event::Connected {
+        handle,
+        addr: PEER_B,
+        role: Role::Central,
+        encryption: Default::default(),
+    };
+
+    // The link comes up only after the application has given up.
+    let mut hands_free =
+        DefaultHfpHandsFree::new(HfpConfig::hands_free(), shared_pcm::pcm_i16()).unwrap();
+    hands_free.connect(now, PEER_B).unwrap();
+    hands_free.disconnect(now).unwrap();
+    hands_free.handle_core_event(now, &connected).unwrap();
+    assert!(hands_free.poll_action().is_none());
+
+    // The application gives up during the pairing.
+    let config = HfpConfig {
+        security: Some(SecurityRequirements::encrypted()),
+        ..HfpConfig::hands_free()
+    };
+    let mut hands_free = DefaultHfpHandsFree::new(config, shared_pcm::pcm_i16()).unwrap();
+    hands_free.handle_core_event(now, &connected).unwrap();
+    hands_free.connect(now, PEER_B).unwrap();
+    hands_free.disconnect(now).unwrap();
+    let mut security = SecurityState::NONE;
+    security.authenticated = true;
+    security.encryption = EncryptionEnabled::OnAesCcm;
+    security.key_size = 16;
+    hands_free
+        .handle_core_event(
+            now,
+            &Event::AuthenticationComplete {
+                handle: Some(handle),
+                addr: PEER_B,
+                status: Status::SUCCESS,
+                security,
+            },
+        )
+        .unwrap();
+    assert!(hands_free.poll_action().is_none());
+}
+
+#[test]
 fn hfp_records_are_valid_for_the_stack() {
     use bt_classic_core::{sdp::BLUETOOTH_PROFILE_DESCRIPTOR_LIST, sdp::Value};
     use bt_classic_hfp::sdp::{HFP_PROFILE, HFP_VERSION_CVSD, HFP_VERSION_WIDEBAND};

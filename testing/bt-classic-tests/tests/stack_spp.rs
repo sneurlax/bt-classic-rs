@@ -15,7 +15,7 @@ use bt_classic_tests::support::{
     record::{CoreRecord, drain_core},
     spp as shared_spp,
 };
-use bt_core::{Duration, Instant, Role, Status};
+use bt_core::{ConnHandle, Duration, Instant, Role, Status};
 use support::stack::{PEER_A, PEER_B, Pair};
 
 const SERVER_CHANNEL: u8 = 3;
@@ -543,6 +543,50 @@ fn security_gates_discovery_and_connection() {
         harness.server_events
     );
     harness.exchange_client_to_server();
+}
+
+#[test]
+fn disconnect_ends_a_connect_that_is_still_waiting() {
+    let handle = ConnHandle::new(1).unwrap();
+    let now = Instant::from_micros(0);
+    let connected = Event::Connected {
+        handle,
+        addr: PEER_B,
+        role: Role::Central,
+        encryption: Default::default(),
+    };
+
+    // The link comes up only after the application has given up.
+    let mut client = DefaultSpp::new(SppConfig::default()).unwrap();
+    client.connect(now, PEER_B).unwrap();
+    client.disconnect(now).unwrap();
+    client.handle_core_event(now, &connected).unwrap();
+    assert!(client.poll_action().is_none());
+
+    // The application gives up during the pairing.
+    let mut client = DefaultSpp::new(
+        SppConfig::default().with_security(Some(SecurityRequirements::encrypted())),
+    )
+    .unwrap();
+    client.handle_core_event(now, &connected).unwrap();
+    client.connect(now, PEER_B).unwrap();
+    client.disconnect(now).unwrap();
+    let mut security = SecurityState::NONE;
+    security.authenticated = true;
+    security.encryption = EncryptionEnabled::OnAesCcm;
+    security.key_size = 16;
+    client
+        .handle_core_event(
+            now,
+            &Event::AuthenticationComplete {
+                handle: Some(handle),
+                addr: PEER_B,
+                status: Status::SUCCESS,
+                security,
+            },
+        )
+        .unwrap();
+    assert!(client.poll_action().is_none());
 }
 
 #[test]

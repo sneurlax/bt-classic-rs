@@ -385,6 +385,7 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }

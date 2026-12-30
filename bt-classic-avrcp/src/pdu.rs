@@ -1270,6 +1270,44 @@ pub fn parse_element_attributes(params: &[u8]) -> Result<ElementAttributes<'_>, 
     ElementAttributes::parse(params)
 }
 
+/// Octets before the value of an element attribute.
+pub(crate) const ELEMENT_ATTRIBUTE_HEADER_LEN: usize = 8;
+
+/// Cuts the longest values until all of them take at most `room` octets.
+pub(crate) fn cut_longest_values(attributes: &mut [ElementAttribute<'_>], room: usize) {
+    let total = attributes.iter().fold(0usize, |acc, attribute| {
+        acc.saturating_add(attribute.value.len())
+    });
+    if total <= room {
+        return;
+    }
+    let (mut low, mut high) = (0usize, room);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let used = attributes.iter().fold(0usize, |acc, attribute| {
+            acc.saturating_add(attribute.value.len().min(mid))
+        });
+        if used <= room {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    for attribute in attributes {
+        if attribute.value.len() > low {
+            attribute.value = &attribute.value[..whole_characters(&attribute.value[..low])];
+        }
+    }
+}
+
+/// Returns how much of `text` can stay without splitting its last character.
+fn whole_characters(text: &[u8]) -> usize {
+    match core::str::from_utf8(text) {
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        _ => text.len(),
+    }
+}
+
 /// Encodes a `GetElementAttributes` response.
 pub fn encode_element_attributes_response(
     attributes: &[ElementAttribute<'_>],

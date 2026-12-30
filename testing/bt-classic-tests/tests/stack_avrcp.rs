@@ -6,8 +6,8 @@ mod support;
 
 use bt_classic_avrcp::{
     AvrcpConfig, AvrcpController, AvrcpCoverArt, AvrcpCoverArtConfig, AvrcpRole, AvrcpState,
-    AvrcpStatus, AvrcpTarget, CoverArtKind, ElementAttributes, ImageHandle, NotificationEvent,
-    PassthroughOperation, PlayStatus, TargetConfig, avrcp_target_record,
+    AvrcpStatus, AvrcpTarget, CoverArtKind, ElementAttributes, ImageHandle, MetadataConfig,
+    NotificationEvent, PassthroughOperation, PlayStatus, TargetConfig, avrcp_target_record,
     pdu::{
         MEDIA_ATTRIBUTE_ARTIST, MEDIA_ATTRIBUTE_DEFAULT_COVER_ART, MEDIA_ATTRIBUTE_TITLE,
         PDU_GET_TOTAL_NUMBER_OF_ITEMS, PDU_SET_BROWSED_PLAYER, SCOPE_MEDIA_PLAYER,
@@ -30,6 +30,14 @@ const COVER_ART_PSM: u16 = 0x1001;
 const TARGET_FEATURES: u16 = 0x0171;
 const COVER_ART_HANDLE: &str = "1234567";
 const IMAGE_CHUNK: usize = 256;
+const METADATA: MetadataConfig = MetadataConfig {
+    title: b"Title",
+    artist: b"Artist",
+    album: b"Album",
+    genre: b"Rock",
+    track_number: 3,
+    total_tracks: 9,
+};
 const THUMBNAIL: &[u8] = b"\xff\xd8linked-thumbnail\xff\xd9";
 const PROPERTIES: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<image-properties version=\"1.0\">\n<handle>1234567</handle>\n<name>cover.jpg</name>\n<format>JPEG</format>\n<size>700</size>\n<width>300</width>\n<height>300</height>\n<bits-per-pixel>24</bits-per-pixel>\n<encoding>JPEG</encoding>\n</image-properties>";
 
@@ -112,6 +120,15 @@ impl Harness {
         controller_params: L2capChannelParams,
         target_params: L2capChannelParams,
     ) -> Self {
+        Self::with_metadata(METADATA, srm, controller_params, target_params)
+    }
+
+    fn with_metadata(
+        metadata: MetadataConfig,
+        srm: bool,
+        controller_params: L2capChannelParams,
+        target_params: L2capChannelParams,
+    ) -> Self {
         let target_config = HostConfig {
             sdp: SdpConfig {
                 services: TARGET_DATABASE,
@@ -153,14 +170,7 @@ impl Harness {
         let mut target = AvrcpTarget::new(AvrcpConfig {
             control_params: target_params,
             target: TargetConfig {
-                metadata: bt_classic_avrcp::MetadataConfig {
-                    title: b"Title",
-                    artist: b"Artist",
-                    album: b"Album",
-                    genre: b"Rock",
-                    track_number: 3,
-                    total_tracks: 9,
-                },
+                metadata,
                 play_status: PlayStatus::Playing,
                 track_length_ms: 123_000,
                 track_position_ms: 4_000,
@@ -590,6 +600,40 @@ fn control_commands_round_trip() {
             .iter()
             .any(|event| matches!(event, Seen::SubunitInfo { page: 0 }))
     );
+}
+
+/// The attributes share one AV/C frame. A title that fills it alone must not cost
+/// the controller the whole answer.
+#[test]
+fn a_long_title_is_shortened_and_the_rest_arrives() {
+    static TITLE: [u8; 600] = [b'a'; 600];
+    let basic = L2capChannelParams::basic(DEFAULT_MTU);
+    let metadata = MetadataConfig {
+        title: &TITLE,
+        ..METADATA
+    };
+    let mut harness = Harness::with_metadata(metadata, true, basic, basic);
+    harness
+        .controller
+        .get_element_attributes(harness.pair.now, 0, &[])
+        .unwrap();
+    harness.drive(64);
+
+    let metadata = harness
+        .controller_seen
+        .iter()
+        .find_map(|event| match event {
+            Seen::Metadata(data) => Some(data),
+            _ => None,
+        })
+        .expect("metadata event");
+    let attributes: Vec<_> = ElementAttributes::parse(metadata).unwrap().collect();
+    let value = |id| {
+        let attribute = attributes.iter().find(|attribute| attribute.id == id);
+        attribute.expect("requested attribute").value
+    };
+    assert!((300..600).contains(&value(MEDIA_ATTRIBUTE_TITLE).len()));
+    assert_eq!(value(MEDIA_ATTRIBUTE_ARTIST), b"Artist");
 }
 
 #[test]

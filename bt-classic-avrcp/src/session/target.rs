@@ -233,8 +233,15 @@ impl<
             count += 1;
         }
 
+        let frame_limit = CONTROL_MESSAGE.min(avc::MAX_FRAME_LEN);
+        let max_count = frame_limit.saturating_sub(avc::VENDOR_HEADER_LEN + 1)
+            / pdu::ELEMENT_ATTRIBUTE_HEADER_LEN;
+        let attributes = &mut attributes[..count.min(max_count)];
+        let overhead =
+            avc::VENDOR_HEADER_LEN + 1 + pdu::ELEMENT_ATTRIBUTE_HEADER_LEN * attributes.len();
+        pdu::cut_longest_values(attributes, frame_limit.saturating_sub(overhead));
         let mut response = [0u8; CONTROL_MESSAGE];
-        let len = pdu::encode_element_attributes_response(&attributes[..count], &mut response)?;
+        let len = pdu::encode_element_attributes_response(attributes, &mut response)?;
         self.respond_implemented(transaction, PDU_GET_ELEMENT_ATTRIBUTES, &response[..len])
     }
 

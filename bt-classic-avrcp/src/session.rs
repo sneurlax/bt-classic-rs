@@ -877,6 +877,42 @@ mod tests {
     }
 
     #[test]
+    fn target_cuts_long_metadata_to_one_frame() {
+        static TITLE: &str = "\u{434}"; // two octets
+        static LONG: [u8; 400] = {
+            let mut text = [0; 400];
+            let mut at = 0;
+            while at < text.len() {
+                text[at] = TITLE.as_bytes()[at % 2];
+                at += 1;
+            }
+            text
+        };
+        let (mut engine, handle, cid) = connected(AvrcpRole::Target);
+        engine.target.metadata.title = &LONG;
+        engine.target.metadata.artist = b"artist";
+        engine.target.metadata.album = &LONG;
+        let command = [
+            0x10, 0x11, 0x0e, 0x01, 0x48, 0x00, 0x00, 0x19, 0x58, 0x20, 0, 0, 9, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ];
+        let data = Event::L2capData {
+            handle,
+            cid,
+            data: &command,
+        };
+        engine.handle_core_event(Instant::ZERO, &data).unwrap();
+        let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+            panic!("no answer");
+        };
+        assert!(data.len() <= 515);
+        let mut attributes = pdu::parse_element_attributes(&data[13..]).unwrap();
+        let title = attributes.next().unwrap().value;
+        assert!(title.len() > 200 && core::str::from_utf8(title).is_ok());
+        assert_eq!(attributes.next().unwrap().value, b"artist");
+    }
+
+    #[test]
     fn failed_discovery_falls_back_to_the_control_psm() {
         let mut engine =
             Engine::<512, 512, 672, 512, 16>::new(AvrcpRole::Controller, AvrcpConfig::default())

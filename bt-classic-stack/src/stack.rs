@@ -24,9 +24,9 @@ use bt_classic_avrcp::DefaultAvrcpController;
 #[cfg(feature = "avrcp-target")]
 use bt_classic_avrcp::DefaultAvrcpTarget;
 #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
-use bt_classic_hfp::{HfpCore, HfpRole, HfpState};
+use bt_classic_hfp::{HfpCore, HfpRole};
 #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
-use bt_classic_hsp::{HspCore, HspRole, HspState};
+use bt_classic_hsp::{HspCore, HspRole};
 #[cfg(feature = "map-server")]
 use bt_classic_map::{DefaultMapNotificationServer, DefaultMapServer};
 #[cfg(any(feature = "pbap-server", feature = "map-server"))]
@@ -34,7 +34,7 @@ use bt_classic_obex::ObexActionSource;
 #[cfg(feature = "pbap-server")]
 use bt_classic_pbap::DefaultPbapServer;
 #[cfg(feature = "spp")]
-use bt_classic_spp::{SppCore, SppState, SppView};
+use bt_classic_spp::{SppCore, SppView};
 
 #[cfg(any(feature = "a2dp-source", feature = "a2dp-sink"))]
 use crate::config::A2dpRoleConfig;
@@ -1225,7 +1225,7 @@ impl<
                     let borrowed = event.as_event();
                     let slot = match event {
                         RoutedRfcommEvent::Opened { dlci, .. } => {
-                            let slot = self.infer_slot();
+                            let slot = self.infer_slot(dlci);
                             if let Some(slot) = slot {
                                 self.mux.bind(dlci, slot);
                             }
@@ -1346,22 +1346,27 @@ impl<
         error.map_or(Ok(()), Err)
     }
 
-    fn infer_slot(&mut self) -> Option<Slot> {
+    /// Finds the facade that asked for this outgoing DLC.
+    fn infer_slot(&mut self, dlci: u8) -> Option<Slot> {
+        let channel = ServerChannel::new(bt_classic_rfcomm::frame::server_channel(dlci));
         #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
         if let Some(hsp) = self.hsp.as_ref()
-            && hsp.state() == HspState::Connecting
+            && channel.is_some()
+            && hsp.requested_channel() == channel
         {
             return Some(Slot::Hsp);
         }
         #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
         if let Some(hfp) = self.hfp.as_ref()
-            && hfp.state() == HfpState::Connecting
+            && channel.is_some()
+            && hfp.requested_channel() == channel
         {
             return Some(Slot::Hfp);
         }
         #[cfg(feature = "spp")]
         if let Some(spp) = &self.spp
-            && spp.state() == SppState::Connecting
+            && channel.is_some()
+            && spp.requested_channel() == channel
         {
             return Some(Slot::Spp);
         }

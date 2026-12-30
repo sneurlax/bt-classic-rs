@@ -3,8 +3,8 @@
 use bt_core::error::Error;
 use bt_core::wire::Writer;
 
+use super::element::{Element, ElementHeader, ElementType, MAX_ELEMENTS, Value, header_state};
 use super::error::SdpError;
-use super::{element::Element, element::ElementType, element::MAX_ELEMENTS, element::Value};
 use bt_core::Uuid;
 
 /// SDP error response PDU.
@@ -701,9 +701,9 @@ pub fn parse_response(pdu_id: u8, parameters: &[u8]) -> Result<Response<'_>, Sdp
 
 fn parse_attribute_response(parameters: &[u8]) -> Result<(AttributeList<'_>, &[u8]), SdpError> {
     let region = attribute_region(parameters)?;
-    let data = sequence_payload(region);
-    validate_attribute_pairs(data)?;
     let continuation = parse_continuation(&parameters[2 + region.len()..])?;
+    let (data, outer_truncated) = sequence_payload(region, !continuation.is_empty())?;
+    validate_attribute_pairs(data, outer_truncated || !continuation.is_empty())?;
     Ok((AttributeList::new(data), continuation))
 }
 
@@ -711,12 +711,50 @@ fn parse_attribute_lists_response(
     parameters: &[u8],
 ) -> Result<(AttributeLists<'_>, &[u8]), SdpError> {
     let region = attribute_region(parameters)?;
-    let records = AttributeLists::new(sequence_payload(region));
-    for list in records.iter() {
-        validate_attribute_pairs(list.as_bytes())?;
-    }
     let continuation = parse_continuation(&parameters[2 + region.len()..])?;
-    Ok((records, continuation))
+    let (data, outer_truncated) = sequence_payload(region, !continuation.is_empty())?;
+    let allow_truncated = outer_truncated || !continuation.is_empty();
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        match Element::decode(remaining) {
+            Ok((element, used)) => {
+                if element.element_type() != ElementType::Sequence {
+                    return Err(SdpError::Malformed);
+                }
+                validate_attribute_pairs(element.data(), false)?;
+                remaining = &remaining[used..];
+            }
+            Err(_) => {
+                if !allow_truncated {
+                    return Err(SdpError::Malformed);
+                }
+                match header_state(remaining) {
+                    ElementHeader::Incomplete
+                        if remaining
+                            .first()
+                            .and_then(|&d| ElementType::from_descriptor(d >> 3))
+                            == Some(ElementType::Sequence) =>
+                    {
+                        break;
+                    }
+                    ElementHeader::Complete {
+                        element_type: ElementType::Sequence,
+                        header_len,
+                        data_len,
+                    } if header_len
+                        .checked_add(data_len)
+                        .is_none_or(|total| total > remaining.len()) =>
+                    {
+                        let available = remaining.get(header_len..).unwrap_or(&[]);
+                        validate_attribute_pairs(available, true)?;
+                        break;
+                    }
+                    _ => return Err(SdpError::Malformed),
+                }
+            }
+        }
+    }
+    Ok((AttributeLists::new(data), continuation))
 }
 
 /// Returns the raw attribute bytes of a `ServiceAttributeResponse` or
@@ -750,35 +788,96 @@ pub(crate) fn attribute_continuation(parameters: &[u8]) -> Result<(&[u8], &[u8])
     Ok((region, continuation))
 }
 
-/// Returns the header length and declared payload length when `input` starts
-/// with a sequence element whose declared length exceeds the bytes present.
-///
-/// A partial response advertises the sequence length of the complete assembled
-/// list even though only a prefix is included (Core Spec Vol 3 Part B §4.3).
-pub(crate) fn incomplete_sequence(input: &[u8]) -> Option<(usize, usize)> {
-    let (element_type, header_len, declared) = super::element::header(input)?;
-    if element_type != ElementType::Sequence {
-        return None;
-    }
-    let available = input.len().checked_sub(header_len)?;
-    (declared > available).then_some((header_len, declared))
+/// How an outer attribute-list sequence in a partial response was split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartialOuterSequence {
+    /// The response ends inside the outer `Sequence` header itself (for
+    /// example 2 octets of a 3-octet `0x36` header or 2..=4 octets of a
+    /// 5-octet `0x37` header).
+    Header { raw_len: usize },
+    /// The outer `Sequence` header is complete, and its declared payload
+    /// length exceeds the payload octets present in this PDU.
+    Payload {
+        header_len: usize,
+        declared: usize,
+        available: usize,
+    },
 }
 
-/// Returns the payload of the outer SEQUENCE element.
+/// Returns how `input` is split when it starts with an incomplete outer
+/// sequence element.
+///
+/// A partial response advertises the sequence length of the complete assembled
+/// list even though only a prefix is included, and a server may split at any
+/// octet — including inside the outer sequence header (Core Spec Vol 3 Part B
+/// §4.3).
+pub(crate) fn incomplete_sequence(input: &[u8]) -> Option<PartialOuterSequence> {
+    match header_state(input) {
+        ElementHeader::Complete {
+            element_type: ElementType::Sequence,
+            header_len,
+            data_len,
+        } => {
+            let available = input.len().checked_sub(header_len)?;
+            (data_len > available).then_some(PartialOuterSequence::Payload {
+                header_len,
+                declared: data_len,
+                available,
+            })
+        }
+        ElementHeader::Incomplete
+            if input
+                .first()
+                .and_then(|&d| ElementType::from_descriptor(d >> 3))
+                == Some(ElementType::Sequence) =>
+        {
+            Some(PartialOuterSequence::Header {
+                raw_len: input.len(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returns the payload of the outer SEQUENCE element and whether the outer
+/// sequence was truncated.
 ///
 /// A peer may truncate the attribute list to fit a response while leaving the
 /// declared element length pointing past the included bytes (the CSR stack in
 /// some headsets does this). The byte count field is authoritative, so an
 /// element that claims more bytes than are present is clamped instead of
 /// rejected; any incomplete trailing element is ignored by the attribute
-/// reader.
-fn sequence_payload(input: &[u8]) -> &[u8] {
+/// reader. When `allow_incomplete_header` is true (a continuation state is
+/// present), a split inside the outer sequence header itself is accepted as an
+/// empty payload prefix until the header completes in a later PDU.
+fn sequence_payload(
+    input: &[u8],
+    allow_incomplete_header: bool,
+) -> Result<(&[u8], bool), SdpError> {
     match Element::decode(input) {
-        Ok((element, _)) if element.element_type() == ElementType::Sequence => element.data(),
-        Ok(_) => &[],
-        Err(_) => match super::element::header(input) {
-            Some((ElementType::Sequence, header_len, _)) => input.get(header_len..).unwrap_or(&[]),
-            _ => &[],
+        Ok((element, _)) if element.element_type() == ElementType::Sequence => {
+            Ok((element.data(), false))
+        }
+        Ok(_) => Err(SdpError::Malformed),
+        Err(_) => match header_state(input) {
+            ElementHeader::Complete {
+                element_type: ElementType::Sequence,
+                header_len,
+                ..
+            } => Ok((
+                input.get(header_len..).unwrap_or(&input[input.len()..]),
+                true,
+            )),
+            ElementHeader::Incomplete
+                if allow_incomplete_header
+                    && input
+                        .first()
+                        .and_then(|&d| ElementType::from_descriptor(d >> 3))
+                        == Some(ElementType::Sequence) =>
+            {
+                Ok((&input[input.len()..], true))
+            }
+            _ => Err(SdpError::Malformed),
         },
     }
 }
@@ -869,20 +968,31 @@ fn validate_attribute_list(data: &[u8]) -> Result<(), SdpError> {
     Ok(())
 }
 
-fn validate_attribute_pairs(data: &[u8]) -> Result<(), SdpError> {
+fn validate_attribute_pairs(data: &[u8], allow_truncated: bool) -> Result<(), SdpError> {
     let mut remaining = data;
     while !remaining.is_empty() {
-        let Some((id, used)) = decode_pair_element(remaining)? else {
-            // The response ends in the middle of an element. The complete
-            // pairs before it are still usable.
-            return Ok(());
+        let (id, used) = if allow_truncated {
+            let Some(pair) = decode_pair_element(remaining)? else {
+                // The response ends in the middle of an element. The complete
+                // pairs before it are still usable.
+                return Ok(());
+            };
+            pair
+        } else {
+            Element::decode(remaining).map_err(|_| SdpError::Malformed)?
         };
         if id.element_type() != ElementType::Uint || id.value_len() != 2 {
             return Err(SdpError::Malformed);
         }
         remaining = &remaining[used..];
-        let Some((_, used)) = decode_pair_element(remaining)? else {
-            return Ok(());
+        let used = if allow_truncated {
+            let Some((_, used)) = decode_pair_element(remaining)? else {
+                return Ok(());
+            };
+            used
+        } else {
+            let (_, used) = Element::decode(remaining).map_err(|_| SdpError::Malformed)?;
+            used
         };
         remaining = &remaining[used..];
     }
@@ -896,11 +1006,15 @@ fn decode_pair_element(input: &[u8]) -> Result<Option<(Element<'_>, usize)>, Sdp
     }
     match Element::decode(input) {
         Ok((element, used)) => Ok(Some((element, used))),
-        Err(_) => match super::element::header(input) {
-            Some((_, header_len, data_len))
-                if header_len
-                    .checked_add(data_len)
-                    .is_none_or(|total| total > input.len()) =>
+        Err(_) => match header_state(input) {
+            ElementHeader::Incomplete => Ok(None),
+            ElementHeader::Complete {
+                header_len,
+                data_len,
+                ..
+            } if header_len
+                .checked_add(data_len)
+                .is_none_or(|total| total > input.len()) =>
             {
                 Ok(None)
             }
@@ -1471,6 +1585,28 @@ mod tests {
         // truncated element rather than panicking.
         let bytes = [0x27, 0xff, 0xff, 0xff, 0xff];
         assert_eq!(decode_pair_element(&bytes), Ok(None));
+    }
+
+    #[test]
+    fn a_pair_element_can_end_at_every_octet() {
+        // Some servers cut a response wherever the size limit falls, so also
+        // inside the length octets of an element (1-, 2-, and 4-octet lengths).
+        let mut wide = std::vec![0x26, 0x01, 0x00];
+        wide.resize(3 + 0x100, b'x');
+        let huge = [0x27, 0x00, 0x00, 0x00, 0x03, b'a', b'b', b'c'];
+        for element in [
+            &[0x09, 0x00, 0x04][..],
+            &[0x25, 0x02, b'h', b'i'],
+            &wide,
+            &huge,
+        ] {
+            for cut in 0..element.len() {
+                assert_eq!(decode_pair_element(&element[..cut]), Ok(None), "{cut}");
+            }
+            assert!(decode_pair_element(element).unwrap().is_some());
+        }
+        // A descriptor that no element can have is still an error.
+        assert_eq!(decode_pair_element(&[0x1b]), Err(SdpError::Malformed));
     }
 
     #[test]

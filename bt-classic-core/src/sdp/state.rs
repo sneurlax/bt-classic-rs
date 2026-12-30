@@ -198,11 +198,16 @@ impl<const L2CAP_MTU: usize> Client<L2CAP_MTU> {
         self.stream = None;
     }
 
+    fn is_accumulating(&self) -> bool {
+        self.accum_declared != 0 || self.accum_have != 0
+    }
+
     /// Appends a continuation response's raw attribute bytes to the sequence
     /// started by the first response.
     ///
-    /// Returns whether the declared sequence is complete and, when it is not,
-    /// the continuation state from this response.
+    /// Returns whether the declared sequence is complete, still needs another
+    /// continuation, or revealed an oversized `ServiceSearchAttributeResponse`
+    /// that must switch to record streaming.
     fn append_continuation<'a>(
         &mut self,
         data: &'a [u8],
@@ -229,6 +234,76 @@ impl<const L2CAP_MTU: usize> Client<L2CAP_MTU> {
         let (payload, continuation) = pdu::attribute_continuation(parameters)?;
 
         let attribute_start = pdu::HEADER_LEN + 2;
+        if self.accum_declared == 0 {
+            let write_at = attribute_start
+                .checked_add(self.accum_have)
+                .ok_or(SdpError::Malformed)?;
+            let new_raw_len = self
+                .accum_have
+                .checked_add(payload.len())
+                .ok_or(SdpError::Malformed)?;
+            let needed_now = attribute_start
+                .checked_add(new_raw_len)
+                .and_then(|end| end.checked_add(1))
+                .ok_or(SdpError::Malformed)?;
+            if needed_now > self.response.capacity() {
+                return Err(SdpError::NoResources);
+            }
+            self.response
+                .resize(attribute_start + new_raw_len, 0)
+                .map_err(|_| SdpError::NoResources)?;
+            self.response[write_at..write_at + payload.len()].copy_from_slice(payload);
+
+            return match header_state(
+                &self.response[attribute_start..attribute_start + new_raw_len],
+            ) {
+                ElementHeader::Incomplete => {
+                    if continuation.is_empty() {
+                        return Err(SdpError::Malformed);
+                    }
+                    self.accum_have = new_raw_len;
+                    self.finish_assembled_response(expected, continuation)?;
+                    Ok(ContinuationStep::More(continuation))
+                }
+                ElementHeader::Complete {
+                    element_type: ElementType::Sequence,
+                    header_len,
+                    data_len,
+                } => {
+                    let have_payload = new_raw_len
+                        .checked_sub(header_len)
+                        .ok_or(SdpError::Malformed)?;
+                    if have_payload > data_len {
+                        return Err(SdpError::Malformed);
+                    }
+                    let needed = attribute_start
+                        .checked_add(header_len)
+                        .and_then(|value| value.checked_add(data_len))
+                        .and_then(|value| value.checked_add(1));
+                    let fits = needed.is_some_and(|value| value <= self.response.capacity());
+                    if !fits {
+                        return Ok(ContinuationStep::BeginStream {
+                            header_len,
+                            declared: data_len,
+                            available: have_payload,
+                            continuation,
+                        });
+                    }
+                    self.accum_header_len = header_len;
+                    self.accum_declared = data_len;
+                    self.accum_have = have_payload;
+                    if have_payload == data_len || continuation.is_empty() {
+                        self.finish_assembled_response(expected, &[])?;
+                        Ok(ContinuationStep::Complete)
+                    } else {
+                        self.finish_assembled_response(expected, continuation)?;
+                        Ok(ContinuationStep::More(continuation))
+                    }
+                }
+                _ => Err(SdpError::Malformed),
+            };
+        }
+
         let attribute_len = self
             .accum_header_len
             .checked_add(self.accum_have)
@@ -540,6 +615,12 @@ impl<const L2CAP_MTU: usize> Client<L2CAP_MTU> {
 enum ContinuationStep<'a> {
     Complete,
     More(&'a [u8]),
+    BeginStream {
+        header_len: usize,
+        declared: usize,
+        available: usize,
+        continuation: &'a [u8],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1302,7 +1383,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
         // reassembled. Appendix B.3 continuation PDUs carry the remainder of
         // that sequence without another outer header, so append the raw bytes
         // instead of parsing this PDU in isolation.
-        if client.accum_declared != 0 {
+        if client.is_accumulating() {
             let Some(context) = client.request.clone() else {
                 client.clear_accumulation();
                 client.state = ClientState::Idle;
@@ -1398,29 +1479,14 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
         match parsed {
             Ok(parsed) => {
                 if let Some(partial) = parsed.partial {
-                    // The sequence spans future continuations. When the complete
-                    // sequence fits the response buffer, keep it and emit
-                    // records once the declared length is complete; otherwise
-                    // stream per-record elements for Service Search Attribute.
-                    let needed = pdu::HEADER_LEN
-                        .checked_add(2)
-                        .and_then(|value| value.checked_add(partial.header_len))
-                        .and_then(|value| value.checked_add(partial.declared))
-                        .and_then(|value| value.checked_add(1));
-                    let fits = needed.is_some_and(|value| value <= client.response.capacity());
-                    if !fits {
-                        if context.kind == RequestKind::SearchAttributes
-                            && parsed.continuation_len != 0
-                        {
-                            let result = (
-                                partial.header_len,
-                                partial.declared,
-                                partial.available,
-                                &parsed.continuation[..parsed.continuation_len],
-                            );
-                            if let Err(error) = client.begin_search_attribute_stream(
-                                result.0, result.1, result.2, result.3, now, timeout,
-                            ) {
+                    match partial {
+                        pdu::PartialOuterSequence::Header { raw_len } => {
+                            if parsed.continuation_len == 0 {
+                                warn!(
+                                    "sdp",
+                                    "partial response rejected",
+                                    u16("handle", handle.raw())
+                                );
                                 client.clear_accumulation();
                                 client.state = ClientState::Idle;
                                 client.request = None;
@@ -1429,49 +1495,96 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
                                 let _ = effects.push(ClientEvent::Error {
                                     handle,
                                     owner,
-                                    error,
+                                    error: SdpError::Malformed,
                                 });
+                                return effects;
                             }
-                            return effects;
+                            client.accum_header_len = 0;
+                            client.accum_declared = 0;
+                            client.accum_have = raw_len;
                         }
-                        warn!(
-                            "sdp",
-                            "partial response exceeds the reassembly limit",
-                            u16("handle", handle.raw())
-                        );
-                        client.clear_accumulation();
-                        client.state = ClientState::Idle;
-                        client.request = None;
-                        client.deadline = None;
-                        client.transaction_deadline = None;
-                        let _ = effects.push(ClientEvent::Error {
-                            handle,
-                            owner,
-                            error: SdpError::NoResources,
-                        });
-                        return effects;
+                        pdu::PartialOuterSequence::Payload {
+                            header_len,
+                            declared,
+                            available,
+                        } => {
+                            // The sequence spans future continuations. When the
+                            // complete sequence fits the response buffer, keep
+                            // it and emit records once the declared length is
+                            // complete; otherwise stream per-record elements
+                            // for Service Search Attribute.
+                            let needed = pdu::HEADER_LEN
+                                .checked_add(2)
+                                .and_then(|value| value.checked_add(header_len))
+                                .and_then(|value| value.checked_add(declared))
+                                .and_then(|value| value.checked_add(1));
+                            let fits =
+                                needed.is_some_and(|value| value <= client.response.capacity());
+                            if !fits {
+                                if context.kind == RequestKind::SearchAttributes
+                                    && parsed.continuation_len != 0
+                                {
+                                    if let Err(error) = client.begin_search_attribute_stream(
+                                        header_len,
+                                        declared,
+                                        available,
+                                        &parsed.continuation[..parsed.continuation_len],
+                                        now,
+                                        timeout,
+                                    ) {
+                                        client.clear_accumulation();
+                                        client.state = ClientState::Idle;
+                                        client.request = None;
+                                        client.deadline = None;
+                                        client.transaction_deadline = None;
+                                        let _ = effects.push(ClientEvent::Error {
+                                            handle,
+                                            owner,
+                                            error,
+                                        });
+                                    }
+                                    return effects;
+                                }
+                                warn!(
+                                    "sdp",
+                                    "partial response exceeds the reassembly limit",
+                                    u16("handle", handle.raw())
+                                );
+                                client.clear_accumulation();
+                                client.state = ClientState::Idle;
+                                client.request = None;
+                                client.deadline = None;
+                                client.transaction_deadline = None;
+                                let _ = effects.push(ClientEvent::Error {
+                                    handle,
+                                    owner,
+                                    error: SdpError::NoResources,
+                                });
+                                return effects;
+                            }
+                            if parsed.continuation_len == 0 {
+                                warn!(
+                                    "sdp",
+                                    "partial response rejected",
+                                    u16("handle", handle.raw())
+                                );
+                                client.clear_accumulation();
+                                client.state = ClientState::Idle;
+                                client.request = None;
+                                client.deadline = None;
+                                client.transaction_deadline = None;
+                                let _ = effects.push(ClientEvent::Error {
+                                    handle,
+                                    owner,
+                                    error: SdpError::Malformed,
+                                });
+                                return effects;
+                            }
+                            client.accum_header_len = header_len;
+                            client.accum_declared = declared;
+                            client.accum_have = available;
+                        }
                     }
-                    if parsed.continuation_len == 0 {
-                        warn!(
-                            "sdp",
-                            "partial response rejected",
-                            u16("handle", handle.raw())
-                        );
-                        client.clear_accumulation();
-                        client.state = ClientState::Idle;
-                        client.request = None;
-                        client.deadline = None;
-                        client.transaction_deadline = None;
-                        let _ = effects.push(ClientEvent::Error {
-                            handle,
-                            owner,
-                            error: SdpError::Malformed,
-                        });
-                        return effects;
-                    }
-                    client.accum_header_len = partial.header_len;
-                    client.accum_declared = partial.declared;
-                    client.accum_have = partial.available;
                 }
                 apply_parsed_response(client, parsed, context.kind, now, timeout);
             }
@@ -1585,13 +1698,6 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PartialSequence {
-    header_len: usize,
-    declared: usize,
-    available: usize,
-}
-
 struct ParsedResponse {
     /// Where the returned records can be found in the retained response.
     records: RecordCursor,
@@ -1601,20 +1707,14 @@ struct ParsedResponse {
     continuation_len: usize,
     total_records: u16,
     records_in_response: u16,
-    partial: Option<PartialSequence>,
+    partial: Option<pdu::PartialOuterSequence>,
 }
 
 /// Returns the sequence progress when the response carries an attribute-list
 /// sequence that continues in a later PDU.
-fn partial_attribute_sequence(parameters: &[u8]) -> Option<PartialSequence> {
+fn partial_attribute_sequence(parameters: &[u8]) -> Option<pdu::PartialOuterSequence> {
     let region = pdu::attribute_region(parameters).ok()?;
-    let (header_len, declared) = pdu::incomplete_sequence(region)?;
-    let available = region.len().checked_sub(header_len)?;
-    Some(PartialSequence {
-        header_len,
-        declared,
-        available,
-    })
+    pdu::incomplete_sequence(region)
 }
 
 fn parse_response<const L2CAP_MTU: usize>(
@@ -1835,6 +1935,51 @@ fn receive_continuation<const L2CAP_MTU: usize>(
                 terminal: Terminal::More,
             });
             debug!("sdp", "continuation pending", u16("handle", handle.raw()));
+        }
+        Ok(ContinuationStep::BeginStream {
+            header_len,
+            declared,
+            available,
+            continuation,
+        }) => {
+            if context.kind == RequestKind::SearchAttributes && !continuation.is_empty() {
+                client.clear_accumulation();
+                if let Err(error) = client.begin_search_attribute_stream(
+                    header_len,
+                    declared,
+                    available,
+                    continuation,
+                    now,
+                    timeout,
+                ) {
+                    client.clear_accumulation();
+                    client.state = ClientState::Idle;
+                    client.request = None;
+                    client.deadline = None;
+                    client.transaction_deadline = None;
+                    let _ = effects.push(ClientEvent::Error {
+                        handle,
+                        owner: client.owner,
+                        error,
+                    });
+                }
+            } else {
+                warn!(
+                    "sdp",
+                    "partial response exceeds the reassembly limit",
+                    u16("handle", handle.raw())
+                );
+                client.clear_accumulation();
+                client.state = ClientState::Idle;
+                client.request = None;
+                client.deadline = None;
+                client.transaction_deadline = None;
+                let _ = effects.push(ClientEvent::Error {
+                    handle,
+                    owner: client.owner,
+                    error: SdpError::NoResources,
+                });
+            }
         }
         Err(error) => {
             warn!("sdp", "continuation rejected", u16("handle", handle.raw()));
@@ -2734,5 +2879,237 @@ mod tests {
             }
         }
         assert_eq!(delivered, handles, "no record is lost after the error");
+    }
+
+    #[test]
+    fn outer_sequence_header_split_across_continuations_reassembles() {
+        // Service Attribute response cut at 2 octets of a 3-octet `0x36` outer
+        // sequence header (`[0x36, 0x00]`).
+        let (mut state, cid) = client_state();
+        let (_, prepared) = state
+            .prepare_get_attributes(
+                HANDLE,
+                0x0001_2345,
+                &[AttributeRange::range(0, 0xffff).unwrap()],
+                672,
+                Instant::ZERO,
+            )
+            .expect("request");
+        state.commit_prepared(prepared);
+
+        let payload = attribute_pair(0x0000, &uint32_value(0x0001_2345));
+        let full = sequence(&payload);
+        assert_eq!(full[0], 0x36);
+
+        let first = response_pdu(0x05, request_transaction_id(&state), &full[..2], &[1]);
+        let effects = receive(&mut state, cid, &first);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ClientEvent::More { .. }))
+        );
+
+        let (_, prepared) = state.prepare_continue(HANDLE, Instant::ZERO).unwrap();
+        state.commit_prepared(prepared);
+        let second = response_pdu(0x05, request_transaction_id(&state), &full[2..], &[]);
+        let effects = receive(&mut state, cid, &second);
+        let recs = records(&state, &effects);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].0, 0x0001_2345);
+        assert_eq!(recs[0].1, payload);
+        assert!(complete(&effects));
+
+        // Service Search Attribute response cut inside a 5-octet `0x37` outer
+        // sequence header across 3 PDUs (2 + 2 + rest).
+        let (mut state, cid) = client_state();
+        let (_, prepared) = state
+            .prepare_search_attributes(
+                HANDLE,
+                &[Uuid::Uuid16(0x1101)],
+                &[AttributeRange::range(0, 0xffff).unwrap()],
+                672,
+                Instant::ZERO,
+            )
+            .expect("request");
+        state.commit_prepared(prepared);
+
+        let record = sequence(&payload);
+        let mut full37 = std::vec![0x37];
+        full37.extend_from_slice(&(record.len() as u32).to_be_bytes());
+        full37.extend_from_slice(&record);
+
+        let pdu1 = response_pdu(0x07, request_transaction_id(&state), &full37[..2], &[1]);
+        let effects = receive(&mut state, cid, &pdu1);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ClientEvent::More { .. }))
+        );
+
+        let (_, prepared) = state.prepare_continue(HANDLE, Instant::ZERO).unwrap();
+        state.commit_prepared(prepared);
+        let pdu2 = response_pdu(0x07, request_transaction_id(&state), &full37[2..4], &[2]);
+        let effects = receive(&mut state, cid, &pdu2);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ClientEvent::More { .. }))
+        );
+
+        let (_, prepared) = state.prepare_continue(HANDLE, Instant::ZERO).unwrap();
+        state.commit_prepared(prepared);
+        let pdu3 = response_pdu(0x07, request_transaction_id(&state), &full37[4..], &[]);
+        let effects = receive(&mut state, cid, &pdu3);
+        let recs = records(&state, &effects);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].1, payload);
+        assert!(complete(&effects));
+    }
+
+    #[test]
+    fn oversized_search_attribute_split_inside_outer_header_switches_to_streaming() {
+        let (mut state, cid) = client_state();
+        let (_, prepared) = state
+            .prepare_search_attributes(
+                HANDLE,
+                &[Uuid::Uuid16(0x1101)],
+                &[AttributeRange::range(0, 0xffff).unwrap()],
+                672,
+                Instant::ZERO,
+            )
+            .expect("request");
+        state.commit_prepared(prepared);
+
+        // Build a Service Search Attribute payload larger than SDP_RESPONSE_CAPACITY.
+        let mut all_records = std::vec::Vec::new();
+        let mut expected_handles = std::vec::Vec::new();
+        let text = text_value(&[b'a'; 120]);
+        for i in 0..40u32 {
+            let mut body = attribute_pair(0x0000, &uint32_value(0x5000 + i));
+            body.extend_from_slice(&attribute_pair(0x0100, &text));
+            all_records.extend_from_slice(&sequence(&body));
+            expected_handles.push(0x5000 + i);
+        }
+        assert!(all_records.len() > SDP_RESPONSE_CAPACITY);
+
+        let full = sequence(&all_records);
+        assert_eq!(full[0], 0x36);
+
+        // PDU 1 holds only the first 2 octets of the 3-octet `0x36` header.
+        let pdu1 = response_pdu(0x07, request_transaction_id(&state), &full[..2], &[1]);
+        let effects = receive(&mut state, cid, &pdu1);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, ClientEvent::More { .. }))
+        );
+
+        // Stream remaining bytes in chunks of 400 octets.
+        let mut delivered = std::vec::Vec::new();
+        let mut offset = 2usize;
+        let mut round = 0usize;
+        while offset < full.len() {
+            round += 1;
+            assert!(round < 100, "bounded continuation loop");
+            let end = (offset + 400).min(full.len());
+            let cont: &[u8] = if end < full.len() { &[1] } else { &[] };
+            let (_, prepared) = state.prepare_continue(HANDLE, Instant::ZERO).unwrap();
+            state.commit_prepared(prepared);
+            let pdu = response_pdu(
+                0x07,
+                request_transaction_id(&state),
+                &full[offset..end],
+                cont,
+            );
+            let effects = receive(&mut state, cid, &pdu);
+            delivered.extend(delivered_handles(&effects));
+            if end == full.len() {
+                assert!(complete(&effects));
+            } else {
+                assert!(
+                    effects
+                        .iter()
+                        .any(|e| matches!(e, ClientEvent::More { .. }))
+                );
+            }
+            offset = end;
+        }
+        assert_eq!(delivered, expected_handles);
+    }
+
+    #[test]
+    fn untruncated_final_response_rejects_incomplete_element_header() {
+        // Outer sequence declares 4 bytes and provides all 4 bytes with no
+        // continuation, yet ends inside a `0x25` text header -> Malformed.
+        let (mut state, cid) = client_state();
+        let (_, prepared) = state
+            .prepare_get_attributes(
+                HANDLE,
+                0x0001_0000,
+                &[AttributeRange::range(0, 0xffff).unwrap()],
+                672,
+                Instant::ZERO,
+            )
+            .expect("request");
+        state.commit_prepared(prepared);
+
+        let region = [0x35, 0x04, 0x09, 0x00, 0x00, 0x25];
+        let pdu = response_pdu(0x05, request_transaction_id(&state), &region, &[]);
+        let effects = receive(&mut state, cid, &pdu);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            ClientEvent::Error {
+                error: SdpError::Malformed,
+                ..
+            }
+        )));
+
+        // Outer sequence header itself cut without continuation -> Malformed.
+        let (mut state, cid) = client_state();
+        let (_, prepared) = state
+            .prepare_get_attributes(
+                HANDLE,
+                0x0001_0000,
+                &[AttributeRange::range(0, 0xffff).unwrap()],
+                672,
+                Instant::ZERO,
+            )
+            .expect("request");
+        state.commit_prepared(prepared);
+
+        let pdu = response_pdu(0x05, request_transaction_id(&state), &[0x36, 0x00], &[]);
+        let effects = receive(&mut state, cid, &pdu);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            ClientEvent::Error {
+                error: SdpError::Malformed,
+                ..
+            }
+        )));
+
+        // Even inside a truncated outer sequence, a complete inner record whose
+        // own declared length ends inside an element header is Malformed.
+        let (mut state, cid) = client_state();
+        let (_, prepared) = state
+            .prepare_search_attributes(
+                HANDLE,
+                &[Uuid::Uuid16(0x1101)],
+                &[AttributeRange::range(0, 0xffff).unwrap()],
+                672,
+                Instant::ZERO,
+            )
+            .expect("request");
+        state.commit_prepared(prepared);
+
+        let region = [0x35, 0x20, 0x35, 0x04, 0x09, 0x00, 0x00, 0x25];
+        let pdu = response_pdu(0x07, request_transaction_id(&state), &region, &[]);
+        let effects = receive(&mut state, cid, &pdu);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            ClientEvent::Error {
+                error: SdpError::Malformed,
+                ..
+            }
+        )));
     }
 }

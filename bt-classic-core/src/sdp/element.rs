@@ -45,7 +45,7 @@ pub enum ElementType {
 }
 
 impl ElementType {
-    const fn from_descriptor(value: u8) -> Option<Self> {
+    pub(crate) const fn from_descriptor(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::Nil),
             1 => Some(Self::Uint),

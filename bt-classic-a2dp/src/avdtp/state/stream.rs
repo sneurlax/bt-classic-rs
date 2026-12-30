@@ -146,6 +146,19 @@ impl Session {
                 }
                 ChannelRole::Media => self.handle_media_loss(cid, reason),
             }
+        } else if let Some(index) = self
+            .pending_inbound
+            .iter()
+            .position(|pending| pending.cid == cid)
+        {
+            // The peer gave up a channel this side had accepted before it was
+            // configured. Free its role, or no later attempt gets one.
+            if self.pending_inbound.swap_remove(index).role == ChannelRole::Signaling {
+                self.signaling_connecting = false;
+                self.handle = None;
+                self.emit(Event::SignalingClosed { handle, reason });
+            }
+            Ok(())
         } else {
             Ok(())
         }

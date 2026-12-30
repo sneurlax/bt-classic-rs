@@ -712,6 +712,11 @@ impl<
         !self.actions.is_empty() || self.send_pending || core.current_packet().is_some()
     }
 
+    /// Returns whether a channel action is queued that needs no session.
+    pub(crate) fn has_queued_action(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
     /// Returns whether an application event is queued.
     #[must_use]
     pub fn has_event(&self, core: &ObexSession<PACKET, BODY, EVENTS, OUT>) -> bool {

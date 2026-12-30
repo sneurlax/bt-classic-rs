@@ -337,6 +337,86 @@ fn channel_disconnect_is_clean() {
     assert_eq!(pair.a.outstanding_acl_packets_for(pair.handle), Some(0));
 }
 
+/// A second disconnect changes nothing while the channel closes. The requests of
+/// an impatient user must not pile up in the retry queue until the peer answers.
+#[test]
+fn disconnecting_a_closing_channel_again_has_no_effect() {
+    let mut pair = open_pair(1024, true);
+    let mut pending = PendingActions::default();
+    let owner = OwnerId::new(1);
+    let foreign = OwnerId::new(2);
+    pair.a.l2cap_set_owner(pair.cid_a, owner).unwrap();
+
+    for _ in 0..8 {
+        L2capAction::Disconnect { cid: pair.cid_a }
+            .apply_for(owner, &mut pair.a, pair.now, &mut pending)
+            .unwrap();
+    }
+    assert!(
+        pending.l2cap.is_empty(),
+        "repeated disconnects while closing must not pile up in PendingL2cap"
+    );
+
+    let initial_deadline = pair.a.next_deadline().expect("RTX deadline armed");
+    let request = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(request[4], 0x06, "expected a Disconnection Request");
+    let mut buffer = [0u8; 1024];
+    assert!(pair.a.poll_acl(&mut buffer).is_none());
+    let info = pair.a.l2cap_channel(pair.cid_a).expect("still closing");
+    assert_eq!(info.state, ChannelState::WaitDisconnect);
+
+    // Repeating disconnect at a later time preserves the original RTX deadline
+    // and still enforces channel ownership.
+    let later = pair.now.wrapping_add(bt_core::Duration::from_secs(5));
+    pair.a.handle_timeout(later);
+    assert_eq!(
+        L2capAction::Disconnect { cid: pair.cid_a }.apply_for(
+            foreign,
+            &mut pair.a,
+            later,
+            &mut pending
+        ),
+        Err(bt_core::Error::NotOwner)
+    );
+    L2capAction::Disconnect { cid: pair.cid_a }
+        .apply_for(owner, &mut pair.a, later, &mut pending)
+        .unwrap();
+    assert!(pending.l2cap.is_empty());
+    assert_eq!(
+        pair.a.next_deadline(),
+        Some(initial_deadline),
+        "repeated disconnect must not reset the RTX deadline"
+    );
+
+    // Also cover a deferred disconnect (WaitDisconnect while a sibling
+    // signaling transaction is outstanding).
+    let mut deferred = open_pair(1024, true);
+    let mut deferred_pending = PendingActions::default();
+    let _sibling = deferred
+        .a
+        .l2cap_connect(
+            deferred.now,
+            deferred.handle,
+            bt_classic_core::Psm::new(PSM).unwrap(),
+        )
+        .unwrap();
+    for _ in 0..8 {
+        L2capAction::Disconnect {
+            cid: deferred.cid_a,
+        }
+        .apply(&mut deferred.a, deferred.now, &mut deferred_pending)
+        .unwrap();
+    }
+    assert!(deferred_pending.l2cap.is_empty());
+    let first_pdu = poll_pdu(&mut deferred.a, &deferred.ca, deferred.now);
+    assert_eq!(first_pdu[4], 0x02, "sibling Connection Request goes first");
+    assert!(deferred.a.poll_acl(&mut buffer).is_none());
+    assert_eq!(
+        deferred.a.l2cap_channel(deferred.cid_a).unwrap().state,
+        ChannelState::WaitDisconnect
+    );
+}
+
 #[test]
 fn unknown_psm_is_rejected() {
     let now = Instant::from_micros(0);

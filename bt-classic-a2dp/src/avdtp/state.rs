@@ -172,6 +172,12 @@ pub enum Event {
     SignalingConnected {
         /// ACL connection handle.
         handle: ConnHandle,
+        /// Whether this side opened the channel.
+        ///
+        /// The side that did sets up the stream. When both sides connect at the
+        /// same moment, this can be `false` although
+        /// [`Session::connect_signaling`] sent a request.
+        outbound: bool,
     },
     /// The signaling channel closed.
     SignalingClosed {
@@ -561,6 +567,9 @@ pub struct Session {
     remote_seps: Vec<RemoteSep, MAX_REMOTE_SEPS>,
     signaling: Option<ChannelId>,
     signaling_connecting: bool,
+    /// An open signaling channel that waits for the one the other side asked for
+    /// at the same moment. See [`Session::handle_signaling_opened`].
+    held_signaling: Option<ChannelId>,
     media: Option<ChannelId>,
     media_peer_mtu: Option<u16>,
     stream: Option<ActiveStream>,
@@ -919,6 +928,144 @@ mod tests {
             ));
         }
         assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+    }
+
+    /// Both sides ask for the signaling channel at the same moment. Whatever
+    /// becomes of the two requests, and in whatever order, one open channel is
+    /// used and a second one is closed.
+    #[test]
+    fn crossed_signaling_requests_leave_one_channel() {
+        use bt_classic_core::ChannelDirection::{Inbound, Outbound};
+
+        let handle = ConnHandle::new(1).unwrap();
+        let own = ChannelId::new(0x40).unwrap();
+        let peers = ChannelId::new(0x41).unwrap();
+        for case in 0..16 {
+            let [source, own_first, own_opens, peers_opens] =
+                [1, 2, 4, 8].map(|bit| case & bit != 0);
+            let mut session = Session::new(SessionConfig::default()).unwrap();
+            let tsep = if source {
+                SepType::Source
+            } else {
+                SepType::Sink
+            };
+            session.add_audio_sep(tsep, AUDIO_CAPS).unwrap();
+            assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+            let request = CoreEvent::L2capChannelRequest {
+                handle,
+                cid: peers,
+                psm: AVDTP_PSM,
+            };
+            session.handle_core_event(Instant::ZERO, &request).unwrap();
+
+            let mut outcomes = [(own, Outbound, own_opens), (peers, Inbound, peers_opens)];
+            if !own_first {
+                outcomes.reverse();
+            }
+            for (cid, direction, opens) in outcomes {
+                let psm = AVDTP_PSM;
+                let outcome = if opens {
+                    CoreEvent::L2capChannelOpened {
+                        handle,
+                        cid,
+                        psm,
+                        mtu: 672,
+                        direction,
+                    }
+                } else {
+                    CoreEvent::L2capChannelClosed {
+                        handle,
+                        cid,
+                        psm,
+                        direction,
+                        reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+                    }
+                };
+                session.handle_core_event(Instant::ZERO, &outcome).unwrap();
+            }
+
+            // Both ends close the same one: the source's channel stays.
+            let (used, extra) = match (own_opens, peers_opens) {
+                (true, true) if source => (Some(own), Some(peers)),
+                (true, true) => (Some(peers), Some(own)),
+                (true, false) => (Some(own), None),
+                (false, true) => (Some(peers), None),
+                (false, false) => (None, None),
+            };
+            assert_eq!(session.signaling_cid(), used, "case {case}");
+            let event = session.poll_event();
+            match (used, event) {
+                (Some(cid), Some(Event::SignalingConnected { outbound, .. })) => {
+                    assert_eq!(outbound, cid == own, "case {case}");
+                }
+                (None, Some(Event::SignalingClosed { .. })) => {}
+                _ => panic!("case {case}: {event:?}"),
+            }
+            assert_eq!(session.poll_event(), None, "case {case}");
+            let mut closed = None;
+            while let Some(action) = session.poll_action() {
+                match action {
+                    L2capAction::Disconnect { cid } => assert_eq!(closed.replace(cid), None),
+                    L2capAction::Reject { .. } => panic!("case {case}: {action:?}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(closed, extra, "case {case}");
+            if used.is_none() {
+                assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+            }
+        }
+    }
+
+    /// The peer uses its channel although our request is still unanswered.
+    #[test]
+    fn a_command_on_the_second_signaling_channel_settles_the_choice() {
+        let handle = ConnHandle::new(1).unwrap();
+        let [own, peers] = [0x40, 0x41].map(|raw| ChannelId::new(raw).unwrap());
+        let psm = AVDTP_PSM;
+        let mut session = Session::new(SessionConfig::default()).unwrap();
+        session.add_audio_sep(SepType::Source, AUDIO_CAPS).unwrap();
+        session.connect_signaling(Instant::ZERO, handle).unwrap();
+        let opened = |cid, direction| CoreEvent::L2capChannelOpened {
+            handle,
+            cid,
+            psm,
+            mtu: 672,
+            direction,
+        };
+        for event in [
+            CoreEvent::L2capChannelRequest {
+                handle,
+                cid: peers,
+                psm,
+            },
+            opened(peers, bt_classic_core::ChannelDirection::Inbound),
+        ] {
+            session.handle_core_event(Instant::ZERO, &event).unwrap();
+        }
+        assert_eq!(session.signaling_cid(), None);
+        while session.poll_action().is_some() {}
+
+        // AVDTP_DISCOVER command, transaction label 1.
+        let command = CoreEvent::L2capData {
+            handle,
+            cid: peers,
+            data: &[0x10, 0x01],
+        };
+        session.handle_core_event(Instant::ZERO, &command).unwrap();
+        assert_eq!(session.signaling_cid(), Some(peers));
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Send { cid, .. }) if cid == peers
+        ));
+
+        let late = opened(own, bt_classic_core::ChannelDirection::Outbound);
+        session.handle_core_event(Instant::ZERO, &late).unwrap();
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == own
+        ));
+        assert_eq!(session.signaling_cid(), Some(peers));
     }
 
     #[test]

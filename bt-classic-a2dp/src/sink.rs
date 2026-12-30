@@ -1167,7 +1167,8 @@ impl<'a> A2dpSink<'a> {
 
     fn handle_avdtp_event(&mut self, event: avdtp::Event) {
         match event {
-            avdtp::Event::SignalingConnected { .. } => {
+            avdtp::Event::SignalingConnected { outbound, .. } => {
+                self.initiated = outbound;
                 if self.initiated {
                     self.drive_endpoint_discovery();
                 } else if self.listening {

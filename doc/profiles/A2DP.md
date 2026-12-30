@@ -48,6 +48,11 @@ depends on the profile crate.
   `disconnect()` cancels pending setup flags and clears the tracked handle and
   address. Media or signaling channel loss clears the stream state and returns
   the facade to its resting state; an ACL disconnect emits `Disconnected` once.
+- Both devices can open AVDTP signaling at the same moment. Each accepts the
+  request of the other and uses the channel that is left when its own is refused,
+  which is what most stacks do. If both channels open, the one of the source is
+  kept. `avdtp::Event::SignalingConnected` tells which side opened it, and that
+  side sets up the stream.
 - The first peer that opens AVDTP signaling is the one a facade serves. It
   replaces a tracked link without signaling, such as the link of a phone that
   only makes calls. Other peers are refused until the signaling channel closes,

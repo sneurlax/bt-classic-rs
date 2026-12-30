@@ -14,6 +14,7 @@ impl Session {
             remote_seps: Vec::new(),
             signaling: None,
             signaling_connecting: false,
+            held_signaling: None,
             media: None,
             media_peer_mtu: None,
             stream: None,
@@ -249,11 +250,7 @@ impl Session {
             // opened yet, so the session is already attaching to it.
             // `SignalingConnected` follows when it opens; a local connect
             // racing the peer's request must not surface a spurious error.
-            if self
-                .pending_inbound
-                .iter()
-                .any(|pending| pending.role == ChannelRole::Signaling)
-            {
+            if self.peer_signaling_pending() {
                 return Ok(false);
             }
             return Err(Error::UnexpectedState);
@@ -312,7 +309,7 @@ impl Session {
     /// Closes the signaling and media channels, if any.
     pub fn disconnect(&mut self) -> Result<(), Error> {
         let media = self.media.take();
-        let signaling = self.signaling.take();
+        let signaling = self.signaling.take().or(self.held_signaling.take());
         // Drop queued protocol output before queueing the channel disconnects so
         // stale commands or responses from the previous session cannot leak
         // onto the wire after an explicit disconnect.

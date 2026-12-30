@@ -32,7 +32,12 @@ impl Session {
         // others out.
         self.handle = Some(handle);
 
-        let role = if self.signaling.is_none() && !self.signaling_connecting {
+        // A request of our own does not stand in the way: see
+        // `handle_signaling_opened`.
+        let role = if self.signaling.is_none()
+            && self.held_signaling.is_none()
+            && !self.peer_signaling_pending()
+        {
             ChannelRole::Signaling
         } else if self.media.is_none()
             && self
@@ -94,6 +99,7 @@ impl Session {
             return self.queue_disconnect(cid);
         }
 
+        let mut outbound = false;
         let role = if let Some(index) = self
             .pending_inbound
             .iter()
@@ -105,6 +111,7 @@ impl Session {
             .iter()
             .position(|pending| pending.handle == handle)
         {
+            outbound = true;
             Some(
                 self.pending_outbound
                     .swap_remove_back(index)
@@ -124,15 +131,7 @@ impl Session {
         }
 
         match role {
-            ChannelRole::Signaling => {
-                if self.signaling.is_some() {
-                    return self.queue_disconnect(cid);
-                }
-                self.signaling_connecting = false;
-                self.signaling = Some(cid);
-                self.emit(Event::SignalingConnected { handle });
-                Ok(())
-            }
+            ChannelRole::Signaling => self.handle_signaling_opened(handle, cid, outbound),
             ChannelRole::Media => {
                 if self.stream.is_none() || self.media.is_some() {
                     return self.queue_disconnect(cid);
@@ -150,6 +149,79 @@ impl Session {
         }
     }
 
+    /// Handles a signaling channel that opened, `outbound` if this side asked for
+    /// it.
+    ///
+    /// Both sides can ask at the same moment. Many stacks refuse the peer's
+    /// request while their own is running, so this side accepts it and uses the
+    /// channel that is left. When both channels open, both ends have to close the
+    /// same one: the channel the source asked for is kept.
+    fn handle_signaling_opened(
+        &mut self,
+        handle: ConnHandle,
+        cid: ChannelId,
+        outbound: bool,
+    ) -> Result<(), Error> {
+        if self.signaling.is_some() {
+            return self.queue_disconnect(cid);
+        }
+        let other_pending = !self.pending_outbound.is_empty() || !self.pending_inbound.is_empty();
+        if outbound == self.is_source() {
+            if let Some(other) = self.held_signaling.take() {
+                self.queue_disconnect(other)?;
+            }
+        } else if other_pending {
+            self.held_signaling = Some(cid);
+            return Ok(());
+        }
+        self.use_signaling(handle, cid, outbound);
+        Ok(())
+    }
+
+    fn use_signaling(&mut self, handle: ConnHandle, cid: ChannelId, outbound: bool) {
+        // Forgets the request that lost. Its channel is closed if it opens.
+        self.pending_outbound.clear();
+        self.pending_inbound.clear();
+        self.signaling_connecting = false;
+        self.signaling = Some(cid);
+        self.emit(Event::SignalingConnected { handle, outbound });
+    }
+
+    fn use_held_signaling(&mut self, handle: ConnHandle) -> bool {
+        let Some(cid) = self.held_signaling.take() else {
+            return false;
+        };
+        // Only the channel that would lose is ever held.
+        self.use_signaling(handle, cid, !self.is_source());
+        true
+    }
+
+    /// Handles a signaling channel that ended before it opened.
+    pub(super) fn handle_signaling_failed(&mut self, handle: ConnHandle, reason: Status) {
+        if self.use_held_signaling(handle)
+            || !self.pending_outbound.is_empty()
+            || !self.pending_inbound.is_empty()
+        {
+            // The one the other side asked for is open or still opening.
+            return;
+        }
+        self.signaling_connecting = false;
+        self.handle = None;
+        self.emit(Event::SignalingClosed { handle, reason });
+    }
+
+    pub(super) fn peer_signaling_pending(&self) -> bool {
+        self.pending_inbound
+            .iter()
+            .any(|pending| pending.role == ChannelRole::Signaling)
+    }
+
+    fn is_source(&self) -> bool {
+        self.local_seps
+            .iter()
+            .any(|sep| sep.tsep == SepType::Source)
+    }
+
     pub(super) fn handle_data(
         &mut self,
         handle: ConnHandle,
@@ -158,6 +230,10 @@ impl Session {
     ) -> Result<(), Error> {
         if self.handle != Some(handle) {
             return Ok(());
+        }
+        if Some(cid) == self.held_signaling {
+            // The peer has made its choice.
+            self.use_held_signaling(handle);
         }
         if Some(cid) == self.signaling {
             self.handle_signaling_data(data)

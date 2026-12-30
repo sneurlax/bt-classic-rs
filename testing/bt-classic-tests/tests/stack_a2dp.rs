@@ -1645,6 +1645,37 @@ fn source_connect_direct_skips_sdp_discovery() {
     assert_eq!(harness.sink.state(), bt_classic_a2dp::SinkState::Streaming);
 }
 
+/// A headset and a player that both look for the other when they are switched on.
+#[test]
+fn both_sides_can_connect_at_the_same_moment() {
+    for sink_first in [false, true] {
+        for passes in 0..6 {
+            let mut harness = Harness::new();
+            for sink in [sink_first, !sink_first] {
+                let now = harness.pair.now;
+                if sink {
+                    harness.sink.connect(now, support::stack::PEER_A).unwrap();
+                } else {
+                    harness.source.connect(now, support::stack::PEER_B).unwrap();
+                }
+                for _ in 0..passes {
+                    harness.forward();
+                    harness.apply_actions();
+                    harness.pair.pump();
+                    harness.collect_events();
+                }
+            }
+            harness.wait_for_streaming();
+
+            // Signaling and media are left, on both sides.
+            harness.drive();
+            for host in [&harness.pair.a, &harness.pair.b] {
+                assert_eq!(host.l2cap_channels().count(), 2);
+            }
+        }
+    }
+}
+
 #[test]
 fn sink_connect_direct_skips_sdp_discovery() {
     let mut harness = Harness::new();

@@ -48,18 +48,18 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         ) {
             return Err(Error::UnexpectedState);
         }
-        self.addr = Some(addr);
-        self.connect_requested = true;
+        self.target = Some(addr);
         match self.handle {
-            Some(handle) => {
+            Some(handle) if self.addr == Some(addr) => {
                 if !self.security_satisfied() {
                     self.require_security();
                     return Ok(());
                 }
-                self.connect_requested = false;
+                self.target = None;
                 self.begin_discovery(handle)
             }
-            None => {
+            // The link may be up already. `find_target` looks for it.
+            _ => {
                 self.state = HfpState::WaitingForLink;
                 Ok(())
             }
@@ -232,7 +232,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.now = now;
-        self.connect_requested = false;
+        self.target = None;
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }

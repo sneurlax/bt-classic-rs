@@ -51,8 +51,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HspAudioGateway<'a, SCO_P
     /// Initiates the service-level connection to the headset at `addr`.
     ///
     /// The peer's Headset record is discovered through SDP and its RFCOMM
-    /// server channel is opened from our side. A headset that opens the SLC
-    /// itself is still served through [`Self::listen`].
+    /// server channel is opened from our side. Only the ACL link to `addr` is
+    /// used, as soon as it is up. A headset that opens the SLC itself is still
+    /// served through [`Self::listen`].
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         self.engine.connect(now, addr)
     }

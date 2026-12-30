@@ -72,6 +72,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         &mut self,
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Option<ActionKind> {
+        self.find_target(rfcomm);
         self.flush_at(rfcomm);
         self.own_action_kind()
             .or_else(|| rfcomm.has_action().then_some(ActionKind::Rfcomm))
@@ -115,7 +116,15 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.now = now;
         if let Some(link) = event.link() {
             return match link {
-                LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr, rfcomm),
+                LinkEvent::Connected { handle, addr } => {
+                    let security = SecurityState::NONE;
+                    let link = Link {
+                        handle,
+                        addr,
+                        security,
+                    };
+                    self.on_link(link, rfcomm)
+                }
                 LinkEvent::Disconnected { handle, reason } => self.on_disconnected(handle, reason),
                 LinkEvent::SecurityState { handle, state } => {
                     self.on_security(handle, state, rfcomm)
@@ -124,6 +133,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                     handle,
                     requirements,
                 } => {
+                    if self.handle != Some(handle) {
+                        return Ok(());
+                    }
                     self.awaiting_security = true;
                     self.emit(HfpEvent::SecurityRequired {
                         handle,

@@ -898,6 +898,7 @@ impl<
 
         #[cfg(feature = "spp")]
         if let Some(spp) = self.spp.as_mut() {
+            spp.flush(&mut self.mux);
             while let Some(action) = spp.poll_action() {
                 action.apply_for(SPP_OWNER, core, now, &mut self.pending)?;
             }
@@ -1570,7 +1571,7 @@ fn is_sco_event(event: &Event<'_>) -> bool {
 }
 
 fn is_rfcomm_event(event: &Event<'_>) -> bool {
-    matches!(event, Event::Connected { .. } | Event::Disconnected { .. }) || event.l2cap().is_some()
+    event.link().is_some() || event.l2cap().is_some()
 }
 
 /// Records a facade failure, logging it and keeping the first one for the

@@ -3,8 +3,8 @@
 use bt_core::{debug, info, warn};
 
 use bt_classic_core::{
-    ChannelDirection, EscoParams, Event, L2capEvent, LinkEvent, PacketStatusFlag, ScoLinkType,
-    ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ChannelDirection, EscoParams, Event, L2capEvent, Link, LinkEvent, PacketStatusFlag,
+    ScoLinkType, ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
 };
 use bt_classic_rfcomm::{MAX_DATA_EVENT, RfcommEvent, RfcommSession, ServerChannel};
 use bt_classic_sbc::msbc::{MSBC_PACKET_LEN, MSBC_PCM_SAMPLES, MsbcDecoder, MsbcEncoder};
@@ -118,7 +118,8 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     requested: Option<ServerChannel>,
     sco_handle: Option<ConnHandle>,
     state: HfpState,
-    connect_requested: bool,
+    /// The device that a `connect` waits for.
+    target: Option<BdAddr>,
     listening: bool,
     awaiting_security: bool,
     security: SecurityState,

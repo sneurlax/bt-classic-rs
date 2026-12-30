@@ -77,6 +77,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.handle = Some(handle);
         self.dlci = Some(dlci);
         self.requested = None;
+        self.target = None;
         self.session_active = true;
         self.state = HspState::Connected;
         info!(
@@ -96,6 +97,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 dlci == 0 || bt_classic_rfcomm::frame::server_channel(dlci) == channel.get()
             });
         if !is_data_dlc && dlci != 0 && !refused {
+            return;
+        }
+        // The session may have moved on to another link.
+        if self.handle.is_some_and(|current| current != handle) {
             return;
         }
         self.requested = None;
@@ -122,7 +127,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.emit(HspEvent::Disconnected { handle, reason });
         }
         self.session_active = false;
-        self.state = if self.role == HspRole::AudioGateway && self.listening {
+        self.state = if self.target.is_some() {
+            HspState::WaitingForLink
+        } else if self.role == HspRole::AudioGateway && self.listening {
             HspState::Listening
         } else {
             HspState::Idle

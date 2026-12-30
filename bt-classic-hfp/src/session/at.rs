@@ -95,6 +95,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.handle = Some(handle);
         self.dlci = Some(dlci);
         self.requested = None;
+        self.target = None;
         self.session_active = true;
         self.state = HfpState::Connecting;
         if self.role == HfpRole::HandsFree {
@@ -128,6 +129,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if !is_data_dlc && dlci != 0 && !refused {
             return;
         }
+        // The session may have moved on to another link.
+        if self.handle.is_some_and(|current| current != handle) {
+            return;
+        }
         self.requested = None;
         self.dlci = None;
         self.slc_established = false;
@@ -157,7 +162,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.emit(HfpEvent::Disconnected { handle, reason });
         }
         self.session_active = false;
-        self.state = if self.role == HfpRole::AudioGateway && self.listening {
+        self.state = if self.target.is_some() {
+            HfpState::WaitingForLink
+        } else if self.role == HfpRole::AudioGateway && self.listening {
             HfpState::Listening
         } else {
             HfpState::Idle

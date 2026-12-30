@@ -49,8 +49,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpAudioGateway<'a, SCO_P
     /// Initiates the service-level connection to the Hands-Free unit at `addr`.
     ///
     /// The peer's Hands-Free record is discovered through SDP and its RFCOMM
-    /// server channel is opened from our side. An HF that opens the SLC itself
-    /// is still served through [`Self::listen`].
+    /// server channel is opened from our side. Only the ACL link to `addr` is
+    /// used, as soon as it is up. An HF that opens the SLC itself is still
+    /// served through [`Self::listen`].
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         self.engine.connect(now, addr)
     }

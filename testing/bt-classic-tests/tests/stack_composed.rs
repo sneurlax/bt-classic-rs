@@ -1127,6 +1127,183 @@ fn every_link_has_to_meet_the_security_of_each_rfcomm_profile() {
     }
 }
 
+/// A second device, on another link than [`connected_event`].
+const SECOND: bt_core::BdAddr = bt_core::BdAddr::new([2; 6]);
+
+fn second_handle() -> ConnHandle {
+    ConnHandle::new(2).unwrap()
+}
+
+fn second_connected_event() -> bt_classic_core::Event<'static> {
+    bt_classic_core::Event::Connected {
+        handle: second_handle(),
+        addr: SECOND,
+        role: Role::Central,
+        encryption: Default::default(),
+    }
+}
+
+/// Passes on an event that belongs to no profile, then runs a service pass.
+fn pass_event(fixture: &mut Fixture, event: bt_classic_core::Event<'_>) {
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(event, None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+}
+
+/// A stack that serves the first of two links, with or without voice profiles.
+fn two_link_fixture(voice: bool, security: Option<SecurityRequirements>) -> Fixture {
+    let mut fixture = fixture_unlistened_with(|config| {
+        if !voice {
+            (config.hfp, config.hsp) = (None, None);
+        }
+        let spp = bt_classic_spp::SppConfig::server(channel(SPP_CHANNEL));
+        config.spp = Some(spp.with_security(security));
+    });
+    fixture.stack.listen(bt_core::Instant::ZERO).unwrap();
+    pass_event(&mut fixture, connected_event());
+    pass_event(&mut fixture, second_connected_event());
+    fixture
+}
+
+/// The profiles share one session, which follows one link. A profile does not
+/// take it away from the others.
+#[test]
+fn a_connect_to_another_device_leaves_the_other_servers_alone() {
+    let mut fixture = two_link_fixture(true, None);
+    let now = bt_core::Instant::ZERO;
+    let mut spp = fixture.stack.spp().unwrap();
+    assert!(spp.connect_channel(now, SECOND, channel(9)).is_err());
+    fixture.stack.hfp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.hsp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    let hfp = fixture.stack.hfp().unwrap();
+    assert!(
+        std::iter::from_fn(|| hfp.poll_event())
+            .any(|event| matches!(event, bt_classic_hfp::HfpEvent::Error(_)))
+    );
+    let hsp = fixture.stack.hsp().unwrap();
+    assert!(
+        std::iter::from_fn(|| hsp.poll_event())
+            .any(|event| matches!(event, bt_classic_hsp::HspEvent::Error(_)))
+    );
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(handle()));
+    for raw in [HFP_CHANNEL, HSP_CHANNEL, SPP_CHANNEL] {
+        assert!(fixture.stack.is_listening_on(channel(raw)));
+    }
+    assert_eq!(fixture.fake.connects, 0);
+}
+
+#[test]
+fn the_only_server_moves_to_the_device_that_it_connects_to() {
+    let mut fixture = two_link_fixture(false, None);
+    let now = bt_core::Instant::ZERO;
+    // The peer uses the serial port, and the application ends that.
+    open_inbound_mux(&mut fixture);
+    open_dlc(&mut fixture, SPP_CHANNEL << 1);
+    let mut spp = fixture.stack.spp().unwrap();
+    assert!(spp.is_connected());
+    spp.disconnect(now).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    // The session still closes the multiplexer on the first link.
+    let mut spp = fixture.stack.spp().unwrap();
+    spp.connect_channel(now, SECOND, channel(9)).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 0);
+    let closed = control_frame(0, true, frame::control(frame::FrameType::Ua, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(l2cap_data(&closed), Some(RFCOMM_OWNER)),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 1);
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(second_handle()));
+    assert!(fixture.stack.is_listening_on(channel(SPP_CHANNEL)));
+}
+
+#[test]
+fn the_end_of_an_attempt_says_nothing_about_the_next_device() {
+    let mut fixture = two_link_fixture(false, None);
+    let now = bt_core::Instant::ZERO;
+    let mut spp = fixture.stack.spp().unwrap();
+    spp.connect_channel(now, bt_core::BdAddr::NULL, channel(9))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let mut spp = fixture.stack.spp().unwrap();
+    spp.disconnect(now).unwrap();
+    spp.connect_channel(now, SECOND, channel(9)).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 2);
+
+    let mut spp = fixture.stack.spp().unwrap();
+    assert_eq!(spp.state(), bt_classic_spp::SppState::Connecting);
+    while let Some(event) = spp.poll_event() {
+        assert!(!matches!(
+            event,
+            bt_classic_spp::SppEvent::Disconnected { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_profile_knows_the_security_of_a_link_that_it_did_not_follow() {
+    let required = SecurityRequirements {
+        authentication: true,
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let mut fixture = two_link_fixture(false, Some(required));
+    let now = bt_core::Instant::ZERO;
+    pass_event(
+        &mut fixture,
+        bt_classic_core::Event::EncryptionChanged {
+            handle: second_handle(),
+            status: Status::SUCCESS,
+            encryption: EncryptionEnabled::OnAesCcm,
+            key_size: Some(16),
+            security: SecurityState {
+                authenticated: true,
+                encryption: EncryptionEnabled::OnAesCcm,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        },
+    );
+    let mut spp = fixture.stack.spp().unwrap();
+    spp.connect_channel(now, SECOND, channel(9)).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 1);
+}
+
+#[test]
+fn a_request_waits_while_another_device_uses_the_session() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    pass_event(&mut fixture, connected_event());
+    fixture.stack.hfp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.hsp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.spp().unwrap().connect(now, SECOND).unwrap();
+
+    // Another device opens the multiplexer for a service that is not here, and
+    // closes it again.
+    open_inbound_mux(&mut fixture);
+    close_dlc(&mut fixture, 0);
+    let stack = &mut fixture.stack;
+    assert_eq!(stack.hfp().unwrap().state(), HfpState::WaitingForLink);
+    assert_eq!(stack.hsp().unwrap().state(), HspState::WaitingForLink);
+    assert_eq!(
+        stack.spp().unwrap().state(),
+        bt_classic_spp::SppState::WaitingForLink
+    );
+}
+
 #[test]
 fn disconnect_rfcomm_tears_down_every_rfcomm_profile() {
     let mut fixture = fixture();

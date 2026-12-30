@@ -271,6 +271,11 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   an Audio-Gateway-initiated SLC, and the AG's own `listen` still covers the
   headset-initiated direction. Do not page the headset to force the SLC; paging
   leaves it idle on a link it never uses for the profile.
+- **One device at a time:** a facade follows one ACL link. `connect` uses only
+  the link of the device that it names, and waits for that link if it is not up
+  yet. If the facade follows another link and has no channel there, it moves. A
+  listening facade serves other devices also while a `connect` waits, and the
+  first one that opens the profile's channel ends the request.
 - **HFP mSBC payload fidelity:** `wideband_pcm_round_trip_keeps_the_tone`
   (`stack_hfp.rs`) runs a tone through the Audio Gateway's encoder, the H2
   framing, the Hands-Free unit's decoder, and asserts the decoded pitch. Use it

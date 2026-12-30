@@ -146,6 +146,10 @@ impl<
     }
 
     /// Connects to the Serial Port service at `addr`.
+    ///
+    /// Only the ACL link to `addr` is used, as soon as it is up. Until then a
+    /// listening server still serves other devices, and the first one that
+    /// opens the serial port ends the request.
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         self.core.connect(now, addr, &mut self.rfcomm)?;
         self.drain_rfcomm(now);
@@ -153,6 +157,9 @@ impl<
     }
 
     /// Connects to `server_channel` at `addr` without SDP discovery.
+    ///
+    /// The request waits for the link to `addr` in the same way as
+    /// [`Self::connect`].
     pub fn connect_channel(
         &mut self,
         now: Instant,
@@ -246,7 +253,9 @@ impl<
             self.core.handle_tx_ready();
         }
 
-        self.core.handle_core_event(now, event, &mut self.rfcomm)
+        let result = self.core.handle_core_event(now, event, &mut self.rfcomm);
+        self.core.flush(&mut self.rfcomm);
+        result
     }
 
     /// Expires timers and retries outstanding RFCOMM procedures.

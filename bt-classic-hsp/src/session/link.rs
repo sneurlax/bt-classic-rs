@@ -3,17 +3,67 @@
 use super::*;
 
 impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EVENTS> {
-    pub(super) fn on_connected<const D: usize, const T: usize, const R: usize, const E: usize>(
+    /// Uses `link` if a `connect` waits for its device, or if there is no other
+    /// link for the server.
+    pub(super) fn on_link<const D: usize, const T: usize, const R: usize, const E: usize>(
         &mut self,
-        handle: ConnHandle,
-        addr: BdAddr,
+        link: Link,
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        if self.target == Some(link.addr) {
+            return self.serve_target(link, rfcomm);
+        }
+        if self.handle.is_some() || (self.target.is_some() && !self.listening) {
             return Ok(());
         }
-        self.handle = Some(handle);
-        self.addr = Some(addr);
+        self.use_link(link, rfcomm)
+    }
+
+    /// Starts the `connect` that waits if the link of its device is up already.
+    pub(crate) fn find_target<const D: usize, const T: usize, const R: usize, const E: usize>(
+        &mut self,
+        rfcomm: &mut RfcommSession<D, T, R, E>,
+    ) {
+        if self.target != self.addr
+            && let Some(link) = self.target.and_then(|addr| rfcomm.link(addr))
+            && let Err(error) = self.serve_target(link, rfcomm)
+        {
+            self.emit(HspEvent::Error(error));
+        }
+    }
+
+    /// Starts the `connect` that waits for the device on `link`.
+    fn serve_target<const D: usize, const T: usize, const R: usize, const E: usize>(
+        &mut self,
+        link: Link,
+        rfcomm: &mut RfcommSession<D, T, R, E>,
+    ) -> Result<(), Error> {
+        let own = self.listening.then_some(self.config.server_channel);
+        match rfcomm.move_to(link.handle, own) {
+            Ok(()) => self.use_link(link, rfcomm),
+            // The next call of `find_target` tries again.
+            Err(bt_classic_rfcomm::Error::WouldBlock) => {
+                self.state = HspState::WaitingForLink;
+                Ok(())
+            }
+            Err(error) => {
+                self.end_attempt();
+                Err(error.into())
+            }
+        }
+    }
+
+    fn use_link<const D: usize, const T: usize, const R: usize, const E: usize>(
+        &mut self,
+        link: Link,
+        rfcomm: &mut RfcommSession<D, T, R, E>,
+    ) -> Result<(), Error> {
+        if self.handle != Some(link.handle) {
+            self.handle = Some(link.handle);
+            self.addr = Some(link.addr);
+            self.security = link.security;
+            self.awaiting_security = false;
+        }
         self.session_active = false;
         if !self.security_satisfied() {
             self.require_security();
@@ -22,15 +72,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.link_ready(rfcomm)
     }
 
-    pub(super) fn on_disconnected(
-        &mut self,
-        handle: ConnHandle,
-        reason: Status,
-    ) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+    pub(super) fn on_disconnected(&mut self, acl: ConnHandle, reason: Status) -> Result<(), Error> {
+        if self.handle != Some(acl) {
             return Ok(());
         }
-        let acl = self.handle.unwrap_or(handle);
         let audio = self.sco_handle.is_some();
         let session_active = self.session_active;
         if audio {
@@ -84,32 +129,19 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         let Some(handle) = self.handle else {
             return Err(Error::UnexpectedState);
         };
-        match self.role {
-            HspRole::Headset => {
-                if self.listening {
-                    rfcomm.listen(self.now, handle, self.config.server_channel)?;
-                    self.state = HspState::Listening;
-                }
-                if self.connect_requested {
-                    self.connect_requested = false;
-                    self.begin_discovery(handle)
-                } else {
-                    Ok(())
-                }
-            }
-            HspRole::AudioGateway => {
-                if self.listening {
-                    rfcomm.listen(self.now, handle, self.config.server_channel)?;
-                    self.state = HspState::Listening;
-                }
-                if self.connect_requested {
-                    self.connect_requested = false;
-                    self.begin_discovery(handle)
-                } else {
-                    Ok(())
-                }
-            }
+        if self.listening {
+            rfcomm.listen(self.now, handle, self.config.server_channel)?;
+            self.state = HspState::Listening;
         }
+        if self.target.is_none() {
+            return Ok(());
+        }
+        if self.target != self.addr {
+            self.state = HspState::WaitingForLink;
+            return Ok(());
+        }
+        self.target = None;
+        self.begin_discovery(handle)
     }
 
     pub(super) fn begin_discovery(&mut self, handle: ConnHandle) -> Result<(), Error> {
@@ -135,6 +167,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
 
     /// Leaves an outgoing connection attempt that failed before it had a DLC.
     pub(super) fn end_attempt(&mut self) {
+        self.target = None;
         self.requested = None;
         self.state = if self.listening {
             HspState::Listening
@@ -172,12 +205,18 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     pub(super) fn reset_link(&mut self) {
         self.discovery.reset();
         self.handle = None;
-        self.addr = None;
+        // A `connect` to another device still waits for its link.
+        if self.target == self.addr.take() {
+            self.target = None;
+        }
         self.dlci = None;
         self.requested = None;
         self.sco_handle = None;
-        self.state = HspState::Idle;
-        self.connect_requested = false;
+        self.state = if self.target.is_some() {
+            HspState::WaitingForLink
+        } else {
+            HspState::Idle
+        };
         self.awaiting_security = false;
         self.security = SecurityState::NONE;
         self.session_active = false;

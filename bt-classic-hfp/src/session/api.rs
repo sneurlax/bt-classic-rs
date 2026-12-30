@@ -28,7 +28,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             requested: None,
             sco_handle: None,
             state: HfpState::Idle,
-            connect_requested: false,
+            target: None,
             listening: false,
             awaiting_security: false,
             security: SecurityState::NONE,

@@ -7,7 +7,10 @@
 mod support;
 
 use bt_classic_a2dp::{A2dpSource, AVDTP_PSM, SourceConfig};
-use bt_classic_avrcp::{AvrcpConfig, AvrcpController, BROWSING_PSM, CONTROL_PSM};
+use bt_classic_avrcp::{
+    AvrcpConfig, AvrcpController, AvrcpCoverArtConfig, AvrcpRole, BROWSING_PSM, CONTROL_PSM,
+    DefaultAvrcpCoverArt,
+};
 use bt_classic_core::{
     ChannelDirection, ChannelId, ConnectionResult, Event, L2capAction, L2capChannelParams,
     PendingActions,
@@ -518,4 +521,28 @@ fn obex_clients_outlive_the_other_links() {
         })
         .unwrap()
     );
+}
+
+/// Cover art comes from the device that plays the music. The host has links to
+/// devices that connected before it and after it.
+#[test]
+fn cover_art_uses_the_link_it_is_given() {
+    let now = Instant::from_micros(0);
+    let config = AvrcpCoverArtConfig::DEFAULT;
+    let mut cover = DefaultAvrcpCoverArt::new(AvrcpRole::Controller, config).unwrap();
+    let player = ConnHandle::new(2).unwrap();
+    for link in [1, 2, 3] {
+        let connected = Event::Connected {
+            handle: ConnHandle::new(link).unwrap(),
+            addr: BdAddr::new([link as u8; 6]),
+            role: Role::Central,
+            encryption: Default::default(),
+        };
+        cover.handle_core_event(now, &connected).unwrap();
+    }
+    cover.connect(now, player, Some(0x1001)).unwrap();
+    assert!(matches!(
+        cover.poll_action(),
+        Some(L2capAction::Connect { handle, psm: 0x1001, .. }) if handle == player
+    ));
 }

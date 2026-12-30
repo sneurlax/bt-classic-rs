@@ -478,15 +478,17 @@ impl AvrcpHarness {
         Ok(harness)
     }
 
-    fn secure_link(&mut self) -> Result<(), String> {
-        let handle = self
-            .link
+    fn link_handle(&self) -> Result<ConnHandle, String> {
+        self.link
             .stack
             .connections()
             .next()
             .map(|connection| connection.handle)
-            .ok_or_else(|| "the ACL link disappeared before security setup".to_string())?;
+            .ok_or_else(|| "the ACL link disappeared".to_string())
+    }
 
+    fn secure_link(&mut self) -> Result<(), String> {
+        let handle = self.link_handle()?;
         self.link.start_security(handle)?;
         self.wait_for_security(handle, true)?;
         self.wait_for_security(handle, false)
@@ -919,11 +921,12 @@ impl AvrcpHarness {
     pub fn connect_cover_art(&mut self) -> Result<(), String> {
         self.last_command = "connect_cover_art";
         let now = self.clock.now();
+        let handle = self.link_handle()?;
         let psm = self.device.peer_cover_art_psm();
         self.cover_art_device
             .as_mut()
             .ok_or_else(|| "the session has no cover-art transport".to_string())?
-            .connect(now, psm)
+            .connect(now, handle, psm)
             .map_err(|error| format!("cannot connect cover art: {error:?}"))
     }
 

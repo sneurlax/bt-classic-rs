@@ -71,6 +71,8 @@ struct Harness {
     client_phonebook: Vec<u8>,
     client_listing: Vec<u8>,
     client_vcard: Vec<u8>,
+    /// The server sends the first half of a phone book and leaves it at that.
+    half_phonebook: bool,
     now: Instant,
 }
 
@@ -116,6 +118,7 @@ impl Harness {
             client_phonebook: Vec::new(),
             client_listing: Vec::new(),
             client_vcard: Vec::new(),
+            half_phonebook: false,
             now,
         }
     }
@@ -322,6 +325,13 @@ impl Harness {
         }
 
         match request.object_type {
+            Some(ObjectType::Phonebook) if self.half_phonebook => {
+                let half = &PHONEBOOK[..PHONEBOOK.len() / 2];
+                let size = PHONEBOOK.len() as u32;
+                self.server
+                    .respond_phonebook(self.now, ResponseCode::Continue, size, half, false)
+                    .unwrap();
+            }
             Some(ObjectType::Phonebook) => {
                 self.server
                     .respond_phonebook(
@@ -561,4 +571,32 @@ fn phonebook_helpers_build_the_standard_paths() {
 fn sdp_record_is_advertised_by_the_server() {
     assert_eq!(bt_classic_pbap::sdp::PSE_HANDLE, 0x0008_0000);
     assert_eq!(bt_classic_pbap::sdp::PSM, PSM);
+}
+
+#[test]
+fn a_cancelled_pull_leaves_the_session_usable() {
+    let mut harness = Harness::new();
+    harness.start();
+    let parameters = ApplicationParameters::new();
+    assert!(harness.client.abort(harness.now).is_err());
+
+    harness.half_phonebook = true;
+    harness
+        .client
+        .pull_phonebook(harness.now, b"/telecom/pb.vcf", &parameters)
+        .unwrap();
+    harness.settle();
+    assert_eq!(harness.client.state(), ClientState::Transferring);
+    harness.client.abort(harness.now).unwrap();
+    harness.settle();
+    assert_eq!(harness.client.state(), ClientState::Connected);
+
+    harness.half_phonebook = false;
+    harness.client_phonebook.clear();
+    harness
+        .client
+        .pull_phonebook(harness.now, b"/telecom/pb.vcf", &parameters)
+        .unwrap();
+    harness.settle();
+    assert_eq!(harness.client_phonebook, PHONEBOOK);
 }

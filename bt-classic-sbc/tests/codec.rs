@@ -556,6 +556,23 @@ fn msbc_corrupt_packets_are_concealed_and_bounded() {
 }
 
 #[test]
+fn msbc_concealment_halves_the_last_good_frame() {
+    let mut seed = 0x5EED_F00Du32;
+    let pcm = noise_pcm(Config::msbc(), 1, &mut seed, 12_000);
+    let mut packet = [0u8; MSBC_PACKET_LEN];
+    MsbcEncoder::new().encode_packet(&pcm, &mut packet).unwrap();
+    let mut decoder = MsbcDecoder::new();
+    let mut good = [0i16; MSBC_PCM_SAMPLES];
+    decoder.decode_packet(&packet, &mut good).unwrap();
+
+    for divisor in [1, 2, 4, 8] {
+        let mut concealed = [0i16; MSBC_PCM_SAMPLES];
+        decoder.conceal(&mut concealed).unwrap();
+        assert_eq!(concealed, good.map(|sample| sample / divisor));
+    }
+}
+
+#[test]
 fn msbc_hostile_packets_never_panic() {
     let mut decoder = MsbcDecoder::new();
     let mut output = [0i16; MSBC_PCM_SAMPLES];

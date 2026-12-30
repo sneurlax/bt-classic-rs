@@ -311,7 +311,6 @@ impl MsbcDecoder {
             // Divide rather than shift so negative samples also decay to zero.
             *dst = (*src as i32 / divisor) as i16;
         }
-        self.last.copy_from_slice(&out[..MSBC_PCM_SAMPLES]);
         self.conceal_count = self.conceal_count.saturating_add(1);
         Ok(MSBC_PCM_SAMPLES)
     }

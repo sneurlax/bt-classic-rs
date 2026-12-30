@@ -325,6 +325,9 @@ impl<'a> Message<'a> {
     }
 }
 
+/// Octets before the parameters of an AVRCP vendor-dependent AV/C frame.
+pub(crate) const VENDOR_HEADER_LEN: usize = 10;
+
 /// Encodes an AVRCP vendor-dependent AV/C frame into `out`.
 ///
 /// The frame is addressed to the panel subunit. Returns the number of bytes

@@ -233,8 +233,11 @@ impl<
             count += 1;
         }
 
+        let attributes = &mut attributes[..count];
+        let overhead = avc::VENDOR_HEADER_LEN + 1 + pdu::ELEMENT_ATTRIBUTE_HEADER_LEN * count;
+        pdu::cut_longest_values(attributes, CONTROL_MESSAGE.saturating_sub(overhead));
         let mut response = [0u8; CONTROL_MESSAGE];
-        let len = pdu::encode_element_attributes_response(&attributes[..count], &mut response)?;
+        let len = pdu::encode_element_attributes_response(attributes, &mut response)?;
         self.respond_implemented(transaction, PDU_GET_ELEMENT_ATTRIBUTES, &response[..len])
     }
 

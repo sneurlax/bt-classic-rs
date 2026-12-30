@@ -10,8 +10,8 @@ mod support;
 
 use bt_classic_a2dp::{A2dpEvent, A2dpSource, SourceConfig, SourceState, sdp as a2dp_sdp};
 use bt_classic_core::{
-    CoreEventHandler, Event, HostConfig, OwnerId, Psm, PsmPolicy, ServiceRecord, ServiceSet,
-    sdp_services_from_records,
+    CoreEventHandler, Event, HostConfig, OwnerId, PendingActions, Psm, PsmPolicy, ServiceRecord,
+    ServiceSet, drive_for, sdp_services_from_records,
 };
 use bt_classic_hfp::{
     DefaultHfpHandsFree, HfpConfig, HfpEvent, HfpFacade, HfpState, ServerChannel,
@@ -140,4 +140,55 @@ fn standalone_a2dp_and_hfp_discover_concurrently_without_crosstalk() {
     assert_ne!(source.state(), SourceState::Idle);
     assert_ne!(hands_free.state(), HfpState::Idle);
     assert_eq!(pair.a.sdp_owner(handle), Some(HFP_OWNER));
+}
+
+/// A profile that is stopped while it waits for the SDP client does not keep it.
+/// The other search goes on, and the client is free once that one is over.
+#[test]
+fn a_profile_stopped_while_it_waits_leaves_the_sdp_client_free() {
+    let mut server = HostConfig::default();
+    server.sdp.services = SERVICES;
+    let mut pair = Pair::with_configs(1024, HostConfig::default(), server);
+    pair.b
+        .register_psm(Psm::AVDTP, PsmPolicy::accepting(672))
+        .unwrap();
+    let (handle, now) = (pair.handle, pair.now);
+    let mut source: bt_classic_a2dp::DefaultSource<'_> = A2dpSource::new(
+        SourceConfig::default(),
+        pcm::pcm_ring_i16(bt_classic_a2dp::source::DEFAULT_PCM_SAMPLES),
+    )
+    .unwrap();
+    let mut hands_free = DefaultHfpHandsFree::new(HfpConfig::hands_free(), pcm::pcm_i16()).unwrap();
+    let connected = Event::Connected {
+        handle,
+        addr: PEER_A,
+        role: Role::Central,
+        encryption: Default::default(),
+    };
+    source.handle_core_event(now, &connected).unwrap();
+    CoreEventHandler::handle_core_event(&mut hands_free, now, &connected).unwrap();
+
+    let mut pending = PendingActions::new();
+    source.connect(now, PEER_A).unwrap();
+    drive_for(&mut source, A2DP_OWNER, &mut pair.a, now, &mut pending).unwrap();
+    hands_free.connect(now, PEER_A).unwrap();
+    drive_for(&mut hands_free, HFP_OWNER, &mut pair.a, now, &mut pending).unwrap();
+    assert_eq!(pair.a.sdp_owner(handle), Some(A2DP_OWNER));
+
+    hands_free.disconnect(now).unwrap();
+    for _ in 0..16 {
+        drive_for(&mut hands_free, HFP_OWNER, &mut pair.a, now, &mut pending).unwrap();
+        drive_for(&mut source, A2DP_OWNER, &mut pair.a, now, &mut pending).unwrap();
+        pair.pump();
+        while let Some(routed) = pair.a.poll_routed_event() {
+            if routed.is_for(A2DP_OWNER) {
+                source.handle_core_event(now, &routed.event).unwrap();
+            }
+            if routed.is_for(HFP_OWNER) {
+                CoreEventHandler::handle_core_event(&mut hands_free, now, &routed.event).unwrap();
+            }
+        }
+    }
+    assert_ne!(source.state(), SourceState::Discovering);
+    assert_eq!(pair.a.sdp_owner(handle), None);
 }

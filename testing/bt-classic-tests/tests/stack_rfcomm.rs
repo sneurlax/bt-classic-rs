@@ -9,13 +9,13 @@ use bt_classic_core::{
     PsmPolicy, SdpConfig, ServiceRecord, ServiceSet, Value, sdp_services_from_records,
 };
 use bt_classic_rfcomm::{
-    PSM, RfcommConfig, RfcommEvent, RfcommSession, ServerChannel,
+    Error, PSM, RfcommConfig, RfcommEvent, RfcommSession, ServerChannel,
     sdp::{l2cap_protocol, rfcomm_protocol, server_channel_from_record},
 };
 use bt_classic_tests::support::{
     pending::PendingL2cap, record::drain_core, rfcomm as shared_rfcomm,
 };
-use bt_core::{ConnHandle, Duration, Instant, Status, well_known};
+use bt_core::{BdAddr, ConnHandle, Duration, Instant, Role, Status, well_known};
 use support::fake_controller::FakeController;
 use support::stack::{Pair, initialized_with};
 
@@ -480,6 +480,96 @@ fn malformed_frames_are_reported_without_panicking() {
     }
     assert!(session.protocol_errors() > 0);
     assert!(session.events_dropped() == 0);
+}
+
+/// Returns a session that sees the events of two ACL links, and their handles.
+fn session_with_two_links() -> (Session, [ConnHandle; 2]) {
+    let mut session = Session::new(config()).unwrap();
+    let links = [1, 2].map(|raw| ConnHandle::new(raw).unwrap());
+    for handle in links {
+        let connected = Event::Connected {
+            handle,
+            addr: BdAddr::new([handle.raw() as u8; 6]),
+            role: Role::Central,
+            encryption: Default::default(),
+        };
+        session
+            .handle_core_event(Instant::ZERO, &connected)
+            .unwrap();
+    }
+    (session, links)
+}
+
+#[test]
+fn only_an_idle_session_moves_to_another_link() {
+    let (mut session, [first, second]) = session_with_two_links();
+    let now = Instant::ZERO;
+    let own = channel(3);
+
+    // Another profile listens on the link.
+    session.listen(now, first, own).unwrap();
+    session.listen(now, first, channel(4)).unwrap();
+    let busy = Err(Error::UnexpectedState);
+    assert_eq!(session.move_to(second, Some(own)), busy);
+    assert_eq!(session.connect(now, second, channel(5)), busy);
+    assert_eq!(session.handle(), Some(first));
+    assert!(session.is_listening(own) && session.is_listening(channel(4)));
+
+    let (mut session, _) = session_with_two_links();
+    session.listen(now, first, own).unwrap();
+    assert_eq!(session.move_to(second, None), busy);
+    session.move_to(second, Some(own)).unwrap();
+    assert_eq!(session.handle(), Some(second));
+    // The new link may have to meet other requirements first.
+    assert!(!session.is_listening(own));
+
+    // The session opens a channel, then it closes that channel.
+    session.connect(now, second, channel(5)).unwrap();
+    assert_eq!(session.move_to(first, None), busy);
+    session.disconnect(now).unwrap();
+    session.move_to(first, None).unwrap();
+    assert_eq!(session.handle(), Some(first));
+}
+
+#[test]
+fn a_refusal_belongs_to_the_request_on_its_link() {
+    const REASON: Status = Status::REJECTED_DUE_TO_SECURITY_REASONS;
+    let now = Instant::ZERO;
+    // Answers on two links arrive in any order.
+    for first_answer in [0, 1] {
+        // Whether the application gave up a request on the first link before.
+        for gave_up in [false, true] {
+            let (mut session, links) = session_with_two_links();
+            if gave_up {
+                session.connect(now, links[0], channel(5)).unwrap();
+                while session.poll_action().is_some() {}
+                session.disconnect(now).unwrap();
+            }
+            session.connect(now, links[1], channel(5)).unwrap();
+            while session.poll_action().is_some() {}
+            while session.poll_event().is_some() {}
+
+            for answer in [first_answer, 1 - first_answer] {
+                let refused = Event::L2capChannelClosed {
+                    handle: links[answer],
+                    cid: ChannelId::new(0x40 + answer as u16).unwrap(),
+                    psm: PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: REASON,
+                };
+                session.handle_core_event(now, &refused).unwrap();
+                let mut reported = false;
+                while let Some(event) = session.poll_event() {
+                    let RfcommEvent::Closed { handle, reason, .. } = event else {
+                        panic!("unexpected event: {event:?}");
+                    };
+                    assert_eq!((handle, reason), (links[1], REASON));
+                    reported = true;
+                }
+                assert_eq!(reported, answer == 1, "{first_answer}, {gave_up}");
+            }
+        }
+    }
 }
 
 #[test]

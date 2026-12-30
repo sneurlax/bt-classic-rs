@@ -24,6 +24,9 @@ in [`bt-classic-spp`](SPP.md).
 - Security: RFCOMM sessions can require authentication/encryption through the
   L2CAP PSM policy. `listen` applies to one ACL link and ends with it, so a
   profile with its own requirements checks every link before it listens again.
+- One ACL link at a time. An idle session follows `connect` and `listen` to
+  another link. `move_to` does the same for a profile that listens itself; a
+  session on which another profile listens stays where it is.
 - Timers for SABM/UA/DISC responses and multiplexer startup.
 - Robustness: malformed frames, unknown MCC commands, invalid DLCIs, FCS
   errors, and credit exhaustion are reported without panicking.

@@ -12,10 +12,11 @@ use bt_core::{debug, info, warn};
 
 use bt_classic_core::{
     ChannelDirection, ChannelId, ConnectionResult, CoreEventHandler, Event, L2capAction,
-    L2capChannelParams, L2capEvent, LinkEvent, OwnerId, PsmPolicy, Registrar, Timeline,
+    L2capChannelParams, L2capEvent, Link, LinkEvent, Links, OwnerId, PsmPolicy, Registrar,
+    Timeline,
 };
 use bt_core::collections::{Deque, Vec};
-use bt_core::{ConnHandle, Duration, Instant, Status};
+use bt_core::{BdAddr, ConnHandle, Duration, Instant, Status};
 
 use crate::error::{Error, FrameError};
 use crate::frame::{self, Frame, FrameType, ServerChannel};
@@ -45,6 +46,7 @@ pub const MAX_DATA_EVENT: usize = 128;
 const MAX_FRAME_OVERHEAD: usize = 6;
 const MAX_FRAME_TOTAL: usize = MAX_FRAME_PAYLOAD + MAX_FRAME_OVERHEAD;
 const MAX_ACTIONS: usize = 8;
+const MAX_ABANDONED: usize = 8;
 const ACTION_DATA_LEN: usize = 2048;
 /// A credit grant: address, control, length, credit count and FCS.
 const CREDIT_FRAME_LEN: usize = 5;
@@ -385,6 +387,7 @@ pub struct RfcommSession<
 > {
     config: RfcommConfig,
     now: Instant,
+    links: Links,
     handle: Option<ConnHandle>,
     cid: Option<ChannelId>,
     role: Option<RfcommRole>,
@@ -394,9 +397,9 @@ pub struct RfcommSession<
     peer_l2cap_mtu: u16,
     local_frame_size: u16,
     server_channels: u32,
-    /// Requests for an L2CAP channel that `disconnect` gave up on and that have
-    /// no answer yet.
-    abandoned: u8,
+    /// The links of the L2CAP channels that `disconnect` gave up on while they
+    /// had no answer yet, one entry for each request.
+    abandoned: Vec<ConnHandle, MAX_ABANDONED>,
     /// The L2CAP channel that the session has given up and is closing.
     closing: Option<ChannelId>,
     flow_off: bool,

@@ -251,6 +251,7 @@ impl<
     pub fn handle_core_event(&mut self, now: Instant, event: &Event<'_>) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.links.update(link);
             return match link {
                 LinkEvent::Connected { handle, .. } => {
                     if self.handle.is_none() {
@@ -259,6 +260,7 @@ impl<
                     Ok(())
                 }
                 LinkEvent::Disconnected { handle, reason } => {
+                    self.abandoned.retain(|link| *link != handle);
                     if self.handle.is_some() && self.handle != Some(handle) {
                         return Ok(());
                     }
@@ -289,9 +291,6 @@ impl<
                 direction,
                 reason,
             } => {
-                if self.handle.is_some() && self.handle != Some(handle) {
-                    return Ok(());
-                }
                 if self.cid != Some(cid) {
                     // A new attempt may be waiting for its channel already. The
                     // end of an earlier channel says nothing about it.
@@ -300,16 +299,13 @@ impl<
                         return Ok(());
                     }
                     // The session learns its channel identifier when the channel
-                    // opens, so it knows a refused request by the PSM. Requests
-                    // are answered in order.
-                    if psm != frame::PSM || !matches!(direction, ChannelDirection::Outbound) {
-                        return Ok(());
-                    }
-                    if self.abandoned > 0 {
-                        self.abandoned -= 1;
-                        return Ok(());
-                    }
-                    if !matches!(self.mux_state, MuxState::WaitL2cap) {
+                    // opens, so it knows a refused request by the PSM.
+                    if psm != frame::PSM
+                        || !matches!(direction, ChannelDirection::Outbound)
+                        || self.take_abandoned(handle)
+                        || self.handle != Some(handle)
+                        || !matches!(self.mux_state, MuxState::WaitL2cap)
+                    {
                         return Ok(());
                     }
                 }

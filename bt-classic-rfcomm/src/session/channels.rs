@@ -22,7 +22,7 @@ impl<
         server_channel: ServerChannel,
     ) -> Result<(), Error> {
         self.now = now;
-        self.bind_handle(handle)?;
+        self.move_to(handle, None)?;
         self.server_channels |= 1u32 << (server_channel.get() - 1);
         Ok(())
     }
@@ -47,6 +47,9 @@ impl<
     /// [`Error::UnexpectedState`] until a first channel has opened. The peer is
     /// about to open one, and it may be for the same profile. Two devices that
     /// connect to each other would then use one channel each.
+    ///
+    /// An idle session follows `handle` to another link, see
+    /// [`Self::move_to`].
     pub fn connect(
         &mut self,
         now: Instant,
@@ -54,7 +57,7 @@ impl<
         server_channel: ServerChannel,
     ) -> Result<(), Error> {
         self.now = now;
-        self.bind_handle(handle)?;
+        self.move_to(handle, None)?;
         if matches!(self.role, Some(RfcommRole::Acceptor))
             && !matches!(self.mux_state, MuxState::Closed)
             && !self.channel_opened
@@ -274,18 +277,22 @@ impl<
             self.role = None;
             // A request that has left can still open a channel, which
             // `on_l2cap_opened` closes then.
-            let mut abandoned = 1;
+            let mut abandoned = self.handle;
             for _ in 0..self.actions.len() {
                 let Some(action) = self.actions.pop_front() else {
                     break;
                 };
                 if matches!(action, ActionMeta::Connect { .. }) {
-                    abandoned = 0;
+                    abandoned = None;
                 } else {
                     self.queue_action(action)?;
                 }
             }
-            self.abandoned = self.abandoned.saturating_add(abandoned);
+            if let Some(handle) = abandoned {
+                self.abandoned
+                    .push(handle)
+                    .map_err(|_| Error::NoResources)?;
+            }
             return Ok(());
         };
         match self.mux_state {

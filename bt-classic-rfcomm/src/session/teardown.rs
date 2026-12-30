@@ -110,7 +110,6 @@ impl<
         self.rx_backlog.clear();
         self.tx_cursor = 0;
         if clear_handle {
-            self.abandoned = 0;
             self.closing = None;
             self.handle = None;
             // `listen` was for the link that ended. A profile calls it again

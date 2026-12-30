@@ -241,12 +241,19 @@ impl<
         self.now = now;
         self.folder = None;
         self.pending_folder_step = false;
-        self.state = ClientState::Disconnecting;
+        if let Some(handle) = self.handle {
+            self.discovery.abort(handle);
+        }
         match self.bearer {
             Some(Bearer::L2cap { .. }) => self.l2cap.disconnect(&mut self.core, now)?,
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.disconnect(&mut self.core, now)?,
             None => {}
         }
+        self.state = if self.is_idle() {
+            ClientState::Idle
+        } else {
+            ClientState::Disconnecting
+        };
         Ok(())
     }
 

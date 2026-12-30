@@ -640,3 +640,46 @@ fn obex_clients_report_every_end_of_an_rfcomm_connection() {
         });
     }
 }
+
+/// The user cancels while the client looks for the service, and while its
+/// channel opens.
+#[test]
+fn obex_clients_stop_connecting_on_disconnect() {
+    let now = Instant::from_micros(0);
+    let handle = ConnHandle::new(2).unwrap();
+    for_each_obex_client!(|client| {
+        client.handle_core_event(now, &link_up(2)).unwrap();
+        client.connect(now, handle).unwrap();
+        while client.poll_action().is_some() {}
+        client.disconnect(now).unwrap();
+        // The search is given up, so another one can start.
+        client.connect(now, handle).unwrap();
+        client.disconnect(now).unwrap();
+        while client.poll_action().is_some() {}
+
+        client
+            .connect_direct(now, handle, bt_classic_obex::PSM)
+            .unwrap();
+        while client.poll_action().is_some() {}
+        client.disconnect(now).unwrap();
+        client
+            .handle_core_event(now, &obex_channel_opened())
+            .unwrap();
+        let action = format!("{:?}", client.poll_action());
+        assert!(action.contains("Disconnect"), "{action}");
+        assert!(client.poll_action().is_none(), "`CONNECT` was sent");
+    });
+
+    let channel = ServerChannel::new(5).unwrap();
+    let opened = RfcommEvent::ChannelOpened { handle, dlci: 10 };
+    for_each_rfcomm_obex_client!(|client| {
+        client.handle_core_event(now, &link_up(2)).unwrap();
+        client.connect_channel(now, handle, channel).unwrap();
+        while client.poll_action().is_some() {}
+        client.disconnect(now).unwrap();
+        client.handle_rfcomm_event(now, &opened).unwrap();
+        let action = format!("{:?}", client.poll_action());
+        assert!(action.contains("Disconnect"), "{action}");
+        assert!(client.poll_action().is_none(), "`CONNECT` was sent");
+    });
+}

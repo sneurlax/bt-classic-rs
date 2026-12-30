@@ -316,6 +316,9 @@ impl<
     /// Closes the MNS connection.
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
+        if let Some(handle) = self.handle {
+            self.discovery.abort(handle);
+        }
         match self.bearer {
             Some(Bearer::L2cap { .. }) => self.l2cap.disconnect(&mut self.core, now)?,
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.disconnect(&mut self.core, now)?,

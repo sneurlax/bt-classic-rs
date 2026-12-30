@@ -310,8 +310,12 @@ impl<
         now: Instant,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
         if self.dlci.is_none() {
-            self.state = if self.role == ObexRole::Server && self.listening {
+            self.state = if self.is_opening() {
+                // The peer may still accept the DLC. It is closed then.
+                ObexState::Disconnecting
+            } else if self.role == ObexRole::Server && self.listening {
                 ObexState::Listening
             } else {
                 ObexState::Idle
@@ -551,6 +555,10 @@ impl<
                 }
                 self.handle = Some(*handle);
                 self.dlci = Some(*dlci);
+                if self.role == ObexRole::Client && self.state == ObexState::Disconnecting {
+                    // `disconnect` came first.
+                    return self.push_action(QueuedAction::Disconnect { dlci: *dlci });
+                }
                 self.rx_len = 0;
                 self.send_pending = false;
                 core.set_bearer_max_packet(0);
@@ -665,7 +673,9 @@ impl<
 
     /// Returns whether a client's request for a DLC has no answer yet.
     fn is_opening(&self) -> bool {
-        self.role == ObexRole::Client && self.dlci.is_none() && self.state == ObexState::Connecting
+        self.role == ObexRole::Client
+            && self.dlci.is_none()
+            && matches!(self.state, ObexState::Connecting | ObexState::Disconnecting)
     }
 
     /// Returns whether `dlci` carries the server channel this transport uses.

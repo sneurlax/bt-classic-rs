@@ -321,8 +321,12 @@ impl<
         now: Instant,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
         if self.cid.is_none() {
-            self.state = if self.role == ObexRole::Server && self.listening {
+            self.state = if self.is_opening() {
+                // The peer may still accept the channel. It is closed then.
+                ObexState::Disconnecting
+            } else if self.role == ObexRole::Server && self.listening {
                 ObexState::Listening
             } else {
                 ObexState::Idle
@@ -799,6 +803,10 @@ impl<
         }
         self.handle = Some(handle);
         self.cid = Some(cid);
+        if self.role == ObexRole::Client && self.state == ObexState::Disconnecting {
+            // `disconnect` came first.
+            return self.push_action(QueuedAction::Disconnect { cid });
+        }
         self.mtu = mtu;
         core.set_bearer_max_packet(mtu);
         core.connected_with_link(self.now, u32::from(handle.raw()), u32::from(cid.raw()));
@@ -850,7 +858,9 @@ impl<
 
     /// Returns whether a client's channel request has no answer yet.
     fn is_opening(&self) -> bool {
-        self.role == ObexRole::Client && self.cid.is_none() && self.state == ObexState::Connecting
+        self.role == ObexRole::Client
+            && self.cid.is_none()
+            && matches!(self.state, ObexState::Connecting | ObexState::Disconnecting)
     }
 
     fn begin_connect(&mut self, handle: ConnHandle, psm: u16) -> Result<(), Error> {

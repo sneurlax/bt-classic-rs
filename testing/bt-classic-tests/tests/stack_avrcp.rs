@@ -1016,7 +1016,10 @@ fn controller_fetches_cover_art_from_the_target() {
     let mut harness = Harness::new();
     let now = harness.pair.now;
 
-    harness.controller_cover.connect(now, None).unwrap();
+    harness
+        .controller_cover
+        .connect(now, harness.pair.handle, None)
+        .unwrap();
     harness.drive(1024);
 
     assert!(harness.controller_cover.is_connected());
@@ -1128,7 +1131,10 @@ fn cover_art_disconnects_independently() {
     let mut harness = Harness::new();
     let now = harness.pair.now;
 
-    harness.controller_cover.connect(now, None).unwrap();
+    harness
+        .controller_cover
+        .connect(now, harness.pair.handle, None)
+        .unwrap();
     harness.drive(1024);
     assert!(harness.controller_cover.is_connected());
 
@@ -1158,7 +1164,10 @@ fn cover_art_falls_back_to_get_continuation_without_srm() {
     let mut harness = Harness::with_srm(false);
     let now = harness.pair.now;
 
-    harness.controller_cover.connect(now, None).unwrap();
+    harness
+        .controller_cover
+        .connect(now, harness.pair.handle, None)
+        .unwrap();
     harness.drive(1024);
     assert!(harness.controller_cover.is_connected());
 

@@ -75,9 +75,10 @@ return the one-element array form. Each record builder accepts an optional
   `listen` (target) or `connect` (controller), and forwards every core event to
   both the AVRCP facade and the cover-art facade. Actions from both are applied
   to the same stack and `PendingActions`.
-- The controller passes `AvrcpController::peer_cover_art_psm()` as the optional
-  PSM to `AvrcpCoverArt::connect`; `None` falls back to a separate BIP service
-  search, which some peers do not publish.
+- The controller passes the connection handle of its AVRCP session to
+  `AvrcpCoverArt::connect`, and `AvrcpController::peer_cover_art_psm()` as the
+  optional PSM; `None` falls back to a separate BIP service search, which some
+  peers do not publish.
 - The application provides/consumes image bytes in bounded chunks; the profile
   does not allocate image-sized buffers.
 

@@ -12,8 +12,8 @@
 //! state or buffers.
 
 use bt_classic_core::{
-    DEFAULT_MTU, Event, HostOps, L2capAction, L2capChannelParams, LinkEvent, Listening, OwnerId,
-    Psm, PsmPolicy, Registrar, SecurityRequirements, Timeline,
+    DEFAULT_MTU, Event, HostOps, L2capAction, L2capChannelParams, Listening, OwnerId, Psm,
+    PsmPolicy, Registrar, SecurityRequirements, Timeline,
 };
 use bt_classic_obex::{
     BipClient, BipClientConfig, BipClientEvent, BipObjectType, BipServer, BipServerEvent,
@@ -346,7 +346,6 @@ pub struct AvrcpCoverArt<
     role: AvrcpRole,
     config: AvrcpCoverArtConfig,
     transport: Transport<PACKET, BODY, ACTIONS, EVENTS, OUT>,
-    handle: Option<ConnHandle>,
     listening: bool,
 }
 
@@ -396,7 +395,6 @@ impl<
             role,
             config,
             transport,
-            handle: None,
             listening: false,
         })
     }
@@ -438,9 +436,10 @@ impl<
 
     /// Opens the cover-art OBEX channel.
     ///
-    /// `psm` is the OBEX PSM advertised by the target's AVRCP record. Pass
-    /// `None` to perform a separate BIP service search instead. Only a
-    /// controller can connect.
+    /// `handle` is the ACL connection of the AVRCP session, which
+    /// [`crate::AvrcpEvent::Connected`] reports. `psm` is the OBEX PSM advertised
+    /// by the target's AVRCP record. Pass `None` to perform a separate BIP service
+    /// search instead. Only a controller can connect.
     ///
     /// # Discovery serialization
     ///
@@ -448,11 +447,15 @@ impl<
     /// overlap with another profile's discovery. Call it once the AVRCP
     /// session is connected, or pass the PSM from
     /// [`crate::AvrcpController::peer_cover_art_psm`] to skip SDP entirely.
-    pub fn connect(&mut self, now: Instant, psm: Option<u16>) -> Result<(), Error> {
+    pub fn connect(
+        &mut self,
+        now: Instant,
+        handle: ConnHandle,
+        psm: Option<u16>,
+    ) -> Result<(), Error> {
         let Transport::Client(client) = &mut self.transport else {
             return Err(Error::UnexpectedState);
         };
-        let handle = self.handle.ok_or(Error::UnexpectedState)?;
         match psm {
             Some(psm) => client.connect_direct(now, handle, psm),
             None => client.connect(now, handle),
@@ -593,13 +596,6 @@ impl<
 
     /// Consumes one core event.
     pub fn handle_core_event(&mut self, now: Instant, event: &Event<'_>) -> Result<(), Error> {
-        if let Some(link) = event.link() {
-            match link {
-                LinkEvent::Connected { handle, .. } => self.handle = Some(handle),
-                LinkEvent::Disconnected { .. } => self.handle = None,
-                LinkEvent::SecurityRequired { .. } | LinkEvent::SecurityState { .. } => {}
-            }
-        }
         self.transport.handle_core_event(now, event)
     }
 

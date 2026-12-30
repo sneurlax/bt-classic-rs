@@ -563,7 +563,12 @@ impl<
         };
         match kind {
             CoverArtKind::Properties => {
-                server.respond_properties(now, ResponseCode::Success, length, data, end_of_body)
+                let code = if end_of_body {
+                    ResponseCode::Success
+                } else {
+                    ResponseCode::Continue
+                };
+                server.respond_properties(now, code, length, data, end_of_body)
             }
             CoverArtKind::Image => {
                 server.respond_image(now, BipObjectType::Image, length, data, end_of_body)

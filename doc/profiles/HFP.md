@@ -215,10 +215,11 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   section 4.11.1, BlueZ, BTstack, and Zephyr do. The Audio Gateway then selects
   a codec with the `+BCS: <id>` unsolicited result, and the Hands-Free unit
   confirms with `AT+BCS=<id>` before the gateway opens eSCO. The Hands-Free
-  unit may request setup with `AT+BCC`. An unsupported `+BCS` offer makes the
-  unit re-send `AT+BAC`. Some Hands-Free units also send `AT+BAC` themselves
-  (Bose headsets do), so the gateway keeps accepting one; do not drop that
-  path, and do not remove the gateway's own advertisement: a unit that needs
+  unit may request setup with `AT+BCC`, or without codec negotiation opens a
+  CVSD link itself. An unsupported `+BCS` offer makes the unit re-send `AT+BAC`.
+  Some Hands-Free units also send `AT+BAC` themselves (Bose headsets do), so the
+  gateway keeps accepting one; do not drop that path, and do not remove the
+  gateway's own advertisement: a unit that needs
   the Audio Gateway's list keeps its narrowband audio path and plays noise
   when the host then sends mSBC frames over a transparent eSCO link.
 - **HFP incoming eSCO:** when accepting an incoming eSCO request, use the codec

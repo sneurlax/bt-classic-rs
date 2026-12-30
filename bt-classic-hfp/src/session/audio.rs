@@ -13,11 +13,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         let Some(handle) = self.handle else {
             return Err(Error::UnexpectedState);
         };
-        if core::mem::take(&mut self.sco_cancelled) {
-            // The link requested before the audio was stopped is still coming
-            // up. It carries this audio; a second setup would only wait for it.
-            self.sco_pending = true;
-            self.sco_reused = true;
+        if self.resume_audio_setup() {
             return Ok(());
         }
         // Each call gets its own single legacy fallback, so a call that failed
@@ -52,13 +48,28 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.sco_handle.is_some() || self.sco_pending {
             return Ok(());
         }
+        let Some(handle) = self.handle else {
+            return Err(Error::UnexpectedState);
+        };
         if self.codec_negotiation_supported() {
             // The gateway may refuse the request, or accept it and still open
             // nothing, so its reply ends the wait. The `+BCS` or synchronous
             // request that follows starts the audio.
             self.send_command(b"AT+BCC", HfPending::Bcc)?;
             self.sco_pending = true;
+            return Ok(());
         }
+        // Without codec negotiation there is no AT command to ask with, and the
+        // Hands-Free unit opens the link itself (HFP 1.6 section 4.11).
+        if self.resume_audio_setup() {
+            return Ok(());
+        }
+        self.select_codec_state(AudioCodec::Cvsd);
+        self.push_control(ControlAction::Setup {
+            handle,
+            params: self.sco_params(AudioCodec::Cvsd),
+        })?;
+        self.sco_pending = true;
         Ok(())
     }
 
@@ -160,6 +171,16 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 });
             }
         }
+    }
+
+    /// Takes back a link that was given up but is still coming up.
+    ///
+    /// It carries the new audio. A second setup would only wait for it.
+    fn resume_audio_setup(&mut self) -> bool {
+        let resumed = core::mem::take(&mut self.sco_cancelled);
+        self.sco_pending |= resumed;
+        self.sco_reused |= resumed;
+        resumed
     }
 
     /// Gives up audio that is not up yet.

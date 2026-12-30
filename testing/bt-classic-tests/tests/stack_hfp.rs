@@ -2299,3 +2299,14 @@ fn hanging_up_during_the_setup_closes_the_link() {
     harness.agent.handle_core_event(now, &link_up).unwrap();
     assert!(harness.agent.is_audio_active());
 }
+
+#[test]
+fn narrowband_hands_free_opens_the_audio_itself() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    harness.drive();
+    assert!(harness.hands_free.is_audio_active());
+    assert_eq!(harness.hands_free.codec(), AudioCodec::Cvsd);
+}

@@ -2046,6 +2046,18 @@ mod tests {
             ));
             source.disconnect(Instant::ZERO).unwrap();
             while source.poll_action().is_some() {}
+            source
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capChannelClosed {
+                        handle,
+                        cid: bt_classic_core::ChannelId::new(0x40).unwrap(),
+                        psm: bt_classic_core::sdp::SDP_PSM,
+                        direction: bt_classic_core::ChannelDirection::Outbound,
+                        reason: bt_core::Status::SUCCESS,
+                    },
+                )
+                .unwrap();
         }
 
         let (handle, addr) = first;

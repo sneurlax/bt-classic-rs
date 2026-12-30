@@ -145,6 +145,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.stop_audio()?;
         }
         let result = rfcomm.disconnect(now);
+        self.requested = None;
         self.dlci = None;
         if self.session_active {
             self.session_active = false;

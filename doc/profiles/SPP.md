@@ -53,6 +53,8 @@ and reports the advertised profile version.
 3. A server calls `listen`. A client calls `connect`, or `connect_channel` when
    the peer does not publish SDP or the channel is already known.
 4. Wait for `SppEvent::Connected`, then read `SppEvent::Data` and call `send`.
+   If the peer refuses the connection, `SppEvent::Disconnected` arrives instead,
+   and the facade can connect again.
 5. Call `close` to close only the data channel, or `disconnect` to tear down
    the RFCOMM multiplexer and the L2CAP channel.
 

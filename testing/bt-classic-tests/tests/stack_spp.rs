@@ -392,6 +392,40 @@ fn client_discovers_the_server_record_and_exchanges_data() {
     harness.close();
 }
 
+#[test]
+fn a_refused_channel_is_reported_and_can_be_retried() {
+    let mut harness = Harness::new(
+        SppConfig::default(),
+        SppConfig::server(channel(SERVER_CHANNEL)),
+    );
+    let run = |harness: &mut Harness| {
+        for _ in 0..200 {
+            harness.step(harness.pair.now.wrapping_add(Duration::from_millis(1)));
+        }
+        harness
+            .client_events
+            .drain(..)
+            .filter(is_disconnected)
+            .count()
+    };
+
+    // Nothing listens on the server yet, so it refuses the L2CAP channel.
+    harness.client.connect(harness.pair.now, PEER_A).unwrap();
+    assert_eq!(run(&mut harness), 1);
+    assert_eq!(harness.client.state(), SppState::Idle);
+
+    // The multiplexer opens this time, but the server channel is a wrong one.
+    harness.server.listen(harness.pair.now).unwrap();
+    harness
+        .client
+        .connect_channel(harness.pair.now, PEER_A, channel(9))
+        .unwrap();
+    assert_eq!(run(&mut harness), 1);
+    assert_eq!(harness.client.state(), SppState::Idle);
+
+    harness.connect(false);
+}
+
 /// The harness defers sends in an unbounded test queue. This test hands over to
 /// the bounded queue of the library, which is what an application runs.
 #[test]

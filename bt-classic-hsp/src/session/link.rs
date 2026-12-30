@@ -124,8 +124,22 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.state = HspState::Connecting;
-        rfcomm.connect(self.now, handle, channel)?;
+        self.requested = Some(channel);
+        if let Err(error) = rfcomm.connect(self.now, handle, channel) {
+            self.end_attempt();
+            return Err(error.into());
+        }
         Ok(())
+    }
+
+    /// Leaves an outgoing connection attempt that failed before it had a DLC.
+    pub(super) fn end_attempt(&mut self) {
+        self.requested = None;
+        self.state = if self.listening {
+            HspState::Listening
+        } else {
+            HspState::Idle
+        };
     }
 
     pub(super) fn security_satisfied(&self) -> bool {
@@ -159,6 +173,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.handle = None;
         self.addr = None;
         self.dlci = None;
+        self.requested = None;
         self.sco_handle = None;
         self.state = HspState::Idle;
         self.connect_requested = false;

@@ -83,6 +83,7 @@ impl Session {
             signal,
             deadline: now.wrapping_add(self.config.response_timeout),
             context,
+            settled: false,
         });
         if let Err(error) = self.schedule_tx() {
             self.pending_transaction = None;
@@ -198,6 +199,7 @@ impl Session {
             signal: SignalId::Abort,
             deadline: now.wrapping_add(self.config.response_timeout),
             context: TxContext::Abort { seid, previous },
+            settled: false,
         });
         self.schedule_tx()
     }

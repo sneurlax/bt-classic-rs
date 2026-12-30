@@ -162,16 +162,24 @@ impl Session {
             && Instant::reached(now, transaction.deadline)
         {
             self.pending_transaction = None;
-            self.restore_state_after_rejection(transaction.context);
-            self.counters.timeouts = self.counters.timeouts.saturating_add(1);
-            warn!(
-                "avdtp",
-                "transaction timeout",
-                u8("signal", transaction.signal.as_raw())
-            );
-            self.emit(Event::Timeout {
-                signal: transaction.signal,
-            });
+            if transaction.settled {
+                debug!(
+                    "avdtp",
+                    "timeout of a crossed command",
+                    u8("signal", transaction.signal.as_raw())
+                );
+            } else {
+                self.restore_state_after_rejection(transaction.context);
+                self.counters.timeouts = self.counters.timeouts.saturating_add(1);
+                warn!(
+                    "avdtp",
+                    "transaction timeout",
+                    u8("signal", transaction.signal.as_raw())
+                );
+                self.emit(Event::Timeout {
+                    signal: transaction.signal,
+                });
+            }
         }
         if self.rx_fragment.active && Instant::reached(now, self.rx_fragment.deadline) {
             let signal = self.rx_fragment.signal;

@@ -306,7 +306,8 @@ Where the implementation lives. Paths are relative to the repository root.
 - `testing/bt-classic-tests/tests/stack_pbap_rfcomm.rs` — two-stack PBAP over
   RFCOMM with one shared `RfcommSession` per side, bearer selection from an
   RFCOMM PSE record, size and phonebook pulls, a long phonebook in
-  single-response mode, teardown, and foreign-channel rejection.
+  single-response mode, teardown, and leaving foreign RFCOMM server channels
+  alone.
 - `testing/bt-classic-tests/tests/stack_map.rs` — two-stack MAP MAS SDP
   discovery, OBEX setup, folder navigation, folder/message listings, downloads,
   uploads, status updates, notification registration, and teardown.

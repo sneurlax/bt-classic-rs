@@ -507,7 +507,9 @@ does not poll a second outbound packet until that one is delivered.
 - **Deferred L2CAP, SCO, and SDP operations:** `bt_classic_core::PendingActions`
   bundles `PendingL2cap`, `PendingSco`, and `PendingSdp`, which queue operations
   that returned `WouldBlock`; every service pass must call `retry` or the
-  operation is silently dropped. The queues have fixed capacities and report
+  operation is silently dropped. A connect that finds the channel table full
+  waits there too, because another device can hold every channel for a while.
+  The queues have fixed capacities and report
   `NoResources` when full. `L2capAction::apply` and the profile action helpers
   use them. The `audio_source` example hit this after an AVRCP SDP failure,
   when the AVRCP control-channel connect was deferred while the SDP channel was

@@ -1,9 +1,9 @@
 //! Bounded retry queues for applications that apply profile actions.
 //!
 //! Profile facades emit one action at a time and rely on the caller to retry an
-//! operation that returned [`Error::WouldBlock`].
-//! These queues keep the operations that could not be submitted, so an
-//! application can drain them on the next service pass. Every queue has a
+//! operation that returned [`Error::WouldBlock`], and a connection that found no
+//! free channel. These queues keep the operations that could not be submitted,
+//! so an application can drain them on the next service pass. Every queue has a
 //! fixed capacity; a full queue reports [`Error::NoResources`].
 //!
 //! [`PendingActions`] bundles the three queues that profile actions use.
@@ -122,7 +122,8 @@ impl PendingL2cap {
                 Ok(())
             }
             Err(Error::NotFound) => Ok(()),
-            Err(Error::WouldBlock) => self
+            // A full channel table is as temporary as a busy channel.
+            Err(Error::WouldBlock | Error::NoResources) => self
                 .connects
                 .push_back((handle, psm.get(), params, owner))
                 .map_err(|_| Error::NoResources),
@@ -221,7 +222,7 @@ impl PendingL2cap {
                     }
                 }
                 Err(Error::NotFound) => {}
-                Err(Error::WouldBlock) => self
+                Err(Error::WouldBlock | Error::NoResources) => self
                     .connects
                     .push_back((handle, psm.get(), params, owner))
                     .map_err(|_| Error::NoResources)?,
@@ -586,7 +587,8 @@ impl PendingSdp {
     ) -> Result<(), Error> {
         match stack.sdp_connect_for(now, handle, owner) {
             Ok(()) | Err(Error::NotFound) => Ok(()),
-            Err(Error::WouldBlock) => {
+            // A full channel table is as temporary as a busy channel.
+            Err(Error::WouldBlock | Error::NoResources) => {
                 if !self.connects.iter().any(|(queued_handle, queued_owner)| {
                     *queued_handle == handle && *queued_owner == owner
                 }) {
@@ -763,7 +765,7 @@ impl PendingSdp {
         while let Some((handle, owner)) = connects.pop_front() {
             match stack.sdp_connect_for(now, handle, owner) {
                 Ok(()) | Err(Error::NotFound | Error::NotOwner) => {}
-                Err(Error::WouldBlock) => self
+                Err(Error::WouldBlock | Error::NoResources) => self
                     .connects
                     .push_back((handle, owner))
                     .map_err(|_| Error::NoResources)?,
@@ -871,6 +873,8 @@ mod tests {
         /// Every L2CAP operation returns `WouldBlock`, so it is queued.
         #[default]
         Defer,
+        /// The channel table is full.
+        Full,
         /// Operations succeed unless they target the failing raw identifier.
         Serve,
     }
@@ -886,6 +890,7 @@ mod tests {
         sco_defer: Cell<bool>,
         sco_fail: Cell<Option<&'static str>>,
         sdp_defer: Cell<bool>,
+        sdp_full: Cell<bool>,
         sdp_fail: Cell<Option<&'static str>>,
         sdp_owners: RefCell<std::vec::Vec<OwnerId>>,
     }
@@ -899,6 +904,7 @@ mod tests {
             self.l2cap_attempts.borrow_mut().push(raw);
             match self.l2cap_mode.get() {
                 L2capMode::Defer => Err(Error::WouldBlock),
+                L2capMode::Full => Err(Error::NoResources),
                 L2capMode::Serve if self.l2cap_failing.get() == Some(raw) => {
                     Err(Error::Unsupported)
                 }
@@ -920,6 +926,9 @@ mod tests {
             self.record(call);
             if self.sdp_defer.get() {
                 return Err(Error::WouldBlock);
+            }
+            if self.sdp_full.get() {
+                return Err(Error::NoResources);
             }
             if self.sdp_fail.get() == Some(call) {
                 return Err(Error::Unsupported);
@@ -1190,6 +1199,33 @@ mod tests {
         assert!(pending.is_empty());
     }
 
+    /// A device that holds every channel must not end the connection attempts of
+    /// the application.
+    #[test]
+    fn a_connect_waits_while_the_channel_table_is_full() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let mut fake = Fake::default();
+        fake.l2cap_mode.set(L2capMode::Full);
+        let mut pending = PendingL2cap::new();
+        pending
+            .connect(
+                &mut fake,
+                now,
+                handle,
+                0x0011,
+                L2capChannelParams::basic(672),
+            )
+            .unwrap();
+        pending.retry(&mut fake, now).unwrap();
+        assert!(!pending.is_empty());
+
+        fake.l2cap_mode.set(L2capMode::Serve);
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.l2cap_attempts.borrow(), &[1, 1, 1]);
+        assert!(pending.is_empty());
+    }
+
     #[test]
     fn a_failed_disconnect_keeps_the_rest_of_the_queue() {
         let now = Instant::from_micros(0);
@@ -1334,6 +1370,23 @@ mod tests {
             .unwrap();
         pending.disconnect_for(&mut fake, handle, owner).unwrap();
         assert_eq!(&*fake.sdp_owners.borrow(), &[owner, owner, owner]);
+    }
+
+    #[test]
+    fn an_sdp_connect_waits_while_the_channel_table_is_full() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let mut fake = Fake::default();
+        fake.sdp_full.set(true);
+        let mut pending = PendingSdp::new();
+        pending.connect(&mut fake, now, handle).unwrap();
+        pending.retry(&mut fake, now).unwrap();
+        assert!(!pending.is_empty());
+
+        fake.sdp_full.set(false);
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.calls.borrow(), &["sdp_connect"; 3]);
+        assert!(pending.is_empty());
     }
 
     #[test]

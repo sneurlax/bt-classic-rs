@@ -395,6 +395,56 @@ fn outbound_connect_rejects_an_invalid_psm() {
     );
 }
 
+/// A device that never pairs can hold every channel of the host. The connections
+/// the application asks for in the meantime have to wait, not fail.
+#[test]
+fn queued_connects_wait_for_a_free_channel() {
+    static RECORD: bt_classic_core::ServiceRecord = bt_classic_spp::spp_record!(5);
+    let mut peer = HostConfig::default();
+    peer.sdp.services = bt_classic_core::sdp_services_from_records![RECORD];
+    let mut pair = LinkPair::with_configs(672, HostConfig::default(), peer);
+    let (now, handle) = (pair.now, pair.handle);
+    let psm = bt_classic_core::Psm::new(PSM).unwrap();
+    for host in [&mut pair.a, &mut pair.b] {
+        host.register_psm(psm, PsmPolicy::accepting(672)).unwrap();
+    }
+    let mut held = Vec::new();
+    for _ in 0..DefaultHost::L2CAP_CHANNEL_CAPACITY {
+        held.push(pair.b.l2cap_connect(now, handle, psm).unwrap());
+        pair.pump();
+    }
+
+    let mut pending = PendingActions::new();
+    let params = L2capChannelParams::basic(672);
+    pending
+        .l2cap
+        .connect(&mut pair.a, now, handle, PSM, params)
+        .unwrap();
+    pending.sdp.connect(&mut pair.a, now, handle).unwrap();
+    pending.retry(&mut pair.a, now).unwrap();
+    assert!(!pending.is_empty());
+
+    // One request per link and pass, because signalling allows one at a time.
+    for cid in held.drain(..2) {
+        pair.b.l2cap_disconnect(cid).unwrap();
+        pair.pump();
+        pending.retry(&mut pair.a, now).unwrap();
+        pair.pump();
+    }
+    assert!(pending.is_empty());
+    let mut opened: Vec<_> = pair
+        .a
+        .l2cap_channels()
+        .filter(|channel| channel.direction == bt_classic_core::ChannelDirection::Outbound)
+        .map(|channel| (channel.psm, channel.state))
+        .collect();
+    opened.sort_by_key(|(psm, _)| *psm);
+    assert_eq!(
+        opened,
+        [(0x0001, ChannelState::Open), (PSM, ChannelState::Open)]
+    );
+}
+
 #[test]
 fn inbound_connection_request_with_a_malformed_psm_is_rejected() {
     let now = Instant::from_micros(0);

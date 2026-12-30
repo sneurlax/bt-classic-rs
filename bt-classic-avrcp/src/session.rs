@@ -77,6 +77,8 @@ impl<const MSG: usize> OutMessage<MSG> {
 }
 
 struct Channel<const OUT: usize, const MSG: usize, const PKT: usize> {
+    /// The channel this side accepted, until it is open.
+    accepted: Option<ChannelId>,
     cid: Option<ChannelId>,
     /// The channel this side asked to close. Its close can arrive while the next
     /// one is opening.
@@ -93,6 +95,7 @@ struct Channel<const OUT: usize, const MSG: usize, const PKT: usize> {
 impl<const OUT: usize, const MSG: usize, const PKT: usize> Channel<OUT, MSG, PKT> {
     const fn new() -> Self {
         Self {
+            accepted: None,
             cid: None,
             closing: None,
             mtu: DEFAULT_MTU,
@@ -344,6 +347,9 @@ pub(crate) struct Engine<
     security: SecurityState,
     awaiting_security: bool,
     connect_requested: bool,
+    /// The application or the peer ended the session. A channel that was still
+    /// opening is closed once it opens.
+    ended: bool,
     listening: bool,
     session_active: bool,
     next_transaction: u8,
@@ -677,5 +683,200 @@ mod tests {
             .unwrap();
         assert!(engine.poll_event().is_none());
         assert_eq!(engine.state(), AvrcpState::BrowsingConnecting);
+    }
+
+    fn controller() -> Engine<512, 512, 672, 512, 16> {
+        Engine::new(AvrcpRole::Controller, AvrcpConfig::default()).unwrap()
+    }
+
+    fn opened(cid: u16, psm: u16, direction: ChannelDirection) -> Event<'static> {
+        Event::L2capChannelOpened {
+            handle: ConnHandle::new(0x0001).unwrap(),
+            cid: ChannelId::new(cid).unwrap(),
+            psm,
+            mtu: 672,
+            direction,
+        }
+    }
+
+    /// Asserts that the engine wants to close `cid` and reports nothing.
+    fn assert_closes(engine: &mut Engine<512, 512, 672, 512, 16>, cid: u16) {
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Disconnect { cid: closed }) if closed.raw() == cid
+        ));
+        assert!(engine.poll_action().is_none());
+        assert!(engine.poll_event().is_none());
+        assert_eq!(engine.state(), AvrcpState::Idle);
+    }
+
+    #[test]
+    fn the_close_of_an_unwanted_channel_is_no_refusal() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let mut engine = controller();
+        engine.connect_direct(now, handle).unwrap();
+        while engine.poll_action().is_some() {}
+        engine.disconnect(now).unwrap();
+        engine
+            .handle_core_event(now, &opened(0x40, CONTROL_PSM, ChannelDirection::Outbound))
+            .unwrap();
+        assert_closes(&mut engine, 0x40);
+
+        engine.connect_direct(now, handle).unwrap();
+        engine.handle_core_event(now, &closed(CONTROL_PSM)).unwrap();
+        assert!(engine.poll_event().is_none());
+        assert_eq!(engine.state(), AvrcpState::Connecting);
+    }
+
+    #[test]
+    fn disconnect_withdraws_a_connect_that_waits_for_the_link() {
+        let mut engine = controller();
+        let addr = BdAddr::new([0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
+        engine.connect(Instant::ZERO, addr).unwrap();
+        engine.disconnect(Instant::ZERO).unwrap();
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::Connected {
+                    handle: ConnHandle::new(0x0001).unwrap(),
+                    addr,
+                    role: bt_core::Role::Central,
+                    encryption: bt_classic_core::EncryptionEnabled::Off,
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.state(), AvrcpState::Idle);
+        assert!(engine.poll_action().is_none());
+    }
+
+    #[test]
+    fn a_channel_that_opens_after_disconnect_is_closed() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let mut engine = controller();
+        engine.connect_direct(now, handle).unwrap();
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Connect { .. })
+        ));
+        engine.disconnect(now).unwrap();
+        engine
+            .handle_core_event(now, &opened(0x40, CONTROL_PSM, ChannelDirection::Outbound))
+            .unwrap();
+        assert_closes(&mut engine, 0x40);
+
+        let mut engine = Engine::new(AvrcpRole::Target, AvrcpConfig::default()).unwrap();
+        engine.listen(now).unwrap();
+        engine
+            .handle_core_event(
+                now,
+                &Event::L2capChannelRequest {
+                    handle,
+                    cid: ChannelId::new(0x40).unwrap(),
+                    psm: CONTROL_PSM,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Accept { .. })
+        ));
+        engine.disconnect(now).unwrap();
+        engine
+            .handle_core_event(now, &opened(0x40, CONTROL_PSM, ChannelDirection::Inbound))
+            .unwrap();
+        assert_closes(&mut engine, 0x40);
+    }
+
+    #[test]
+    fn a_browsing_channel_that_outlives_the_control_channel_is_closed() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let mut engine = controller();
+        engine.connect_direct(now, handle).unwrap();
+        engine
+            .handle_core_event(now, &opened(0x40, CONTROL_PSM, ChannelDirection::Outbound))
+            .unwrap();
+        engine
+            .handle_core_event(
+                now,
+                &Event::L2capChannelClosed {
+                    handle,
+                    cid: ChannelId::new(0x40).unwrap(),
+                    psm: CONTROL_PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::SUCCESS,
+                },
+            )
+            .unwrap();
+        while engine.poll_action().is_some() {}
+        while engine.poll_event().is_some() {}
+
+        engine
+            .handle_core_event(now, &opened(0x41, BROWSING_PSM, ChannelDirection::Outbound))
+            .unwrap();
+        assert_closes(&mut engine, 0x41);
+    }
+
+    /// The host may have refused the first request, so the next `connect` sends
+    /// one of its own. The channel that is not needed is closed.
+    #[test]
+    fn a_connect_after_disconnect_asks_for_a_channel_again() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let mut engine = controller();
+        engine.connect_direct(now, handle).unwrap();
+        while engine.poll_action().is_some() {}
+        for _ in 0..2 * MAX_ACTIONS {
+            engine.disconnect(now).unwrap();
+            engine.connect_direct(now, handle).unwrap();
+        }
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Connect { .. })
+        ));
+        assert!(engine.poll_action().is_none());
+
+        engine
+            .handle_core_event(now, &opened(0x40, CONTROL_PSM, ChannelDirection::Outbound))
+            .unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Connected { .. })
+        ));
+        while engine.poll_action().is_some() {}
+        engine
+            .handle_core_event(now, &opened(0x41, CONTROL_PSM, ChannelDirection::Outbound))
+            .unwrap();
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid.raw() == 0x41
+        ));
+        assert!(engine.poll_event().is_none());
+    }
+
+    /// The peer refuses one of two requests and accepts the other one after the
+    /// application was told that the connection failed.
+    #[test]
+    fn a_channel_that_opens_after_a_refusal_is_closed() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let mut engine = controller();
+        engine.connect_direct(now, handle).unwrap();
+        while engine.poll_action().is_some() {}
+        engine.disconnect(now).unwrap();
+        engine.connect_direct(now, handle).unwrap();
+        while engine.poll_action().is_some() {}
+
+        engine.handle_core_event(now, &closed(CONTROL_PSM)).unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Disconnected { .. })
+        ));
+        engine
+            .handle_core_event(now, &opened(0x41, CONTROL_PSM, ChannelDirection::Outbound))
+            .unwrap();
+        assert_closes(&mut engine, 0x41);
     }
 }

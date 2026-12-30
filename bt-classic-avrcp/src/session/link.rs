@@ -163,8 +163,11 @@ impl<
         });
         self.state = AvrcpState::Connecting;
         let params = if psm == BROWSING_PSM {
+            self.browsing.accepted = Some(cid);
             self.config.browsing_params
         } else {
+            self.ended = false;
+            self.control.accepted = Some(cid);
             self.config.control_params
         };
         self.push_action(ControlAction::Accept { cid, params })
@@ -197,6 +200,28 @@ impl<
             return Ok(());
         }
         self.handle = Some(handle);
+
+        let (accepted, duplicate, closing) = if psm == CONTROL_PSM {
+            let duplicate = self.control.is_open();
+            let accepted = self.control.accepted.take_if(|accepted| *accepted == cid);
+            (accepted, duplicate, &mut self.control.closing)
+        } else {
+            let duplicate = self.browsing.is_open();
+            let accepted = self.browsing.accepted.take_if(|accepted| *accepted == cid);
+            (accepted, duplicate, &mut self.browsing.closing)
+        };
+        if (self.ended || duplicate)
+            && (direction == ChannelDirection::Outbound || accepted.is_some())
+        {
+            debug!(
+                "avrcp",
+                "channel closed",
+                u16("psm", psm),
+                text("no longer wanted")
+            );
+            *closing = Some(cid);
+            return self.push_action(ControlAction::Disconnect { cid });
+        }
 
         if psm == CONTROL_PSM {
             self.control.open(cid, mtu);
@@ -305,6 +330,7 @@ impl<
     ) -> Result<(), Error> {
         if self.control.cid == Some(cid) {
             info!("avrcp", "control channel down", u16("cid", cid.raw()));
+            self.end_session();
             self.control.close();
             self.clear_transactions();
             self.reset_registrations();
@@ -347,6 +373,7 @@ impl<
     fn on_channel_refused(&mut self, handle: ConnHandle, psm: u16, reason: Status) {
         match (psm, self.state) {
             (CONTROL_PSM, AvrcpState::Connecting) => {
+                self.end_session();
                 self.pending_browsing_psm = None;
                 self.state = AvrcpState::Idle;
                 self.emit(QueuedEvent::Disconnected { handle, reason });

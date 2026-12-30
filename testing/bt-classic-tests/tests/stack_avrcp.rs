@@ -112,6 +112,17 @@ impl Harness {
         controller_params: L2capChannelParams,
         target_params: L2capChannelParams,
     ) -> Self {
+        let mut harness = Self::connecting(srm, controller_params, target_params);
+        harness.drive(256);
+        harness
+    }
+
+    /// Creates a harness whose controller has just been told to connect.
+    fn connecting(
+        srm: bool,
+        controller_params: L2capChannelParams,
+        target_params: L2capChannelParams,
+    ) -> Self {
         let target_config = HostConfig {
             sdp: SdpConfig {
                 services: TARGET_DATABASE,
@@ -204,7 +215,7 @@ impl Harness {
         target.listen(now).unwrap();
         controller.connect(now, PEER_B).unwrap();
 
-        let mut harness = Self {
+        Self {
             pair,
             controller,
             target,
@@ -219,9 +230,7 @@ impl Harness {
             cover_art_properties: Vec::new(),
             cover_art_image: Vec::new(),
             cover_art_thumbnail: Vec::new(),
-        };
-        harness.drive(256);
-        harness
+        }
     }
 
     fn drive(&mut self, rounds: usize) {
@@ -1024,6 +1033,31 @@ fn a_controller_reports_a_peer_that_refuses_its_channels() {
         "{events:?}"
     );
     assert_eq!(controller.state(), AvrcpState::Idle);
+}
+
+#[test]
+fn disconnect_ends_the_setup_at_any_point() {
+    let params = L2capChannelParams::basic(DEFAULT_MTU);
+    for passes in 0.. {
+        let mut harness = Harness::connecting(true, params, params);
+        harness.drive(passes);
+        let complete = harness.controller.state() == AvrcpState::Browsing;
+
+        harness.controller.disconnect(harness.pair.now).unwrap();
+        harness.drive(64);
+        assert_eq!(
+            harness.controller.state(),
+            AvrcpState::Idle,
+            "disconnected after {passes} passes"
+        );
+        for stack in [&harness.pair.a, &harness.pair.b] {
+            assert_eq!(stack.l2cap_channels().count(), 0, "after {passes} passes");
+        }
+        if complete {
+            break;
+        }
+        assert!(passes < 64, "the setup did not complete");
+    }
 }
 
 #[test]

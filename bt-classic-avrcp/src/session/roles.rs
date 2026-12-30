@@ -114,6 +114,9 @@ impl<
 
     pub(crate) fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
+        self.pending_browsing_psm = None;
+        self.end_session();
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }

@@ -47,6 +47,7 @@ impl<
             security: SecurityState::NONE,
             awaiting_security: false,
             connect_requested: false,
+            ended: false,
             listening: false,
             session_active: false,
             next_transaction: 0,

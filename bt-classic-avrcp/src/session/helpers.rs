@@ -24,6 +24,7 @@ impl<
         browsing_psm: Option<u16>,
     ) -> Result<(), Error> {
         self.state = AvrcpState::Connecting;
+        self.ended = false;
         self.push_action(ControlAction::Connect {
             handle,
             psm,
@@ -50,6 +51,19 @@ impl<
             psm,
             params: self.config.browsing_params,
         })
+    }
+
+    /// Ends the session and takes back the channel requests that have not left
+    /// yet. A channel that still opens after this is closed.
+    pub(super) fn end_session(&mut self) {
+        self.ended = true;
+        for _ in 0..self.actions.len() {
+            if let Some(action) = self.actions.pop_front()
+                && !matches!(action, ControlAction::Connect { .. })
+            {
+                let _ = self.actions.push_back(action);
+            }
+        }
     }
 
     pub(super) fn require_controller_connected(&self) -> Result<(), Error> {
@@ -89,6 +103,8 @@ impl<
         self.security = SecurityState::NONE;
         self.awaiting_security = false;
         self.connect_requested = false;
+        self.control.accepted = None;
+        self.browsing.accepted = None;
         self.session_active = false;
         self.peer_features = 0;
         self.peer_version = 0;

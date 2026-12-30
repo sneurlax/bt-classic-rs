@@ -64,6 +64,9 @@ return the one-element array form. Each record builder accepts an optional
 - A controller reports a refused control channel as `Disconnected`. When only the
   browsing channel is refused, it reports `BrowsingDisconnected` and stays
   connected.
+- `disconnect` also ends an attempt to connect. The controller forgets a connect
+  that waits for the link or for security, and closes a channel that opens
+  afterwards.
 
 ## Cover art
 

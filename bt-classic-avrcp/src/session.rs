@@ -8,7 +8,8 @@ use crate::avc::{
     SUBUNIT_PANEL, SUBUNIT_UNIT,
 };
 use crate::avctp::{
-    self, AvctpError, BROWSING_PSM, CONTROL_PSM, Framer, MessageType, PROFILE_ID, Reassembler,
+    self, AvctpError, BROWSING_PSM, CONTROL_PSM, Framer, MessageType, PROFILE_ID, PacketType,
+    Reassembler,
 };
 use crate::error::Error;
 use crate::pdu::{
@@ -505,6 +506,58 @@ mod tests {
         let title = attributes.next().unwrap().value;
         assert!(title.len() > 200 && core::str::from_utf8(title).is_ok());
         assert_eq!(attributes.next().unwrap().value, b"artist");
+    }
+
+    #[test]
+    fn controller_keeps_the_first_fragment_of_long_metadata() {
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        while engine.poll_event().is_some() {}
+        let command = Command::GetElementAttributes {
+            identifier: 0,
+            attributes: AttributeIds::new(&[]),
+        };
+        engine.send_command(Instant::ZERO, command).unwrap();
+        let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+            panic!("no command");
+        };
+        // START: two attributes announced, the second one ends early.
+        let mut answer = [0u8; 40];
+        answer[..14].copy_from_slice(&[
+            data[0] | 2,
+            0x11,
+            0x0e,
+            0x0c,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            0x20,
+            1,
+            0,
+            24,
+            2,
+        ]);
+        answer[14..25].copy_from_slice(&[0, 0, 0, 1, 0, 0x6a, 0, 3, b'o', b'n', b'e']);
+        answer[25..37].copy_from_slice(&[0, 0, 0, 2, 0, 0x6a, 0, 9, b't', b'w', b'o', 0xd0]);
+        let data = Event::L2capData {
+            handle,
+            cid,
+            data: &answer[..37],
+        };
+        engine.handle_core_event(Instant::ZERO, &data).unwrap();
+        let Some(AvrcpEvent::Metadata { attributes, .. }) = engine.poll_event() else {
+            panic!("no metadata");
+        };
+        let mut attributes = pdu::parse_element_attributes(attributes).unwrap();
+        assert_eq!(attributes.next().unwrap().value, b"one");
+        assert_eq!(attributes.next().unwrap().value, b"two");
+        assert!(attributes.next().is_none());
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Send { data, .. })
+                if data[9..] == [pdu::PDU_ABORT_CONTINUING_RESPONSE, 0, 0, 1, PDU_GET_ELEMENT_ATTRIBUTES]
+        ));
     }
 
     #[test]

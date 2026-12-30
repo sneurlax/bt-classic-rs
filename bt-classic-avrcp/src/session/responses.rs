@@ -103,9 +103,12 @@ impl<
                 }
                 Ok(())
             }
-            AvcMessage::VendorDependent { ctype, pdu, params } => {
-                self.handle_controller_vendor(transaction, ctype, pdu, params)
-            }
+            AvcMessage::VendorDependent {
+                ctype,
+                pdu,
+                packet_type,
+                params,
+            } => self.handle_controller_vendor(transaction, ctype, pdu, packet_type, params),
             AvcMessage::Unknown { .. } => Ok(()),
         }
     }
@@ -115,6 +118,7 @@ impl<
         transaction: u8,
         ctype: Ctype,
         pdu: u8,
+        packet_type: PacketType,
         params: &[u8],
     ) -> Result<(), Error> {
         let Some(transaction) = self.resolve_response_transaction(transaction, ctype, pdu, params)
@@ -210,6 +214,18 @@ impl<
                         len: len as u8,
                     });
                 }
+            }
+            PDU_GET_ELEMENT_ATTRIBUTES if packet_type == PacketType::Start => {
+                // The event borrows a block of one frame, so there is no room
+                // for the rest. Report what is here and end the exchange.
+                self.cancel_transaction(transaction);
+                let mut list = [0u8; METADATA];
+                let len = params.len().min(METADATA);
+                list[..len].copy_from_slice(&params[..len]);
+                let len = pdu::cut_element_attributes(&mut list[..len]);
+                self.store_metadata(&list[..len]);
+                let abort = Command::AbortContinuingResponse { pdu };
+                let _ = self.send_command(self.now, abort);
             }
             PDU_GET_ELEMENT_ATTRIBUTES => {
                 let parsed = match pdu::parse_element_attributes(params) {

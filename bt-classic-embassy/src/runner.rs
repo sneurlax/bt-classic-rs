@@ -285,10 +285,14 @@ pub trait Application {
         Ok(())
     }
 
-    /// Reports a malformed or unexpected controller packet.
+    /// Reports a malformed or unexpected controller packet, or a [`HostAction`]
+    /// the host refused.
     ///
     /// The default implementation ignores it; the runner keeps running either
-    /// way because rejecting one packet does not corrupt the host.
+    /// way because rejecting one packet does not corrupt the host, and a refused
+    /// action is usually one that came too late: the peer ended the link or the
+    /// pairing first (`NotFound`), or the link is already disconnecting
+    /// (`WouldBlock`).
     fn handle_core_error(&mut self, error: CoreError) {
         let _ = error;
     }
@@ -742,8 +746,8 @@ where
     A: Application<Host = S>,
     B: BufferSet,
 {
-    /// Runs until the transport fails, the host rejects an action, or
-    /// [`Application::finished`] returns `true`.
+    /// Runs until the transport fails, [`Application::service`] returns an error,
+    /// or [`Application::finished`] returns `true`.
     ///
     /// Dropping the future also drops the read it has in flight. A byte-stream
     /// transport, such as H4 over a UART, can lose part of a packet that way.
@@ -805,7 +809,9 @@ where
                 app.service(now, host).map_err(Error::Host)?;
                 let mut run_again = false;
                 while let Some(action) = app.poll_host_action() {
-                    apply_host_action(host, action).map_err(Error::Host)?;
+                    if let Err(error) = apply_host_action(host, action) {
+                        app.handle_core_error(error);
+                    }
                     run_again = true;
                 }
 

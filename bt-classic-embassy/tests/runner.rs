@@ -978,6 +978,59 @@ fn async_runner_rejects_an_unauthorized_pairing() {
     );
 }
 
+/// Asks for a disconnect after the peer already ended the link.
+struct LateHangUp {
+    action: Option<HostAction>,
+    refused: Option<bt_core::Error>,
+}
+
+impl Application for LateHangUp {
+    type Host = DefaultHost;
+
+    fn handle_event(&mut self, _now: Instant, event: RoutedEvent<'_>) {
+        if matches!(&event.event, Event::Ready { .. }) {
+            self.action = Some(HostAction::Disconnect {
+                handle: bt_core::ConnHandle::new(1).unwrap(),
+                reason: bt_core::DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION,
+            });
+        }
+    }
+
+    fn poll_host_action(&mut self) -> Option<HostAction> {
+        self.action.take()
+    }
+
+    fn handle_core_error(&mut self, error: bt_core::Error) {
+        self.refused = Some(error);
+    }
+
+    fn finished(&self) -> bool {
+        self.refused.is_some()
+    }
+}
+
+#[test]
+fn a_refused_host_action_is_reported_and_not_fatal() {
+    let app = || LateHangUp {
+        action: None,
+        refused: None,
+    };
+    let host = || DefaultHost::new(HostConfig::default());
+
+    let mut runner = Runner::new(host(), FakeTransport::new(), app());
+    let result = block_on(with_timeout(Duration::from_secs(2), runner.run()));
+    assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+    assert_eq!(runner.app().refused, Some(bt_core::Error::NotFound));
+
+    let mut runner = BlockingRunner::new(host(), BlockingFake::new(), app());
+    for millis in 0..1_000 {
+        runner
+            .step(Instant::from_micros(millis * 1_000))
+            .expect("blocking step");
+    }
+    assert_eq!(runner.app().refused, Some(bt_core::Error::NotFound));
+}
+
 #[test]
 fn runner_reports_transport_errors() {
     struct FailingTransport;

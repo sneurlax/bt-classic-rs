@@ -1375,7 +1375,7 @@ impl Application for AudioSourceApp {
     }
 
     fn handle_core_error(&mut self, error: Error) {
-        println!("controller packet rejected: {error:?}");
+        println!("controller packet or host action refused: {error:?}");
     }
 
     fn next_deadline(&self) -> Option<Instant> {

@@ -24,6 +24,15 @@ impl<
             return Err(Error::InvalidParameter);
         }
         Self::validate_buffers()?;
+        // A peer may fill the MTU it is offered. Offer no more than the message
+        // buffers hold, or the largest answers arrive only to be dropped.
+        let limit =
+            |message: usize| u16::try_from(message + avctp::SINGLE_HEADER_LEN).unwrap_or(u16::MAX);
+        config.control_params.mtu = config.control_params.mtu.min(limit(CONTROL_MESSAGE));
+        config.browsing_params.mtu = config
+            .browsing_params
+            .mtu
+            .min(limit(BROWSING_MESSAGE).max(MIN_BROWSING_MTU));
         let discovery = discovery().with_max_bytes(config.sdp_max_bytes);
         Ok(Self {
             role,

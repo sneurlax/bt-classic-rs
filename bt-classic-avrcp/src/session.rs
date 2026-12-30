@@ -37,6 +37,10 @@ use bt_core::{BdAddr, ConnHandle, Instant, Status};
 /// Maximum number of queued control L2CAP operations.
 const MAX_ACTIONS: usize = 8;
 
+/// Smallest MTU that AVRCP allows on the browsing channel. Peers may refuse a
+/// channel that offers less.
+const MIN_BROWSING_MTU: u16 = 335;
+
 /// Maximum number of outstanding controller transactions.
 const MAX_TRANSACTIONS: usize = 8;
 
@@ -444,6 +448,30 @@ fn format_u32(mut value: u32, out: &mut [u8; 10]) -> usize {
 mod tests {
     use super::*;
     use bt_classic_core::SdpError;
+
+    #[test]
+    fn offered_mtu_fits_the_message_buffers() {
+        let default =
+            Engine::<512, 512, 672, 512, 16>::new(AvrcpRole::Controller, AvrcpConfig::default())
+                .unwrap()
+                .config();
+        assert_eq!(default.control_params.mtu, 515);
+        assert_eq!(default.browsing_params.mtu, 515);
+
+        let small = Engine::<256, 256, 336, 256, 8>::new(AvrcpRole::Target, AvrcpConfig::default())
+            .unwrap()
+            .config();
+        assert_eq!(small.control_params.mtu, 259);
+        assert_eq!(small.browsing_params.mtu, 335);
+
+        // A smaller MTU of the application's choice stays.
+        let mut config = AvrcpConfig::default();
+        config.browsing_params.mtu = 400;
+        let chosen = Engine::<512, 512, 672, 512, 16>::new(AvrcpRole::Controller, config)
+            .unwrap()
+            .config();
+        assert_eq!(chosen.browsing_params.mtu, 400);
+    }
 
     #[test]
     fn failed_discovery_falls_back_to_the_control_psm() {

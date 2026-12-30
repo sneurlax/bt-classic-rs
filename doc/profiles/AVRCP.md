@@ -154,6 +154,12 @@ For an AVRCP Target (TG):
   `browsing_params` to `L2capChannelParams::enhanced_retransmission` and secure
   the ACL link before starting AVRCP when interoperating with BTstack. Keep the
   PSM policy's accepted modes in sync for an inbound browsing channel.
+- **AVRCP receive MTU:** peers fill the MTU they are offered, Android with whole
+  folder pages. The facades therefore offer no more than `CONTROL_MESSAGE` or
+  `BROWSING_MESSAGE` plus the AVCTP header, whatever `control_params` and
+  `browsing_params` ask for. For larger pages raise the buffer, not the MTU. The
+  browsing MTU does not go below the 335 octets that AVRCP requires, although the
+  256-octet buffer of `SmallBufferProfile` holds less.
 - **AVRCP notifications:** a registered notification keeps the original
   transaction label. The target sends the initial value with ctype `INTERIM`
   and later changes with `CHANGED_STABLE` on the same label. Do not allocate a

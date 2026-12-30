@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Returns how many calls the indicators describe.
+fn calls(indicators: Indicators) -> u8 {
+    u8::from(indicators.call != 0)
+        + u8::from(indicators.call_held == 1)
+        + u8::from(indicators.call_setup != 0)
+}
+
 impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EVENTS> {
     pub(super) fn indicators_from_values(&self, values: IndicatorValues) -> Indicators {
         let mut indicators = self.indicators;
@@ -56,6 +63,15 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     pub(super) fn apply_indicators(&mut self, indicators: Indicators) {
         if indicators == self.indicators {
             return;
+        }
+        // The number is the newest call's, which may be the one that ended.
+        if calls(indicators) < calls(self.indicators) {
+            self.call_incoming = false;
+            self.call_number = None;
+        }
+        match indicators.call_setup {
+            0 => {}
+            setup => self.call_incoming = setup == 1,
         }
         self.indicators = indicators;
         if let Some(handle) = self.handle {

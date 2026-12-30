@@ -83,6 +83,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.role != HfpRole::AudioGateway || !self.slc_established {
             return Err(Error::UnexpectedState);
         }
+        self.call_number = number;
         self.set_indicators(CallState::Incoming.apply(self.indicators))?;
         if self.peer_cli
             && let Some(number) = number

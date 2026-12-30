@@ -349,6 +349,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 if let Some(handle) = self.handle {
                     self.emit(HfpEvent::Dial { handle, number });
                 }
+                self.call_number = Some(number);
                 let _ = self.apply_call_state(CallState::Dialing);
             }
             AtCommand::Redial => {
@@ -397,6 +398,24 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 }
             }
             AtCommand::Bcs(id) => self.on_hf_confirmed_codec(id),
+            // Without a number to report, `AT+CNUM` takes a plain OK.
+            AtCommand::CopsFormat | AtCommand::Cnum => {
+                let _ = self.send_line(b"OK");
+            }
+            AtCommand::Dtmf(code) => {
+                let _ = self.send_line(b"OK");
+                if let Some(handle) = self.handle {
+                    self.emit(HfpEvent::Dtmf { handle, code });
+                }
+            }
+            AtCommand::CopsRead => {
+                let _ = self.send_line(b"+COPS: 0");
+                let _ = self.send_line(b"OK");
+            }
+            AtCommand::Clcc => {
+                let _ = self.send_current_calls();
+                let _ = self.send_line(b"OK");
+            }
             AtCommand::Invalid | AtCommand::Overflow => {}
             AtCommand::Unsupported => {
                 warn!("hfp", "at command unsupported", text("answering ERROR"));

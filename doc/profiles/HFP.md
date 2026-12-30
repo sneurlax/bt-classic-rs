@@ -246,8 +246,12 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   the `+CIND` indicator list, and Zephyr rejects an oversized send.
 - **HFP unknown commands:** syntactically valid commands the profile does not
   implement are `AtCommand::Unsupported`, not `AtCommand::Invalid`. The Audio
-  Gateway answers `ERROR` without incrementing `protocol_errors`. Peers query
-  optional commands such as `AT+COPS?` during SLC.
+  Gateway answers `ERROR` without incrementing `protocol_errors`.
+- **HFP mandatory queries:** HFP 1.6 tables 3.1 and 3.2 make `AT+COPS`, `AT+CLCC`,
+  `AT+CNUM`, and `AT+VTS` mandatory for the Audio Gateway, and some peers drop
+  the link or show no call when they get `ERROR`. The gateway reports no operator
+  and no subscriber number. It derives the `+CLCC` list from the indicators, so
+  it leaves out the numbers it cannot assign when there are two calls.
 - **Shared RFCOMM session:** `bt-classic-stack` registers one server channel
   per configured audio profile over its caller-owned `RfcommSession`; the two
   channels must differ and the SDP records must advertise them. The stack builds

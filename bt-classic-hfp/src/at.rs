@@ -189,6 +189,16 @@ pub enum AtCommand {
     Nrec(bool),
     /// `AT+CMEE=<mode>`.
     Cmee(u8),
+    /// `AT+COPS=3,0`.
+    CopsFormat,
+    /// `AT+COPS?`.
+    CopsRead,
+    /// `AT+CLCC`.
+    Clcc,
+    /// `AT+CNUM`.
+    Cnum,
+    /// `AT+VTS=<code>`, one of `0-9`, `*`, `#`, and `A-D`.
+    Dtmf(u8),
     /// `AT+BIA=<indicator list>`.
     Bia,
     /// `AT+VGS=<gain>`.
@@ -401,6 +411,24 @@ fn parse_command(command: &[u8]) -> AtCommand {
     }
     if command.len() >= 4 && eq_ignore_case(&command[..4], b"BIA=") {
         return AtCommand::Bia;
+    }
+    if eq_ignore_case(command, b"COPS=3,0") {
+        return AtCommand::CopsFormat;
+    }
+    if eq_ignore_case(command, b"COPS?") {
+        return AtCommand::CopsRead;
+    }
+    if eq_ignore_case(command, b"CLCC") {
+        return AtCommand::Clcc;
+    }
+    if eq_ignore_case(command, b"CNUM") {
+        return AtCommand::Cnum;
+    }
+    if let Some(value) = strip_prefix_ignore_case(command, b"VTS=") {
+        return match trim(value) {
+            &[code @ (b'0'..=b'9' | b'*' | b'#' | b'A'..=b'D')] => AtCommand::Dtmf(code),
+            _ => AtCommand::Unsupported,
+        };
     }
     if let Some(value) = strip_prefix_ignore_case(command, b"VGS=") {
         return match parse_gain(value) {
@@ -1020,7 +1048,9 @@ mod tests {
             [AtCommand::Unsupported]
         );
         assert_eq!(feed(&mut parser, b"AT+NOPE\r"), [AtCommand::Unsupported]);
-        assert_eq!(feed(&mut parser, b"AT+COPS?\r"), [AtCommand::Unsupported]);
+        assert_eq!(feed(&mut parser, b"AT+COPS?\r"), [AtCommand::CopsRead]);
+        assert_eq!(feed(&mut parser, b"AT+VTS=#\r"), [AtCommand::Dtmf(b'#')]);
+        assert_eq!(feed(&mut parser, b"AT+VTS=12\r"), [AtCommand::Unsupported]);
         assert_eq!(feed(&mut parser, b"+CIEV: 1\r"), [AtCommand::Unknown]);
         assert_eq!(feed(&mut parser, b"+CIND: (\r"), [AtCommand::Unknown]);
         assert_eq!(feed(&mut parser, b"garbage\r"), [AtCommand::Unknown]);

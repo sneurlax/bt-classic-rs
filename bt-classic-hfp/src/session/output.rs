@@ -65,6 +65,54 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.send_built_response(&line)
     }
 
+    /// Reports the calls the indicators describe, one `+CLCC` line each.
+    ///
+    /// The indicators do not tell two calls apart. The stored number and
+    /// direction belong to the newest call, so the number is left out for the
+    /// others.
+    pub(super) fn send_current_calls(&mut self) -> Result<(), Error> {
+        let indicators = self.indicators;
+        // The states of HFP 1.6 section 4.33: active, held, dialing, alerting,
+        // incoming, and waiting.
+        let mut calls = bt_core::collections::Vec::<u8, 3>::new();
+        let established: &[u8] = match (indicators.call, indicators.call_held) {
+            (0, _) => &[],
+            (_, 1) => &[0, 1],
+            (_, 2) => &[1],
+            _ => &[0],
+        };
+        let _ = calls.extend_from_slice(established);
+        let _ = match (indicators.call_setup, indicators.call) {
+            (1, 0) => calls.push(4),
+            (1, _) => calls.push(5),
+            (2, _) => calls.push(2),
+            (3, _) => calls.push(3),
+            _ => Ok(()),
+        };
+        for (index, state) in calls.iter().enumerate() {
+            let newest = index + 1 == calls.len() && (calls.len() == 1 || *state > 1);
+            let mut line = LineBuilder::new();
+            line.push(b"+CLCC: ").map_err(|_| Error::NoResources)?;
+            line.push_decimal(index as u32 + 1)
+                .map_err(|_| Error::NoResources)?;
+            line.push(if self.call_incoming { b",1," } else { b",0," })
+                .map_err(|_| Error::NoResources)?;
+            line.push_decimal(u32::from(*state))
+                .map_err(|_| Error::NoResources)?;
+            line.push(b",0,0").map_err(|_| Error::NoResources)?;
+            if let Some(number) = self.call_number.filter(|_| newest) {
+                line.push(b",\"").map_err(|_| Error::NoResources)?;
+                line.push(number.as_bytes())
+                    .map_err(|_| Error::NoResources)?;
+                let international = number.as_bytes().starts_with(b"+");
+                line.push(if international { b"\",145" } else { b"\",129" })
+                    .map_err(|_| Error::NoResources)?;
+            }
+            self.send_built_response(&line)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn send_cind_values(&mut self) -> Result<(), Error> {
         let mut line = LineBuilder::new();
         line.push(b"+CIND: ").map_err(|_| Error::NoResources)?;

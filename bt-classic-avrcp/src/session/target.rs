@@ -292,25 +292,14 @@ impl<
                 AvrcpStatus::InvalidParameter,
             );
         }
-        if !self.registrations.iter().any(|r| r.is_some()) {
-            // keep the array usable even after a previous controller reset
-        }
-        let mut stored = false;
-        for slot in &mut self.registrations {
-            if slot.is_none() {
-                *slot = Some(Registration { event, transaction });
-                stored = true;
-                break;
-            }
-            if let Some(registration) = slot
-                && registration.event == event
-                && registration.transaction == transaction
-            {
-                stored = true;
-                break;
-            }
-        }
-        if !stored {
+        // One registration per event: a controller that registers again gets its
+        // answer under the new label.
+        let slot = self
+            .registrations
+            .iter()
+            .position(|slot| slot.is_some_and(|registration| registration.event == event))
+            .or_else(|| self.registrations.iter().position(Option::is_none));
+        let Some(slot) = slot else {
             warn!(
                 "avrcp",
                 "notification registration rejected",
@@ -322,7 +311,8 @@ impl<
                 PDU_REGISTER_NOTIFICATION,
                 AvrcpStatus::InternalError,
             );
-        }
+        };
+        self.registrations[slot] = Some(Registration { event, transaction });
         debug!(
             "avrcp",
             "notification registered",

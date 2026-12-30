@@ -41,11 +41,15 @@ const MAX_ACTIONS: usize = 8;
 /// channel that offers less.
 const MIN_BROWSING_MTU: u16 = 335;
 
-/// Maximum number of outstanding controller transactions.
-const MAX_TRANSACTIONS: usize = 8;
+/// Maximum number of outstanding controller transactions: one for each AVCTP
+/// transaction label.
+///
+/// A registered notification holds its label until the value changes, so a
+/// controller that follows every event needs most of them for that alone.
+const MAX_TRANSACTIONS: usize = 16;
 
-/// Maximum number of queued target notification registrations.
-const MAX_REGISTRATIONS: usize = 8;
+/// Maximum number of target notification registrations: one for each event.
+const MAX_REGISTRATIONS: usize = 13;
 
 /// Maximum number of queued control messages.
 const MAX_CONTROL_OUT: usize = 4;
@@ -448,6 +452,97 @@ fn format_u32(mut value: u32, out: &mut [u8; 10]) -> usize {
 mod tests {
     use super::*;
     use bt_classic_core::SdpError;
+
+    /// Returns an engine with an open control channel.
+    fn connected(role: AvrcpRole) -> (Engine<512, 512, 672, 512, 16>, ConnHandle, ChannelId) {
+        let mut engine = Engine::new(role, AvrcpConfig::default()).unwrap();
+        let handle = ConnHandle::new(1).unwrap();
+        let cid = ChannelId::new(0x40).unwrap();
+        for event in [
+            Event::Connected {
+                handle,
+                addr: BdAddr::new([1, 2, 3, 4, 5, 6]),
+                role: bt_core::Role::Central,
+                encryption: bt_classic_core::EncryptionEnabled::Off,
+            },
+            Event::L2capChannelOpened {
+                handle,
+                cid,
+                psm: CONTROL_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        ] {
+            engine.handle_core_event(Instant::ZERO, &event).unwrap();
+        }
+        while engine.poll_action().is_some() {}
+        (engine, handle, cid)
+    }
+
+    #[test]
+    fn target_holds_a_registration_for_every_event() {
+        let (mut engine, handle, cid) = connected(AvrcpRole::Target);
+        // Twice: a controller may register again before anything has changed.
+        for round in 0..2u8 {
+            for event in 1..=13u8 {
+                let label = (event + round) << 4;
+                let command = [
+                    label, 0x11, 0x0e, 0x03, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0, 0, 5, event, 0,
+                    0, 0, 0,
+                ];
+                let data = Event::L2capData {
+                    handle,
+                    cid,
+                    data: &command,
+                };
+                engine.handle_core_event(Instant::ZERO, &data).unwrap();
+                let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+                    panic!("no answer for event {event}");
+                };
+                assert_eq!((data[0], data[3]), (label | 2, 0x0f), "event {event}");
+            }
+        }
+    }
+
+    #[test]
+    fn controller_that_follows_every_event_can_still_send_keys() {
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        for raw in 1..=13u8 {
+            let event = NotificationEvent::from_raw(raw);
+            let command = Command::RegisterNotification { event, interval: 0 };
+            engine.send_command(Instant::ZERO, command).unwrap();
+            let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+                panic!("no command for event {raw}");
+            };
+            let interim = [
+                data[0] | 2,
+                0x11,
+                0x0e,
+                0x0f,
+                0x48,
+                0x00,
+                0x00,
+                0x19,
+                0x58,
+                0x31,
+                0,
+                0,
+                1,
+                raw,
+            ];
+            let data = Event::L2capData {
+                handle,
+                cid,
+                data: &interim,
+            };
+            engine.handle_core_event(Instant::ZERO, &data).unwrap();
+        }
+        for pressed in [true, false] {
+            engine
+                .passthrough(Instant::ZERO, PassthroughOperation::Play, pressed)
+                .unwrap();
+        }
+    }
 
     #[test]
     fn offered_mtu_fits_the_message_buffers() {

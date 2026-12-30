@@ -1111,3 +1111,176 @@ fn avrcp_events_do_not_touch_the_a2dp_source() {
         bt_classic_a2dp::SourceState::Idle
     );
 }
+
+#[test]
+fn sibling_refused_connect_preserves_listening_and_discovering_profiles() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    // HFP starts SDP discovery; HSP is listening; SPP's RFCOMM L2CAP is refused.
+    fixture
+        .stack
+        .hfp()
+        .unwrap()
+        .connect(now, bt_core::BdAddr::NULL)
+        .unwrap();
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, bt_core::BdAddr::NULL, channel(9))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(
+        fixture.stack.hfp().unwrap().state(),
+        bt_classic_hfp::HfpState::Discovering
+    );
+    assert_eq!(
+        fixture.stack.hsp().unwrap().state(),
+        bt_classic_hsp::HspState::Listening
+    );
+
+    // Peer refuses SPP's L2CAP channel -> Closed { dlci: 0 } broadcast.
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capChannelClosed {
+                    handle: handle(),
+                    cid: ChannelId::new(0x41).unwrap(),
+                    psm: bt_classic_rfcomm::PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::CONNECTION_TIMEOUT,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    assert_eq!(
+        fixture.stack.hfp().unwrap().state(),
+        bt_classic_hfp::HfpState::Discovering
+    );
+    assert_eq!(
+        fixture.stack.hsp().unwrap().state(),
+        bt_classic_hsp::HspState::Listening
+    );
+
+    // Calling disconnect_rfcomm() does not disturb HFP Discovering and keeps HSP Listening.
+    fixture.stack.disconnect_rfcomm(now).unwrap();
+    assert_eq!(
+        fixture.stack.hfp().unwrap().state(),
+        bt_classic_hfp::HfpState::Discovering
+    );
+    assert_eq!(
+        fixture.stack.hsp().unwrap().state(),
+        bt_classic_hsp::HspState::Listening
+    );
+}
+
+#[test]
+fn rejecting_inbound_dlc_does_not_abort_outbound_connect_on_same_channel() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    // Connect SPP outbound to peer's channel 6 (outbound DLCI 12); channel 6 is
+    // not owned locally, so an inbound SABM on channel 6 (DLCI 13) is rejected.
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, bt_core::BdAddr::NULL, channel(6))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capChannelOpened {
+                    handle: handle(),
+                    cid: cid(),
+                    psm: bt_classic_rfcomm::PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let ua0 = control_frame(0, true, frame::control(frame::FrameType::Ua, true));
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(l2cap_data(&ua0), Some(RFCOMM_OWNER)))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    // Peer sends inbound SABM for unowned channel 6 (DLCI 13 = (6 << 1) | 1);
+    // the stack rejects it and broadcasts Closed { dlci: 13 }.
+    let sabm13 = control_frame(13, false, frame::control(frame::FrameType::Sabm, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(l2cap_data(&sabm13), Some(RFCOMM_OWNER)),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    // Outbound connect on DLCI 12 must still be active and complete on UA(12).
+    assert_eq!(
+        fixture.stack.spp().unwrap().state(),
+        bt_classic_spp::SppState::Connecting
+    );
+    let mut pn_val = [0u8; Pn::LEN];
+    Pn {
+        dlci: 12,
+        flow_control: 0,
+        priority: 0,
+        ack_timer: 0,
+        max_frame_size: 127,
+        max_retransmissions: 0,
+        credits: 0,
+    }
+    .encode(&mut pn_val);
+    let mut info = [0u8; 16];
+    let info_len = mcc::encode_info(&mut info, MccType::Pn, false, &pn_val).unwrap();
+    let mut buf = [0u8; 32];
+    let pn_len = frame::encode(
+        &mut buf,
+        0,
+        false,
+        frame::control(frame::FrameType::Uih, false),
+        None,
+        &info[..info_len],
+    )
+    .unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(l2cap_data(&buf[..pn_len]), Some(RFCOMM_OWNER)),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let ua12 = control_frame(12, true, frame::control(frame::FrameType::Ua, true));
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(l2cap_data(&ua12), Some(RFCOMM_OWNER)))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert!(fixture.stack.spp().unwrap().is_connected());
+}

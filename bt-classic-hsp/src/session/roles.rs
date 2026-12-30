@@ -138,6 +138,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }
@@ -156,6 +157,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                     reason: Status::CONNECTION_TERMINATED_BY_LOCAL_HOST,
                 });
             }
+        } else if self.listening && self.handle.is_some() {
+            self.state = HspState::Listening;
         } else {
             self.state = HspState::Idle;
         }

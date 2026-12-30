@@ -91,7 +91,7 @@ pub struct SppCore<const MAX_EVENTS: usize = 16> {
     handle: Option<ConnHandle>,
     addr: Option<BdAddr>,
     dlci: Option<u8>,
-    requested: Option<ServerChannel>,
+    requested: Option<u8>,
     listening: bool,
     connect_requested: bool,
     direct_channel: Option<ServerChannel>,
@@ -168,7 +168,10 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
     /// Returns the peer server channel of the outgoing DLC being opened.
     #[must_use]
     pub const fn requested_channel(&self) -> Option<ServerChannel> {
-        self.requested
+        match self.requested {
+            Some(dlci) => ServerChannel::new(frame::server_channel(dlci)),
+            None => None,
+        }
     }
 
     /// Returns whether the serial-port data channel is open.
@@ -385,6 +388,8 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
+        self.direct_channel = None;
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }
@@ -402,7 +407,11 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
                 });
             }
         } else if self.listening && self.handle.is_some() {
-            self.state = SppState::Listening;
+            self.state = if self.awaiting_security {
+                SppState::WaitingForSecurity
+            } else {
+                SppState::Listening
+            };
         } else if self.handle.is_some() {
             self.state = SppState::Idle;
         } else if self.listening {
@@ -708,11 +717,15 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.state = SppState::Connecting;
-        self.requested = Some(server_channel);
         if let Err(error) = rfcomm.connect(self.now, handle, server_channel) {
             self.end_attempt();
             return Err(error.into());
         }
+        let initiator = matches!(
+            rfcomm.role(),
+            Some(bt_classic_rfcomm::RfcommRole::Initiator)
+        );
+        self.requested = Some(frame::dlci_for(server_channel.get(), initiator));
         Ok(())
     }
 
@@ -749,11 +762,11 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
     }
 
     fn require_security(&mut self) {
+        self.state = SppState::WaitingForSecurity;
         if self.awaiting_security {
             return;
         }
         self.awaiting_security = true;
-        self.state = SppState::WaitingForSecurity;
         if let (Some(handle), Some(requirements)) = (self.handle, self.config.security) {
             self.emit(QueuedEvent::SecurityRequired {
                 handle,
@@ -840,11 +853,17 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
 
     fn on_closed(&mut self, handle: ConnHandle, dlci: u8, reason: Status) {
         // The peer refused the DLC, or did not answer: no DLCI is known yet.
+        let is_data_dlc = self.dlci == Some(dlci);
         let refused = self.dlci.is_none()
             && self
                 .requested
-                .is_some_and(|channel| dlci == 0 || frame::server_channel(dlci) == channel.get());
-        if dlci != 0 && self.dlci != Some(dlci) && !refused {
+                .is_some_and(|expected| dlci == 0 || dlci == expected);
+        let mux_closed = dlci == 0
+            && (self.dlci.is_some()
+                || self.session_active
+                || refused
+                || matches!(self.state, SppState::Disconnecting));
+        if !is_data_dlc && !refused && !mux_closed {
             return;
         }
         let handle = self.handle.unwrap_or(handle);

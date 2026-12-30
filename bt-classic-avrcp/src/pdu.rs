@@ -1300,6 +1300,35 @@ pub(crate) fn cut_longest_values(attributes: &mut [ElementAttribute<'_>], room: 
     }
 }
 
+/// Corrects an attribute list that ends early, in place: the last value it
+/// holds becomes shorter and the count matches. Returns the length to keep.
+pub(crate) fn cut_element_attributes(list: &mut [u8]) -> usize {
+    let Some(&announced) = list.first() else {
+        return 0;
+    };
+    let (mut end, mut count) = (1, 0);
+    while count < announced && list.len() >= end + ELEMENT_ATTRIBUTE_HEADER_LEN {
+        let value = end + ELEMENT_ATTRIBUTE_HEADER_LEN;
+        let charset = u16::from_be_bytes([list[value - 4], list[value - 3]]);
+        let length = usize::from(u16::from_be_bytes([list[value - 2], list[value - 1]]));
+        let kept = if length <= list.len() - value {
+            length
+        } else if charset == 0x006a {
+            whole_characters(&list[value..])
+        } else {
+            list.len() - value
+        };
+        list[value - 2..value].copy_from_slice(&(kept as u16).to_be_bytes());
+        count += 1;
+        end = value + kept;
+        if kept < length {
+            break;
+        }
+    }
+    list[0] = count;
+    end
+}
+
 /// Returns how much of `text` can stay without splitting its last character.
 fn whole_characters(text: &[u8]) -> usize {
     match core::str::from_utf8(text) {

@@ -46,7 +46,15 @@ impl<
                 self.control
                     .enqueue(transaction, MessageType::Response, &encoded[..len])
             }
-            AvcMessage::VendorDependent { pdu, params, .. } => {
+            AvcMessage::VendorDependent {
+                pdu,
+                packet_type,
+                params,
+                ..
+            } => {
+                if packet_type != PacketType::Single {
+                    return self.respond_rejected(transaction, pdu, AvrcpStatus::InvalidCommand);
+                }
                 self.handle_target_vendor(transaction, pdu, params)
             }
             AvcMessage::Unknown { .. } => {

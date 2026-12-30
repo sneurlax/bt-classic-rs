@@ -15,6 +15,8 @@
 
 use bt_core::wire::{Reader, Writer};
 
+use crate::avctp::PacketType;
+
 /// The Bluetooth SIG company identifier used by AVRCP vendor-dependent frames.
 pub const COMPANY_ID: u32 = 0x0000_1958;
 
@@ -256,6 +258,8 @@ pub enum Message<'a> {
         ctype: Ctype,
         /// AVRCP PDU identifier.
         pdu: u8,
+        /// Whether the parameters are complete or one fragment of them.
+        packet_type: PacketType,
         /// PDU parameters.
         params: &'a [u8],
     },
@@ -304,7 +308,7 @@ impl<'a> Message<'a> {
                     return Err(AvcError::BadCompany);
                 }
                 let pdu = reader.u8().map_err(|_| AvcError::Malformed)?;
-                reader.u8().map_err(|_| AvcError::Malformed)?;
+                let packet_type = reader.u8().map_err(|_| AvcError::Malformed)?;
                 let length = reader.be_u16().map_err(|_| AvcError::Malformed)? as usize;
                 let params = reader.rest();
                 if params.len() < length {
@@ -313,6 +317,7 @@ impl<'a> Message<'a> {
                 Ok(Self::VendorDependent {
                     ctype: frame.ctype,
                     pdu,
+                    packet_type: PacketType::from_raw(packet_type),
                     params: &params[..length],
                 })
             }
@@ -360,7 +365,9 @@ pub fn encode_vendor_dependent(
     writer.u8(0x19).map_err(|_| AvcError::BufferTooSmall)?;
     writer.u8(0x58).map_err(|_| AvcError::BufferTooSmall)?;
     writer.u8(pdu).map_err(|_| AvcError::BufferTooSmall)?;
-    writer.u8(0).map_err(|_| AvcError::BufferTooSmall)?; // AVRCP 1.3+ carries the packet type in AVCTP; reserved here.
+    writer
+        .u8(PacketType::Single.as_raw())
+        .map_err(|_| AvcError::BufferTooSmall)?;
     writer
         .be_u16(params.len() as u16)
         .map_err(|_| AvcError::BufferTooSmall)?;
@@ -416,6 +423,7 @@ mod tests {
             Message::VendorDependent {
                 ctype: Ctype::Status,
                 pdu: 0x10,
+                packet_type: PacketType::Single,
                 params: &params,
             }
         );

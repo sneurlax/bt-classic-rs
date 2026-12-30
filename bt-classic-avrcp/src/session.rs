@@ -8,7 +8,8 @@ use crate::avc::{
     SUBUNIT_PANEL, SUBUNIT_UNIT,
 };
 use crate::avctp::{
-    self, AvctpError, BROWSING_PSM, CONTROL_PSM, Framer, MessageType, PROFILE_ID, Reassembler,
+    self, AvctpError, BROWSING_PSM, CONTROL_PSM, Framer, MessageType, PROFILE_ID, PacketType,
+    Reassembler,
 };
 use crate::error::Error;
 use crate::pdu::{
@@ -910,6 +911,462 @@ mod tests {
         let title = attributes.next().unwrap().value;
         assert!(title.len() > 200 && core::str::from_utf8(title).is_ok());
         assert_eq!(attributes.next().unwrap().value, b"artist");
+    }
+
+    #[test]
+    fn controller_keeps_the_first_fragment_of_long_metadata() {
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        while engine.poll_event().is_some() {}
+        let command = Command::GetElementAttributes {
+            identifier: 0,
+            attributes: AttributeIds::new(&[]),
+        };
+        engine.send_command(Instant::ZERO, command).unwrap();
+        let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+            panic!("no command");
+        };
+        // START: two attributes announced, the second one ends early.
+        let mut answer = [0u8; 40];
+        answer[..14].copy_from_slice(&[
+            data[0] | 2,
+            0x11,
+            0x0e,
+            0x0c,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            0x20,
+            1,
+            0,
+            24,
+            2,
+        ]);
+        answer[14..25].copy_from_slice(&[0, 0, 0, 1, 0, 0x6a, 0, 3, b'o', b'n', b'e']);
+        answer[25..37].copy_from_slice(&[0, 0, 0, 2, 0, 0x6a, 0, 9, b't', b'w', b'o', 0xd0]);
+        let data = Event::L2capData {
+            handle,
+            cid,
+            data: &answer[..37],
+        };
+        engine.handle_core_event(Instant::ZERO, &data).unwrap();
+        let Some(AvrcpEvent::Metadata { attributes, .. }) = engine.poll_event() else {
+            panic!("no metadata");
+        };
+        let mut attributes = pdu::parse_element_attributes(attributes).unwrap();
+        assert_eq!(attributes.next().unwrap().value, b"one");
+        assert_eq!(attributes.next().unwrap().value, b"two");
+        assert!(attributes.next().is_none());
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Send { data, .. })
+                if data[9..] == [pdu::PDU_ABORT_CONTINUING_RESPONSE, 0, 0, 1, PDU_GET_ELEMENT_ATTRIBUTES]
+        ));
+
+        // A peer rejecting our internal AbortContinuingResponse must not fail
+        // handle_core_event.
+        let abort_tx = engine
+            .pending
+            .iter()
+            .flatten()
+            .next()
+            .expect("pending abort")
+            .transaction;
+        let abort_rejected = [
+            (abort_tx << 4) | 2,
+            0x11,
+            0x0e,
+            0x0a,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            pdu::PDU_ABORT_CONTINUING_RESPONSE,
+            0,
+            0,
+            1,
+            AvrcpStatus::InvalidParameter.as_raw(),
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &abort_rejected,
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.pending.iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn controller_rejects_empty_start_and_stray_continuation_fragments() {
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        while engine.poll_event().is_some() {}
+
+        // Empty START fragment for GetElementAttributes: error event, no Metadata, sends abort.
+        engine
+            .send_command(
+                Instant::ZERO,
+                Command::GetElementAttributes {
+                    identifier: 0,
+                    attributes: AttributeIds::new(&[]),
+                },
+            )
+            .unwrap();
+        let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+            panic!("no command");
+        };
+        let empty_start = [
+            data[0] | 2,
+            0x11,
+            0x0e,
+            0x0c,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            PDU_GET_ELEMENT_ATTRIBUTES,
+            PacketType::Start.as_raw(),
+            0,
+            0,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &empty_start,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Error(Error::Pdu(PduError::Malformed)))
+        ));
+        assert!(engine.poll_event().is_none());
+        let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+            panic!("expected abort");
+        };
+        assert_eq!(
+            &data[9..],
+            &[
+                pdu::PDU_ABORT_CONTINUING_RESPONSE,
+                0,
+                0,
+                1,
+                PDU_GET_ELEMENT_ATTRIBUTES
+            ]
+        );
+        // Complete the abort transaction.
+        let abort_accepted = [
+            data[0] | 2,
+            0x11,
+            0x0e,
+            0x09,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            pdu::PDU_ABORT_CONTINUING_RESPONSE,
+            0,
+            0,
+            0,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &abort_accepted,
+                },
+            )
+            .unwrap();
+
+        // Stray END fragment for SetAbsoluteVolume must not be parsed as Volume.
+        engine
+            .send_command(Instant::ZERO, Command::SetAbsoluteVolume { volume: 0x20 })
+            .unwrap();
+        let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+            panic!("no volume command");
+        };
+        let stray_end = [
+            data[0] | 2,
+            0x11,
+            0x0e,
+            0x09,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            PDU_SET_ABSOLUTE_VOLUME,
+            PacketType::End.as_raw(),
+            0,
+            1,
+            0x05,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &stray_end,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Error(Error::Pdu(PduError::Malformed)))
+        ));
+        assert!(engine.poll_event().is_none());
+    }
+
+    #[test]
+    fn controller_rejects_fragmented_notifications_and_does_not_abort_abort() {
+        let (mut engine, handle, cid) = connected(AvrcpRole::Controller);
+        let register_volume = |engine: &mut Engine<512, 512, 672, 512, 16>| -> u8 {
+            engine
+                .send_command(
+                    Instant::ZERO,
+                    Command::RegisterNotification {
+                        event: NotificationEvent::VolumeChanged,
+                        interval: 0,
+                    },
+                )
+                .unwrap();
+            let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+                panic!("no register command");
+            };
+            let header = data[0];
+            let interim = [
+                header | 2,
+                0x11,
+                0x0e,
+                0x0f,
+                0x48,
+                0x00,
+                0x00,
+                0x19,
+                0x58,
+                PDU_REGISTER_NOTIFICATION,
+                PacketType::Single.as_raw(),
+                0,
+                2,
+                NotificationEvent::VolumeChanged.as_raw(),
+                0x30,
+            ];
+            engine
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capData {
+                        handle,
+                        cid,
+                        data: &interim,
+                    },
+                )
+                .unwrap();
+            while engine.poll_event().is_some() {}
+            header
+        };
+
+        // Stray END on active registration's own label: malformed, no fake Notification/Volume.
+        let tx0_hdr = register_volume(&mut engine);
+        let stray_end_on_tx0 = [
+            tx0_hdr | 2,
+            0x11,
+            0x0e,
+            0x0d,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            PDU_REGISTER_NOTIFICATION,
+            PacketType::End.as_raw(),
+            0,
+            2,
+            NotificationEvent::VolumeChanged.as_raw(),
+            0x77,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &stray_end_on_tx0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Error(Error::Pdu(PduError::Malformed)))
+        ));
+        assert!(engine.poll_event().is_none());
+        assert!(engine.poll_action().is_none());
+
+        // Stray END on an unused label must not remap to an active registration.
+        let _tx1_hdr = register_volume(&mut engine);
+        let stray_end_on_unused = [
+            (9u8 << 4) | 2,
+            0x11,
+            0x0e,
+            0x0d,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            PDU_REGISTER_NOTIFICATION,
+            PacketType::End.as_raw(),
+            0,
+            2,
+            NotificationEvent::VolumeChanged.as_raw(),
+            0x77,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &stray_end_on_unused,
+                },
+            )
+            .unwrap();
+        assert!(engine.poll_event().is_none());
+        assert_eq!(engine.pending.iter().flatten().count(), 1);
+
+        // START notification (even under fresh label): malformed + sends AbortContinuingResponse.
+        let start_notif = [
+            (10u8 << 4) | 2,
+            0x11,
+            0x0e,
+            0x0d,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            PDU_REGISTER_NOTIFICATION,
+            PacketType::Start.as_raw(),
+            0,
+            2,
+            NotificationEvent::VolumeChanged.as_raw(),
+            0x77,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &start_notif,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Error(Error::Pdu(PduError::Malformed)))
+        ));
+        assert!(engine.poll_event().is_none());
+        let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+            panic!("expected abort for START notification");
+        };
+        assert_eq!(
+            &data[9..],
+            &[
+                pdu::PDU_ABORT_CONTINUING_RESPONSE,
+                0,
+                0,
+                1,
+                PDU_REGISTER_NOTIFICATION
+            ]
+        );
+
+        // L1: peer answering AbortContinuingResponse with START must NOT trigger another abort.
+        let start_abort_reply = [
+            data[0] | 2,
+            0x11,
+            0x0e,
+            0x09,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            pdu::PDU_ABORT_CONTINUING_RESPONSE,
+            PacketType::Start.as_raw(),
+            0,
+            0,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &start_abort_reply,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Error(Error::Pdu(PduError::Malformed)))
+        ));
+        assert!(engine.poll_action().is_none());
+        assert_eq!(engine.pending.iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn target_rejects_fragmented_vendor_commands() {
+        let (mut engine, handle, cid) = connected(AvrcpRole::Target);
+        engine.target.volume = 0x40;
+        while engine.poll_event().is_some() {}
+
+        let stray_end_vol = [
+            0x10,
+            0x11,
+            0x0e,
+            0x00,
+            0x48,
+            0x00,
+            0x00,
+            0x19,
+            0x58,
+            PDU_SET_ABSOLUTE_VOLUME,
+            PacketType::End.as_raw(),
+            0,
+            1,
+            0x11,
+        ];
+        engine
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid,
+                    data: &stray_end_vol,
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.target.volume, 0x40);
+        assert!(engine.poll_event().is_none());
+        let Some(L2capAction::Send { data, .. }) = engine.poll_action() else {
+            panic!("expected rejection");
+        };
+        assert_eq!(data[3], Ctype::Rejected.as_raw());
+        assert_eq!(data[9], PDU_SET_ABSOLUTE_VOLUME);
+        assert_eq!(data[13], AvrcpStatus::InvalidCommand.as_raw());
     }
 
     #[test]

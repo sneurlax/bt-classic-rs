@@ -177,9 +177,11 @@ impl<
         transaction: u8,
         ctype: Ctype,
         pdu: u8,
+        packet_type: PacketType,
         params: &[u8],
     ) -> Option<u8> {
         if pdu == PDU_REGISTER_NOTIFICATION
+            && packet_type.is_first()
             && matches!(ctype, Ctype::Interim | Ctype::ChangedStable)
         {
             if let Some(&raw) = params.first() {

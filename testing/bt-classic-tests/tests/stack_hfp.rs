@@ -1818,6 +1818,28 @@ fn the_call_left_of_two_has_no_number() {
     assert_eq!(harness.ask_agent("AT+CLCC"), ["+CLCC: 1,0,0,0,0", "OK"]);
 }
 
+#[test]
+fn a_new_call_does_not_have_the_number_of_the_held_one() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let number = PhoneNumber::from_bytes(b"5551234").unwrap();
+    harness.agent.incoming_call(now, Some(number)).unwrap();
+    for state in [CallState::Active, CallState::Held] {
+        harness.agent.set_call_state(now, state).unwrap();
+        harness.drive();
+    }
+    harness.ask_agent("AT+BLDN");
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["+CLCC: 1,0,2,0,0", "OK"]);
+
+    // A dialled number belongs to the new call.
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+    harness.ask_agent("ATD5559876;");
+    let dialled = ["+CLCC: 1,0,2,0,0,\"5559876\",129", "OK"];
+    assert_eq!(harness.ask_agent("AT+CLCC"), dialled);
+}
+
 /// HFP 1.6 sections 4.31.2 and 4.33.2. Swapping the calls is reported although
 /// the value stays the same, and the audio stays open while a call is active.
 #[test]

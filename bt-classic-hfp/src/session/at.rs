@@ -349,8 +349,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 if let Some(handle) = self.handle {
                     self.emit(HfpEvent::Dial { handle, number });
                 }
-                self.call_number = Some(number);
                 let _ = self.apply_call_state(CallState::Dialing);
+                self.call_number = Some(number);
             }
             AtCommand::Redial => {
                 let _ = self.send_line(b"OK");

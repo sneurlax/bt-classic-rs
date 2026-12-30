@@ -64,8 +64,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if indicators == self.indicators {
             return;
         }
-        // The number is the newest call's, which may be the one that ended.
-        if calls(indicators) < calls(self.indicators) {
+        // The number is the newest call's. That may be the one that ended, and a
+        // call that is only starting has none yet.
+        let starts = indicators.call_setup != 0 && self.indicators.call_setup == 0;
+        if starts || calls(indicators) < calls(self.indicators) {
             self.call_incoming = false;
             self.call_number = None;
         }

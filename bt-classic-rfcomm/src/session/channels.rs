@@ -264,7 +264,15 @@ impl<
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
         let Some(cid) = self.cid else {
-            return Err(Error::UnexpectedState);
+            if !matches!(self.mux_state, MuxState::WaitL2cap) {
+                return Err(Error::UnexpectedState);
+            }
+            // The request may be on its way already. If the channel opens after
+            // all, `on_l2cap_opened` closes it.
+            self.close_all(Status::CONNECTION_TERMINATED_BY_LOCAL_HOST);
+            self.reset_link(false);
+            self.abandoned = true;
+            return Ok(());
         };
         match self.mux_state {
             MuxState::Open => {

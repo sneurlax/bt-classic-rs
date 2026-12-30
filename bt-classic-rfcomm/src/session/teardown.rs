@@ -109,6 +109,7 @@ impl<
         self.rx_backlog.clear();
         self.tx_cursor = 0;
         if clear_handle {
+            self.abandoned = false;
             self.handle = None;
         }
     }

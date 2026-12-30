@@ -24,6 +24,7 @@ impl<
             peer_l2cap_mtu: config.l2cap_params.mtu,
             local_frame_size: config.max_frame_size,
             server_channels: 0,
+            abandoned: false,
             flow_off: false,
             dlcs: Vec::new(),
             pending_outbound: Vec::new(),

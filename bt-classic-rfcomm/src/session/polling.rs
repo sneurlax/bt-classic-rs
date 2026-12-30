@@ -294,10 +294,12 @@ impl<
                 }
                 // The session learns its channel identifier when the channel
                 // opens, so it knows a refused request by the PSM.
-                let refused = matches!(self.mux_state, MuxState::WaitL2cap)
-                    && psm == frame::PSM
-                    && matches!(direction, ChannelDirection::Outbound);
+                let outbound = psm == frame::PSM && matches!(direction, ChannelDirection::Outbound);
+                let refused = outbound && matches!(self.mux_state, MuxState::WaitL2cap);
                 if self.cid != Some(cid) && !refused {
+                    if outbound {
+                        self.abandoned = false;
+                    }
                     return Ok(());
                 }
                 self.close_all(reason);

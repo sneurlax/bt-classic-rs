@@ -394,6 +394,8 @@ pub struct RfcommSession<
     peer_l2cap_mtu: u16,
     local_frame_size: u16,
     server_channels: u32,
+    /// `disconnect` gave up on an L2CAP channel that may still open.
+    abandoned: bool,
     flow_off: bool,
     dlcs: Vec<Dlc<TX_CAPACITY>, MAX_DLCS>,
     pending_outbound: Vec<u8, MAX_DLCS>,
@@ -1235,5 +1237,34 @@ mod tests {
             while a.poll_action().is_some() {}
         }
         assert_eq!(closed(&mut a), [0, 6, 8]);
+    }
+
+    #[test]
+    fn disconnect_cancels_a_pending_l2cap_channel() {
+        let opened = Event::L2capChannelOpened {
+            handle: handle(1),
+            cid: channel(0x40),
+            psm: frame::PSM,
+            mtu: 672,
+            direction: ChannelDirection::Outbound,
+        };
+        let (mut a, _) = sessions(config());
+        a.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.handle_core_event(Instant::ZERO, &opened).unwrap();
+        assert!(a.poll_action().is_none(), "the channel of another session");
+
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        while a.poll_action().is_some() {}
+        a.disconnect(Instant::ZERO).unwrap();
+        assert_eq!(closed(&mut a), [0, 6]);
+
+        // The peer had already accepted the request.
+        a.handle_core_event(Instant::ZERO, &opened).unwrap();
+        assert!(matches!(
+            a.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == channel(0x40)
+        ));
+        assert!(a.poll_action().is_none());
+        assert!(a.connect(Instant::ZERO, handle(1), server(3)).is_ok());
     }
 }

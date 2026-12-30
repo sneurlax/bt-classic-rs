@@ -57,6 +57,7 @@ struct Harness {
     controller_cover: AvrcpCoverArt,
     target_cover: AvrcpCoverArt,
     controller_seen: Vec<Seen>,
+    controller_error: Option<bt_classic_avrcp::Error>,
     target_seen: Vec<Seen>,
     pending_a: PendingL2cap,
     pending_b: PendingL2cap,
@@ -221,6 +222,7 @@ impl Harness {
             controller_cover,
             target_cover,
             controller_seen: Vec::new(),
+            controller_error: None,
             target_seen: Vec::new(),
             pending_a: PendingL2cap::default(),
             pending_b: PendingL2cap::default(),
@@ -275,7 +277,9 @@ impl Harness {
         let now = self.pair.now;
         for event in drain_core(&mut self.pair.a) {
             if let Some(input) = shared_avrcp::input(&event) {
-                let _ = self.controller.handle_core_event(now, &input);
+                if let Err(error) = self.controller.handle_core_event(now, &input) {
+                    self.controller_error = Some(error);
+                }
                 let _ = self.controller_cover.handle_core_event(now, &input);
             }
         }
@@ -634,6 +638,21 @@ fn a_long_title_is_shortened_and_the_rest_arrives() {
     };
     assert!((300..600).contains(&value(MEDIA_ATTRIBUTE_TITLE).len()));
     assert_eq!(value(MEDIA_ATTRIBUTE_ARTIST), b"Artist");
+}
+
+#[test]
+fn player_application_settings_query_round_trips() {
+    let mut harness = Harness::new();
+    let now = harness.pair.now;
+    harness
+        .controller
+        .get_current_player_application_settings(now, &[1, 2])
+        .unwrap();
+    harness.drive(64);
+    assert_eq!(harness.controller_error, None);
+    assert_eq!(harness.controller.next_deadline(), None);
+    assert_eq!(harness.controller.protocol_errors(), 0);
+    assert_eq!(harness.target.protocol_errors(), 0);
 }
 
 #[test]

@@ -245,9 +245,10 @@ pub fn service_sco_commands(
                     "unexpected voice setting 0x{voice_setting:04x}"
                 );
                 let packet_type = u16::from_le_bytes([command.packet[18], command.packet[19]]);
+                // Bit 6 rules out 2-EV3, for the safe settings of HFP.
                 assert!(
                     packet_type == ScoParams::SCO_PACKET_HV3
-                        || packet_type == ScoParams::ESCO_PACKET_MASK,
+                        || packet_type & !0x0040 == ScoParams::ESCO_PACKET_MASK,
                     "unexpected packet type 0x{packet_type:04x}"
                 );
                 let link_type = if packet_type == ScoParams::SCO_PACKET_HV3 {

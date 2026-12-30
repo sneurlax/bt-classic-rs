@@ -299,6 +299,10 @@ impl PendingL2cap {
 /// (for example, a setup that races an existing link) is retried on the next
 /// service pass instead of aborting the caller's action loop. The packet
 /// capacity is the largest HCI SCO payload accepted by [`crate::DefaultHost`].
+///
+/// Audio that arrives late is worth nothing, so a full packet queue drops its
+/// oldest packet. That happens when the controller takes packets more slowly than
+/// the host sends them, because its clock is slower or because it has stopped.
 #[derive(Debug, Default)]
 pub struct PendingSco {
     control: Deque<PendingScoControl, MAX_PENDING_SCO_CONTROL>,
@@ -309,6 +313,7 @@ pub struct PendingSco {
         ),
         MAX_PENDING_SCO_SENDS,
     >,
+    dropped_sends: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +342,7 @@ impl PendingSco {
         Self {
             control: Deque::new(),
             sends: Deque::new(),
+            dropped_sends: 0,
         }
     }
 
@@ -344,6 +350,12 @@ impl PendingSco {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.control.is_empty() && self.sends.is_empty()
+    }
+
+    /// Returns the number of packets that were dropped because the queue was full.
+    #[must_use]
+    pub const fn dropped_sends(&self) -> u32 {
+        self.dropped_sends
     }
 
     /// Sets up a synchronous link or queues the request for a later retry.
@@ -369,6 +381,8 @@ impl PendingSco {
     }
 
     /// Accepts an inbound synchronous request or queues it for a later retry.
+    ///
+    /// The accepted link takes the place of a deferred setup for the same ACL link.
     pub fn accept(
         &mut self,
         stack: &mut impl HostOps,
@@ -376,6 +390,7 @@ impl PendingSco {
         handle: ConnHandle,
         params: ScoParams,
     ) -> Result<(), Error> {
+        self.take_setup(handle);
         if !self.control.is_empty() {
             return self.push_control(PendingScoControl::Accept { handle, params });
         }
@@ -389,22 +404,29 @@ impl PendingSco {
     }
 
     /// Rejects an inbound synchronous request or queues the rejection.
+    ///
+    /// The rejection goes ahead of a deferred setup for the same ACL link.
     pub fn reject(
         &mut self,
         stack: &mut impl HostOps,
         handle: ConnHandle,
         reason: HostRejectReason,
     ) -> Result<(), Error> {
-        if !self.control.is_empty() {
-            return self.push_control(PendingScoControl::Reject { handle, reason });
-        }
-        match stack.reject_sco(handle, reason) {
+        let setup = self.take_setup(handle);
+        let result = if self.control.is_empty() {
+            stack.reject_sco(handle, reason)
+        } else {
+            Err(Error::WouldBlock)
+        };
+        let result = match result {
             Ok(()) | Err(Error::NotFound) => Ok(()),
             Err(Error::WouldBlock) => {
                 self.push_control(PendingScoControl::Reject { handle, reason })
             }
             Err(error) => Err(error),
-        }
+        };
+        setup.map_or(Ok(()), |setup| self.push_control(setup))?;
+        result
     }
 
     /// Disconnects the synchronous link or queues the request for a later retry.
@@ -429,7 +451,25 @@ impl PendingSco {
             .map_err(|_| Error::NoResources)
     }
 
-    /// Sends one SCO packet or queues it for a later retry.
+    /// Takes a deferred setup for `handle` out of the queue.
+    ///
+    /// Both sides may ask for audio at the same time. The setup cannot start before
+    /// the request of the peer has its answer, so it must not wait in front of it.
+    fn take_setup(&mut self, handle: ConnHandle) -> Option<PendingScoControl> {
+        let mut setup = None;
+        for _ in 0..self.control.len() {
+            let action = self.control.pop_front()?;
+            if matches!(action, PendingScoControl::Setup { handle: link, .. } if link == handle) {
+                setup = Some(action);
+            } else {
+                let _ = self.control.push_back(action);
+            }
+        }
+        setup
+    }
+
+    /// Sends one SCO packet or queues it for a later retry, in place of the oldest
+    /// one if the queue is full.
     pub fn send(
         &mut self,
         stack: &mut impl HostOps,
@@ -442,6 +482,10 @@ impl PendingSco {
                 let mut copy = bt_core::collections::Vec::new();
                 copy.extend_from_slice(data)
                     .map_err(|_| Error::NoResources)?;
+                if self.sends.is_full() {
+                    self.sends.pop_front();
+                    self.dropped_sends = self.dropped_sends.saturating_add(1);
+                }
                 self.sends
                     .push_back((handle, copy))
                     .map_err(|_| Error::NoResources)
@@ -857,7 +901,7 @@ impl PendingActions {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingL2cap, PendingSco, PendingSdp};
+    use super::{MAX_PENDING_SCO_SENDS, PendingL2cap, PendingSco, PendingSdp};
     use crate::{
         AttributeRange, ChannelId, ConnectionResult, HostOps, L2capChannelParams, OwnerId,
         PsmPolicy, ScoParams,
@@ -1289,6 +1333,42 @@ mod tests {
         pending.retry(&mut fake, now).unwrap();
         assert_eq!(&*fake.calls.borrow(), &["send"]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn an_answer_to_the_peer_does_not_wait_behind_a_sco_setup() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let params = ScoParams::cvsd();
+        let mut fake = Fake::default();
+        fake.sco_defer.set(true);
+        let mut pending = PendingSco::new();
+        pending.setup(&mut fake, now, handle, params).unwrap();
+
+        // The setup is still wanted after a rejection, and not after an accept.
+        fake.sco_defer.set(false);
+        fake.calls.borrow_mut().clear();
+        let reason = HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES;
+        pending.reject(&mut fake, handle, reason).unwrap();
+        assert!(!pending.is_empty());
+        pending.accept(&mut fake, now, handle, params).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(&*fake.calls.borrow(), &["reject", "accept"]);
+    }
+
+    #[test]
+    fn a_full_sco_queue_drops_its_oldest_packets() {
+        let handle = ConnHandle::new(1).unwrap();
+        let mut fake = Fake::default();
+        fake.sco_defer.set(true);
+        let mut pending = PendingSco::new();
+        for index in 0..MAX_PENDING_SCO_SENDS + 2 {
+            pending.send(&mut fake, handle, &[index as u8]).unwrap();
+        }
+
+        assert_eq!(pending.dropped_sends(), 2);
+        assert_eq!(pending.sends.len(), MAX_PENDING_SCO_SENDS);
+        assert_eq!(pending.sends.front().unwrap().1[..], [2]);
     }
 
     #[test]

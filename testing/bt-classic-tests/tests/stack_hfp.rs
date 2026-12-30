@@ -1994,3 +1994,133 @@ fn narrowband_audio_works_on_an_aes_ccm_link() {
         }
     }
 }
+
+/// A controller may stop taking audio, for example because it does not report
+/// completed packets. Its clock may also be slower than the clock of the host,
+/// which fills the queues in a long call. Both cost packets, not the call.
+#[test]
+fn a_controller_that_takes_no_audio_does_not_end_the_call() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let start = harness.pair.now;
+    harness.agent.start_audio(start).unwrap();
+    harness.wait_for_audio();
+    let sco = harness.sco_handle;
+    let mut pending = PendingActions::new();
+    let mut buffer = [0; 256];
+    let mut sent = [0_u16; 2];
+    for ms in 0..1_000 {
+        let now = harness.pair.now.wrapping_add(Duration::from_millis(ms));
+        let resumed = usize::from(ms >= 500);
+        let _ = harness.agent.write_pcm(&[0; 60]);
+        harness.agent.handle_timeout(now);
+        drive(&mut harness.agent, &mut harness.pair.a, now, &mut pending).unwrap();
+        while harness.pair.a.poll_sco(&mut buffer).is_some() {
+            sent[resumed] += 1;
+        }
+        if resumed == 1 {
+            let outstanding = harness.pair.a.outstanding_sco_packets();
+            harness
+                .pair
+                .ca
+                .completed_packets(&mut harness.pair.a, now, sco, outstanding);
+        }
+        while harness.pair.a.poll_event().is_some() {}
+    }
+    assert!(pending.sco.dropped_sends() > 50, "{pending:?}");
+    assert!(sent[1] > 60, "{sent:?} packets");
+}
+
+/// The hands-free unit does not hear of everything that goes wrong at the gateway,
+/// so it can ask for audio again at any time.
+fn assert_asks_for_audio_again(harness: &mut Harness) {
+    assert!(!harness.hands_free.is_audio_active());
+    harness.at_trace.clear();
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    harness.drive();
+    let request = harness.at_position(AtOrigin::HandsFree, b"AT+BCC");
+    assert!(request.is_some());
+}
+
+/// The gateway hangs up between its codec offer and the answer.
+#[test]
+fn hands_free_asks_again_after_a_hang_up() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    harness.hands_free.start_audio(now).unwrap();
+    for _ in 0..64 {
+        harness.apply_actions();
+        let offer = harness.at_position(AtOrigin::AudioGateway, b"+BCS: 2");
+        if offer.is_some() {
+            break;
+        }
+        harness.pair.pump();
+        harness.forward();
+    }
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}
+
+/// Every synchronous link fails in the controller of the gateway.
+#[test]
+fn hands_free_asks_again_after_a_failed_link() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    for opcode in [
+        op::ENHANCED_SETUP_SYNCHRONOUS_CONNECTION,
+        op::SETUP_SYNCHRONOUS_CONNECTION,
+    ] {
+        let status = Status::UNSUPPORTED_FEATURE.raw();
+        harness.pair.ca.set_status(opcode, status);
+    }
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}
+
+/// The gateway refuses, and another command was sent before its answer.
+#[test]
+fn hands_free_asks_again_after_a_refusal() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    harness.hands_free.start_audio(now).unwrap();
+    harness.hands_free.set_speaker_gain(now, 9).unwrap();
+    while harness.hands_free.poll_action().is_some() {}
+    harness.inject_at_from_agent(b"\r\nERROR\r\n\r\nOK\r\n");
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}
+
+/// The request of the gateway is answered although a setup of this side waits.
+#[test]
+fn both_sides_can_open_the_narrowband_audio_at_once() {
+    for setup_was_polled in [false, true] {
+        let mut harness = Harness::new();
+        harness.wait_for_slc();
+        let now = harness.pair.now;
+        let cod = bt_core::ClassOfDevice::UNSPECIFIED;
+        let pair = &mut harness.pair;
+        pair.b.set_sco_acceptance(true);
+        pair.cb
+            .connection_request(&mut pair.b, now, PEER_B, cod, 0x00);
+
+        // The host knows of the request, the application does not yet.
+        let mut pending = PendingActions::new();
+        harness.hands_free.start_audio(now).unwrap();
+        if setup_was_polled {
+            drive(&mut harness.hands_free, &mut pair.b, now, &mut pending).unwrap();
+        }
+        for event in drain_core(&mut pair.b) {
+            let event = shared_hfp::input(&event).unwrap();
+            harness.hands_free.handle_core_event(now, &event).unwrap();
+        }
+        drive(&mut harness.hands_free, &mut pair.b, now, &mut pending).unwrap();
+        let commands: Vec<_> = pair.cb.poll_commands(&mut pair.b);
+        let opcodes: Vec<_> = commands.iter().map(|command| command.opcode).collect();
+        assert_eq!(opcodes, [op::ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST]);
+        assert!(pending.is_empty());
+    }
+}

@@ -2,9 +2,9 @@ mod support;
 
 use bt_classic_core::{
     AssociationModel, AuthenticationFailurePolicy, ChannelState, DefaultHost, EncryptionEnabled,
-    Event, HostConfig, OobData, PsmPolicy, SecurityLevel, SecurityManager, SecurityNotice,
-    SecurityPolicy, SecurityRequestKind, SecurityRequirements, SecurityStage, SecurityState,
-    StoredLinkKey,
+    Event, HostConfig, LinkEvent, OobData, PsmPolicy, SecurityLevel, SecurityManager,
+    SecurityNotice, SecurityPolicy, SecurityRequestKind, SecurityRequirements, SecurityStage,
+    SecurityState, StoredLinkKey,
 };
 use bt_core::{
     AuthenticationRequirements, BdAddr, ClassOfDevice, ConnHandle, Duration, Error, Instant,
@@ -1641,23 +1641,19 @@ fn held_requests_are_released_after_the_state_that_allows_them() {
 
         secure(&controller, &mut stack, now, handle);
 
-        // A profile judges the request by the state it was told last.
+        // A profile judges the request by the last link state it was given.
         let mut reported = SecurityState::NONE;
         let mut released = false;
         while let Some(event) = stack.poll_event() {
-            match event {
-                Event::AuthenticationComplete { security, .. }
-                | Event::SimplePairingComplete { security, .. }
-                | Event::LinkKeyNotification { security, .. }
-                | Event::EncryptionChanged { security, .. } => reported = security,
-                Event::L2capChannelRequest { .. } => {
-                    assert!(
-                        reported.satisfies(requirements),
-                        "{name}: released while the reported state was {reported:?}"
-                    );
-                    released = true;
-                }
-                _ => {}
+            if let Some(LinkEvent::SecurityState { state, .. }) = event.link() {
+                reported = state;
+            }
+            if matches!(event, Event::L2capChannelRequest { .. }) {
+                assert!(
+                    reported.satisfies(requirements),
+                    "{name}: released while the reported state was {reported:?}"
+                );
+                released = true;
             }
         }
         assert!(released, "{name}: the request is still held");

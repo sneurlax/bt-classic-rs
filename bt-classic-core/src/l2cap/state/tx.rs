@@ -12,7 +12,10 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
             return None;
         }
 
-        for conn_index in 0..self.connections.len() {
+        let connections = self.connections.len();
+        let first_conn = self.next_tx_conn;
+        for step in 0..connections {
+            let conn_index = (first_conn + step) % connections;
             let Some(handle) = self.connections[conn_index]
                 .as_ref()
                 .map(|conn| conn.handle)
@@ -49,40 +52,42 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
                     if has_signal {
                         TxSource::Signal
                     } else {
-                        let segmented =
-                            self.channels
-                                .iter_mut()
-                                .enumerate()
-                                .find_map(|(index, slot)| {
-                                    let channel = slot.as_mut()?;
-                                    if channel.handle != handle
-                                        || !application_tx_allowed(channel.state)
-                                    {
-                                        return None;
-                                    }
-                                    let Channel {
-                                        segmented, tx_buf, ..
-                                    } = channel;
-                                    let engine = segmented.as_mut()?;
-                                    if !engine.has_tx() {
-                                        return None;
-                                    }
-                                    let frame = engine.next_frame(now, tx_buf)?;
-                                    Some(TxSource::Segmented { index, frame })
-                                });
-                        match segmented {
+                        let channels = self.channels.len();
+                        let first = self.connections[conn_index]
+                            .as_ref()
+                            .map_or(0, |conn| conn.next_tx_channel);
+                        let mut found = None;
+                        for step in 0..channels {
+                            let index = (first + step) % channels;
+                            let Some(channel) = self.channels[index].as_mut() else {
+                                continue;
+                            };
+                            if channel.handle != handle || !application_tx_allowed(channel.state) {
+                                continue;
+                            }
+                            let Channel {
+                                segmented,
+                                tx_buf,
+                                tx_pending,
+                                ..
+                            } = channel;
+                            found = match segmented.as_mut() {
+                                Some(engine) if engine.has_tx() => engine
+                                    .next_frame(now, tx_buf)
+                                    .map(|frame| TxSource::Segmented { index, frame }),
+                                None if *tx_pending => Some(TxSource::Channel(index)),
+                                _ => None,
+                            };
+                            if found.is_some() {
+                                if let Some(conn) = self.connections[conn_index].as_mut() {
+                                    conn.next_tx_channel = index + 1;
+                                }
+                                break;
+                            }
+                        }
+                        match found {
                             Some(source) => source,
-                            None => match self.channels.iter().position(|slot| {
-                                slot.as_ref().is_some_and(|ch| {
-                                    ch.handle == handle
-                                        && ch.tx_pending
-                                        && ch.segmented.is_none()
-                                        && application_tx_allowed(ch.state)
-                                })
-                            }) {
-                                Some(index) => TxSource::Channel(index),
-                                None => continue,
-                            },
+                            None => continue,
                         }
                     }
                 }
@@ -233,6 +238,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
                 }
             }
 
+            self.next_tx_conn = conn_index + 1;
             return Some(L2capTx {
                 handle,
                 pb,
@@ -402,6 +408,51 @@ mod tests {
             next_tx(state, now).is_none(),
             "no application data may follow the Disconnection Request"
         );
+    }
+
+    fn add_open_channel(state: &mut L2capState<2, 4, 64>, handle: ConnHandle, local_cid: u16) {
+        let params = L2capChannelParams::basic(672);
+        let index = state.free_channel_slot().expect("free channel slot");
+        state.channels[index] = Some(Channel::new(
+            handle,
+            local_cid,
+            Some(PEER_CID),
+            TEST_PSM,
+            OwnerId::UNOWNED,
+            ChannelDirection::Inbound,
+            ChannelState::Open,
+            params,
+            params.accept_modes,
+            None,
+        ));
+    }
+
+    /// Fragments sent per channel while every channel always has data: two
+    /// channels on link 1 and one on link 2.
+    fn busy_shares() -> [u32; 3] {
+        let now = Instant::from_micros(0);
+        let (mut state, first, cid) = state_with_channel(ChannelState::Open);
+        let second = ConnHandle::new(2).unwrap();
+        state.add_connection(second).unwrap();
+        add_open_channel(&mut state, first, cid + 1);
+        add_open_channel(&mut state, second, cid + 2);
+        let mut shares = [0; 3];
+        for _ in 0..12 {
+            for offset in 0..3 {
+                // `WouldBlock` while the previous SDU is still queued.
+                let _ = state.send(ChannelId::from_raw(cid + offset), b"x");
+            }
+            let mut out = [0u8; 64];
+            let tx = state.poll_tx(&mut out, 64, now).unwrap();
+            let sent_on = tx.completed.expect("one fragment per SDU").raw();
+            shares[usize::from(sent_on - cid)] += 1;
+        }
+        shares
+    }
+
+    #[test]
+    fn busy_links_and_channels_take_turns() {
+        assert_eq!(busy_shares(), [3, 3, 6]);
     }
 
     #[test]

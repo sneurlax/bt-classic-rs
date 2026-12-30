@@ -481,6 +481,11 @@ struct ConnectionState<const L2CAP_MTU: usize> {
     /// duplicate-response replay. Oldest first.
     recent_requests: Deque<AnsweredRequest, DUPLICATE_RESPONSE_DEPTH>,
     tx_active: Option<TxActive>,
+    /// Where the next search for a channel with outbound work starts, so one
+    /// busy channel cannot hold up the others of this link. It is kept per
+    /// link: with a shared position, the links would move it for each other and
+    /// could skip the same channel every time.
+    next_tx_channel: usize,
     rx: RxPdu,
     /// Staged information payload of the segmented PDU currently being
     /// reassembled. It is committed to the channel receive buffer only after
@@ -501,6 +506,7 @@ impl<const L2CAP_MTU: usize> ConnectionState<L2CAP_MTU> {
             deferred_signaling: Vec::new(),
             recent_requests: Deque::new(),
             tx_active: None,
+            next_tx_channel: 0,
             rx: RxPdu::new(),
             rx_stage: Vec::new(),
         }
@@ -877,6 +883,9 @@ pub(crate) struct L2capState<
     /// Effects produced while retained inbound commands are resumed from the TX
     /// path, where the original `receive` call can no longer return them.
     deferred_effects: Effects,
+    /// Where the next search for a link with outbound work starts, so one busy
+    /// link cannot keep every controller buffer to itself.
+    next_tx_conn: usize,
 }
 
 impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: usize>
@@ -899,6 +908,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
             protocol_errors: 0,
             removed_counters: ReliabilityCounters::default(),
             deferred_effects: Effects::new(),
+            next_tx_conn: 0,
         }
     }
 

@@ -1537,6 +1537,134 @@ fn psm_security_requirement_blocks_and_reports() {
 }
 
 #[test]
+fn held_requests_are_released_after_the_state_that_allows_them() {
+    type Secure = fn(&FakeController, &mut DefaultHost, Instant, ConnHandle);
+
+    let authentication = SecurityRequirements {
+        authentication: true,
+        ..SecurityRequirements::NONE
+    };
+    let encryption = SecurityRequirements {
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let mitm_protection = SecurityRequirements {
+        mitm_protection: true,
+        ..SecurityRequirements::NONE
+    };
+    let cases: [(&str, SecurityRequirements, Secure); 5] = [
+        (
+            "authentication complete",
+            authentication,
+            |controller, stack, now, handle| {
+                controller.authentication_complete(stack, now, Status::SUCCESS, handle);
+            },
+        ),
+        (
+            "simple pairing complete",
+            authentication,
+            |controller, stack, now, _| {
+                controller.simple_pairing_complete(stack, now, Status::SUCCESS, PEER);
+            },
+        ),
+        (
+            "link key notification",
+            mitm_protection,
+            |controller, stack, now, _| {
+                controller.link_key_notification(
+                    stack,
+                    now,
+                    PEER,
+                    &LinkKey::new([0x5a; 16]),
+                    LinkKeyType::AuthenticatedCombinationP256,
+                );
+            },
+        ),
+        (
+            "encryption change with a key size",
+            encryption,
+            |controller, stack, now, handle| {
+                controller.encryption_change_v2(
+                    stack,
+                    now,
+                    Status::SUCCESS,
+                    handle,
+                    EncryptionEnabled::OnAesCcm,
+                    16,
+                );
+            },
+        ),
+        (
+            "key size read after an encryption change",
+            encryption,
+            |controller, stack, now, handle| {
+                controller.encryption_change(
+                    stack,
+                    now,
+                    Status::SUCCESS,
+                    handle,
+                    EncryptionEnabled::OnE0,
+                );
+                assert_eq!(poll_one(stack).opcode(), op::READ_ENCRYPTION_KEY_SIZE);
+                controller.read_encryption_key_size_complete(
+                    stack,
+                    now,
+                    Status::SUCCESS,
+                    handle,
+                    16,
+                );
+            },
+        ),
+    ];
+
+    for (name, requirements, secure) in cases {
+        let now = Instant::from_micros(0);
+        let controller = FakeController::default();
+        let mut stack = initialized_with(&controller, HostConfig::default(), now);
+        let handle = ConnHandle::new(5).unwrap();
+        establish_link(&mut stack, &controller, now, handle, PEER);
+        stack
+            .register_psm(
+                bt_classic_core::Psm::new(PSM).unwrap(),
+                PsmPolicy::new(false, 672).with_security(requirements),
+            )
+            .unwrap();
+        stack
+            .handle_acl_data(
+                now,
+                handle,
+                PbFlag::Complete,
+                &l2cap_connection_request(1, PSM, 0x0040),
+            )
+            .unwrap();
+        while stack.poll_event().is_some() {}
+
+        secure(&controller, &mut stack, now, handle);
+
+        // A profile judges the request by the state it was told last.
+        let mut reported = SecurityState::NONE;
+        let mut released = false;
+        while let Some(event) = stack.poll_event() {
+            match event {
+                Event::AuthenticationComplete { security, .. }
+                | Event::SimplePairingComplete { security, .. }
+                | Event::LinkKeyNotification { security, .. }
+                | Event::EncryptionChanged { security, .. } => reported = security,
+                Event::L2capChannelRequest { .. } => {
+                    assert!(
+                        reported.satisfies(requirements),
+                        "{name}: released while the reported state was {reported:?}"
+                    );
+                    released = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(released, "{name}: the request is still held");
+    }
+}
+
+#[test]
 fn inbound_security_request_is_blocked_after_authentication_failure() {
     let now = Instant::from_micros(0);
     let controller = FakeController::default();

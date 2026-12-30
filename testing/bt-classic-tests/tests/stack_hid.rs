@@ -18,7 +18,7 @@ use bt_classic_hid::{
     HidHostConfig, HidReportRequest, HidState, INTERRUPT_PSM, KEYBOARD_RECORD, MOUSE_RECORD,
     Protocol, ReportType,
 };
-use bt_core::{ConnHandle, Instant, Role, Status};
+use bt_core::{ConnHandle, Instant, Role, Status, hci::codes::op};
 use support::action_queue::ActionQueue;
 use support::stack::{PEER_A, PEER_B, Pair};
 
@@ -91,6 +91,26 @@ struct Harness {
 
 impl Harness {
     fn new(record: ServiceSet, device_protocol: Protocol, report_ids: bool) -> Self {
+        Self::with_configs(
+            record,
+            HidHostConfig {
+                security: Some(SecurityRequirements::NONE),
+                ..HidHostConfig::default()
+            },
+            HidDeviceConfig {
+                security: Some(SecurityRequirements::NONE),
+                protocol: device_protocol,
+                report_ids,
+                ..HidDeviceConfig::default()
+            },
+        )
+    }
+
+    fn with_configs(
+        record: ServiceSet,
+        host_config: HidHostConfig,
+        device_config: HidDeviceConfig,
+    ) -> Self {
         let now = Instant::from_micros(0);
         let device_stack = HostConfig {
             sdp: SdpConfig {
@@ -101,18 +121,8 @@ impl Harness {
         };
         let mut pair = Pair::with_configs(1024, HostConfig::default(), device_stack);
 
-        let host = TestHost::new(HidHostConfig {
-            security: Some(SecurityRequirements::NONE),
-            ..HidHostConfig::default()
-        })
-        .unwrap();
-        let device = TestDevice::new(HidDeviceConfig {
-            security: Some(SecurityRequirements::NONE),
-            protocol: device_protocol,
-            report_ids,
-            ..HidDeviceConfig::default()
-        })
-        .unwrap();
+        let host = TestHost::new(host_config).unwrap();
+        let device = TestDevice::new(device_config).unwrap();
 
         host.register_psms(&mut pair.a, bt_classic_core::OwnerId::UNOWNED)
             .unwrap();
@@ -696,6 +706,36 @@ fn security_requirements_block_discovery() {
         host.poll_action(),
         Some(L2capAction::SdpConnect { handle }) if handle == pair.handle
     ));
+}
+
+#[test]
+fn device_accepts_a_channel_requested_before_the_key_size_is_known() {
+    let mut harness = Harness::with_configs(
+        sdp_services![KEYBOARD_SERVICE],
+        HidHostConfig {
+            security: Some(SecurityRequirements::NONE),
+            ..HidHostConfig::default()
+        },
+        HidDeviceConfig::default(),
+    );
+    // The host opens its channels at once; the device's stack holds the request
+    // because the link is not secure yet.
+    harness.start();
+    let handle = harness.handle();
+    assert!(harness.host.channels(handle).is_none());
+
+    let Pair { b, cb, now, .. } = &mut harness.pair;
+    cb.authentication_complete(b, *now, Status::SUCCESS, handle);
+    cb.encryption_change(b, *now, Status::SUCCESS, handle, EncryptionEnabled::OnE0);
+    let commands = cb.poll_commands(b);
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].opcode, op::READ_ENCRYPTION_KEY_SIZE);
+    cb.read_encryption_key_size_complete(b, *now, Status::SUCCESS, handle, 16);
+    harness.settle();
+
+    let channels = harness.host.channels(handle).expect("host channels");
+    assert_eq!(harness.device.channels(), Some(channels));
+    assert_eq!(harness.device.state(), HidState::Connected);
 }
 
 #[test]

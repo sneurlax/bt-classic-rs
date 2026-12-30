@@ -147,6 +147,21 @@ impl<
                 if pending.deadline.is_some() {
                     self.clear_deadline(transaction);
                 }
+                if ctype == Ctype::Interim {
+                    // A target keeps one registration for each event. An earlier
+                    // one gets no answer any more, so its label is free again.
+                    for slot in &mut self.pending {
+                        if slot.is_some_and(|other| {
+                            other.transaction != transaction
+                                && other.deadline.is_none()
+                                && matches!(other.kind, PendingKind::Vendor {
+                                    notification: Some(registered), ..
+                                } if registered == event)
+                        }) {
+                            *slot = None;
+                        }
+                    }
+                }
                 debug!("avrcp", "notification received", |line| {
                     line.u8("event", event.as_raw());
                     line.text(if ctype == Ctype::Interim {

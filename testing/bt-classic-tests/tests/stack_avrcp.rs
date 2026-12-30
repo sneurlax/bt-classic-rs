@@ -1195,3 +1195,23 @@ fn cover_art_facade_checks_its_role() {
         Err(bt_classic_avrcp::Error::UnexpectedState)
     );
 }
+
+/// A controller may register for an event again before it changed. The target
+/// answers only the last registration.
+#[test]
+fn registering_twice_does_not_use_up_the_transaction_labels() {
+    let mut harness = Harness::new();
+    let now = harness.pair.now;
+    for round in 0..40 {
+        for _ in 0..2 {
+            harness
+                .controller
+                .register_notification(now, NotificationEvent::TrackChanged, 0)
+                .unwrap();
+            harness.drive(4);
+        }
+        harness.target.notify_track_changed(now, round + 1).unwrap();
+        harness.drive(4);
+    }
+    harness.controller.get_play_status(now).unwrap();
+}

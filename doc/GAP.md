@@ -171,6 +171,9 @@ Completion:
   procedures: `Connection Accept Timeout Exceeded` the inbound one, any other
   status our own page. An inbound request that was already accepted then reports
   the outcome alone, so there is no `ConnectionFailed` for the page that lost.
+- The controller also completes a request the host rejected, with the reason of
+  the rejection. The host skips that completion, so its own page to the same
+  peer goes on. The two procedures need room for one link only.
 - An unmatched successful completion is not tracked and emits no `Connected`
   event; the host queues a `Disconnect` for the unexpected link. An inbound
   request the application has not accepted counts as unmatched.

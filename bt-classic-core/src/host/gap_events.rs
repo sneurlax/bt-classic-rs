@@ -129,27 +129,20 @@ impl<
         }
 
         if link_type != ACL_LINK_TYPE {
-            let _ = self.enqueue_command(
-                CommandContext::GapReject(addr),
-                Command::RejectConnectionRequest {
-                    addr,
-                    reason: HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
-                },
-            );
+            let _ = self.queue_reject(addr, HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES);
             return Ok(());
         }
 
-        let reserved = self.gap.connection_count()
-            + self.gap.pending_incoming.len()
-            + self.gap.pending_connects.len();
+        // A page of our own to the same peer ends in the same link.
+        let paging = self
+            .gap
+            .pending_connects
+            .iter()
+            .filter(|pending| pending.addr != addr)
+            .count();
+        let reserved = self.gap.connection_count() + self.gap.pending_incoming.len() + paging;
         if !self.config.scan_enable.page_scan() || reserved >= MAX_CONNECTIONS {
-            let _ = self.enqueue_command(
-                CommandContext::GapReject(addr),
-                Command::RejectConnectionRequest {
-                    addr,
-                    reason: HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
-                },
-            );
+            let _ = self.queue_reject(addr, HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES);
             return Ok(());
         }
 
@@ -172,13 +165,7 @@ impl<
                 .wrapping_add(self.timeout_from_slots(self.config.connection_accept_timeout)),
         };
         if self.gap.pending_incoming.push(pending).is_err() {
-            let _ = self.enqueue_command(
-                CommandContext::GapReject(addr),
-                Command::RejectConnectionRequest {
-                    addr,
-                    reason: HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
-                },
-            );
+            let _ = self.queue_reject(addr, HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES);
             return Ok(());
         }
         debug!("gap", "inbound link request", |line| {
@@ -210,13 +197,8 @@ impl<
                 }
             } else {
                 let _ = self.gap.take_pending_incoming(addr);
-                let _ = self.enqueue_command(
-                    CommandContext::GapReject(addr),
-                    Command::RejectConnectionRequest {
-                        addr,
-                        reason: HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
-                    },
-                );
+                let _ =
+                    self.queue_reject(addr, HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES);
             }
         } else {
             self.push_event(EventMeta::ConnectionRequest {
@@ -311,6 +293,16 @@ impl<
                 hex(&addr.octets()),
                 u8("status", status.raw())
             );
+            let rejection = matches!(
+                status,
+                Status::REJECTED_DUE_TO_LIMITED_RESOURCES
+                    | Status::REJECTED_DUE_TO_SECURITY_REASONS
+                    | Status::REJECTED_DUE_TO_UNACCEPTABLE_BD_ADDR
+            );
+            if rejection && self.gap.take_rejected_incoming(addr) {
+                // The end of an inbound request this host turned down.
+                return Ok(());
+            }
             if self.end_crossed_page(status, addr) {
                 return Ok(());
             }
@@ -1443,6 +1435,135 @@ mod tests {
             })
         ));
         host.accept_connection(peer(), Role::Peripheral).unwrap();
+    }
+
+    /// The host turns the inbound request down and keeps its own page. The
+    /// controller completes the rejected request first, with the reason of the
+    /// rejection.
+    #[test]
+    fn rejected_request_keeps_our_own_page() {
+        for own_page_first in [false, true] {
+            let mut host = test_host();
+            host.config.scan_enable = ScanEnable::Both;
+            if own_page_first {
+                host.connect(Instant::ZERO, peer()).unwrap();
+            }
+            host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+                .unwrap();
+            host.reject_connection(peer(), HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES)
+                .unwrap();
+            if !own_page_first {
+                host.connect(Instant::ZERO, peer()).unwrap();
+            }
+            while host.poll_event().is_some() {}
+
+            for (status, handle) in [
+                (
+                    Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+                    ConnHandle::new(0).unwrap(),
+                ),
+                (Status::SUCCESS, handle()),
+            ] {
+                host.handle_connection_complete(
+                    status,
+                    handle,
+                    peer(),
+                    ACL_LINK_TYPE,
+                    EncryptionEnabled::Off,
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                host.poll_event(),
+                Some(Event::Connected {
+                    role: Role::Central,
+                    ..
+                })
+            ));
+        }
+    }
+
+    /// The peer can turn our page down with the same status. Only the completion
+    /// that belongs to our own rejection is skipped, and only while it can still
+    /// come.
+    #[test]
+    fn rejection_by_the_peer_still_fails_our_page() {
+        for command_refused in [false, true] {
+            let mut host = test_host();
+            host.config.scan_enable = ScanEnable::Both;
+            host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+                .unwrap();
+            host.reject_connection(peer(), HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES)
+                .unwrap();
+            if command_refused {
+                let command = host.poll_command().expect("queued reject");
+                host.handle_command_status(
+                    Status::UNKNOWN_CONNECTION_IDENTIFIER,
+                    1,
+                    command.opcode(),
+                )
+                .unwrap();
+            } else {
+                let expected = host.next_deadline().unwrap();
+                host.handle_timeout(expected.wrapping_add(Duration::from_secs(10)));
+            }
+            host.connect(host.now, peer()).unwrap();
+            while host.poll_event().is_some() {}
+
+            host.handle_connection_complete(
+                Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+                ConnHandle::new(0).unwrap(),
+                peer(),
+                ACL_LINK_TYPE,
+                EncryptionEnabled::Off,
+            )
+            .unwrap();
+            assert!(matches!(
+                host.poll_event(),
+                Some(Event::ConnectionFailed {
+                    status: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+                    ..
+                })
+            ));
+        }
+    }
+
+    /// Both procedures lead to the same link, so a host with room for one link
+    /// takes the request of the peer it is paging, and of nobody else.
+    #[test]
+    fn crossed_page_needs_room_for_one_link() {
+        let mut host = Host::<1, 4, 256, 256, 8, 64>::new(HostConfig::default());
+        host.init = InitState::Complete;
+        host.hci.command_credits = 1;
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        let stranger = BdAddr::new([9; 6]);
+        for addr in [stranger, peer()] {
+            host.handle_connection_request(addr, ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+                .unwrap();
+        }
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::ConnectionRequest { addr, .. }) if addr == peer()
+        ));
+        assert!(host.poll_event().is_none());
+
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+        host.handle_connection_complete(
+            Status::SUCCESS,
+            handle(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::Connected {
+                role: Role::Peripheral,
+                ..
+            })
+        ));
     }
 
     #[test]

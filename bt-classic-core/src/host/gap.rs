@@ -224,11 +224,29 @@ impl<
             return Err(Error::WouldBlock);
         }
 
+        self.queue_reject(addr, reason)?;
+        let _ = self.gap.pending_incoming.swap_remove(index);
+        Ok(())
+    }
+
+    /// Queues the rejection of an inbound request.
+    ///
+    /// The controller completes a rejected request like any other procedure
+    /// (Vol 4 Part E §7.1.9), so the host remembers it: the failure must not
+    /// end a page of its own to the same peer.
+    pub(super) fn queue_reject(
+        &mut self,
+        addr: BdAddr,
+        reason: HostRejectReason,
+    ) -> Result<(), Error> {
         self.enqueue_command(
             CommandContext::GapReject(addr),
             Command::RejectConnectionRequest { addr, reason },
         )?;
-        let _ = self.gap.pending_incoming.swap_remove(index);
+        let deadline = self
+            .now
+            .wrapping_add(self.timeout_from_slots(self.config.connection_accept_timeout));
+        self.gap.note_rejected_incoming(addr, deadline);
         Ok(())
     }
 

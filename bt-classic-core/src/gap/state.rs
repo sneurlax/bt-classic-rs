@@ -526,6 +526,11 @@ pub(crate) struct GapState<
     /// bounded instead of matching an unrelated link from the same address
     /// much later.
     pub cancelled_connects: Vec<PendingConnect, MAX_CONNECTIONS>,
+    /// Peers whose inbound request the host rejected, with the time until which
+    /// the `Connection Complete` of the rejection is expected.
+    ///
+    /// That event says nothing about a page of our own to the same peer.
+    pub rejected_incoming: Vec<(BdAddr, Instant), MAX_CONNECTIONS>,
     pub pending_incoming: Vec<PendingIncoming, MAX_CONNECTIONS>,
     pub pending_remote_name: Option<PendingRemoteName>,
     pub remote_name_result: RemoteNameResult,
@@ -549,6 +554,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_DEVICES: usize>
             inquiry: InquiryState::Idle,
             pending_connects: Vec::new(),
             cancelled_connects: Vec::new(),
+            rejected_incoming: Vec::new(),
             pending_incoming: Vec::new(),
             pending_remote_name: None,
             remote_name_result: RemoteNameResult::new(),
@@ -677,6 +683,21 @@ impl<const MAX_CONNECTIONS: usize, const MAX_DEVICES: usize>
                 index += 1;
             }
         }
+    }
+
+    /// Records that an inbound request was rejected and the controller still
+    /// has to complete it.
+    pub fn note_rejected_incoming(&mut self, addr: BdAddr, deadline: Instant) {
+        let _ = self.take_rejected_incoming(addr);
+        let _ = self.rejected_incoming.push((addr, deadline));
+    }
+
+    /// Returns whether a rejected inbound request of `addr` was outstanding.
+    pub fn take_rejected_incoming(&mut self, addr: BdAddr) -> bool {
+        let count = self.rejected_incoming.len();
+        self.rejected_incoming
+            .retain(|(rejected, _)| *rejected != addr);
+        self.rejected_incoming.len() != count
     }
 
     // ---- security requests ----

@@ -677,6 +677,9 @@ impl<
         }
 
         self.gap.expire_cancelled_connects(now);
+        self.gap
+            .rejected_incoming
+            .retain(|(_, deadline)| !Instant::reached(now, *deadline));
 
         let mut index = 0;
         while index < self.gap.pending_incoming.len() {
@@ -686,12 +689,9 @@ impl<
                     IncomingState::Pending => {
                         // The application never decided before the accept
                         // timeout; reject with a permitted Host Reject code.
-                        let _ = self.enqueue_command(
-                            CommandContext::GapReject(pending.addr),
-                            Command::RejectConnectionRequest {
-                                addr: pending.addr,
-                                reason: HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
-                            },
+                        let _ = self.queue_reject(
+                            pending.addr,
+                            HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
                         );
                     }
                     IncomingState::Accepted { .. } => {
@@ -833,6 +833,9 @@ impl<
         }
         for pending in &self.gap.cancelled_connects {
             deadline = Self::earlier(deadline, pending.deadline);
+        }
+        for (_, rejected_until) in &self.gap.rejected_incoming {
+            deadline = Self::earlier(deadline, *rejected_until);
         }
         for pending in &self.gap.pending_incoming {
             deadline = Self::earlier(deadline, pending.deadline);

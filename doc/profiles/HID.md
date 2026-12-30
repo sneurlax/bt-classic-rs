@@ -95,6 +95,11 @@ A HID Device advertises the Human Interface Device service (`0x1124`) through
   still opens. It does not wait for the answer to the old request before it
   starts again, because the core may have refused the request, and then no answer
   comes. `bt_classic_core::ChannelSetup` keeps track of this for HID and PAN.
+- **HID connecting from both sides:** the host and the device may open the same
+  channel at the same moment. Accept the request of the other side, and close one
+  of the two channels when both are open. Both ends keep the one that the host
+  opened. Refusing at request time does not work, because the other side may
+  refuse as well.
 - **HID data before discovery:** a device can send an input report as soon as
   both channels open, before the host has read the report descriptor. The host
   drops HIDP data until discovery completes, because parsing it without the

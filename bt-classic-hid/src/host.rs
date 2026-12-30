@@ -1050,10 +1050,44 @@ impl<
             }
             OpenedChannel::Unknown => return Ok(()),
         }
-        if psm == CONTROL_CHANNEL_PSM {
-            self.links[index].control = Some(cid);
+        // Both sides may have opened this channel. Both ends keep the one of the
+        // host.
+        let link = &mut self.links[index];
+        let slot = if psm == CONTROL_CHANNEL_PSM {
+            &mut link.control
         } else {
-            self.links[index].interrupt = Some(cid);
+            &mut link.interrupt
+        };
+        let surplus = if direction == ChannelDirection::Inbound && slot.is_some() {
+            Some(cid)
+        } else {
+            slot.replace(cid)
+        };
+        if let Some(surplus) = surplus {
+            link.setup.close(surplus);
+            if surplus != cid {
+                for message in self.out.iter_mut() {
+                    if message.cid == surplus {
+                        message.cid = cid;
+                    }
+                }
+            }
+            self.push_action(QueuedAction::L2capDisconnect(surplus))?;
+        }
+        if surplus == Some(cid) {
+            return self.maybe_connected(index);
+        }
+        if direction == ChannelDirection::Inbound && self.links[index].setup.cancel_queued(psm) {
+            self.actions.retain(|action| {
+                !matches!(
+                    action,
+                    QueuedAction::L2capConnect {
+                        handle: link_handle,
+                        psm: queued,
+                        ..
+                    } if *link_handle == handle && *queued == psm
+                )
+            });
         }
         self.links[index].mtu = mtu;
         info!(
@@ -1208,6 +1242,13 @@ impl<
     /// open channel. A `connect` that relied on it starts over.
     fn on_accepted_channel_closed(&mut self, index: usize) -> Result<(), Error> {
         let link = &mut self.links[index];
+        if link.state == HidState::Connecting
+            && link.control.is_some()
+            && link.interrupt.is_some()
+            && !link.setup.is_opening()
+        {
+            return self.maybe_connected(index);
+        }
         if link.state != HidState::Connecting
             || link.control.is_some()
             || link.interrupt.is_some()
@@ -1302,7 +1343,10 @@ impl<
     }
 
     fn maybe_connected(&mut self, index: usize) -> Result<(), Error> {
-        if self.links[index].state != HidState::Connecting || self.links[index].info.is_none() {
+        if self.links[index].state != HidState::Connecting
+            || self.links[index].info.is_none()
+            || self.links[index].setup.is_opening()
+        {
             return Ok(());
         }
         let Some(channels) = self.links[index].connected() else {

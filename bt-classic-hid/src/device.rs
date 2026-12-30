@@ -707,10 +707,37 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
             }
             OpenedChannel::Unknown => return Ok(()),
         }
-        if psm == CONTROL_CHANNEL_PSM {
-            self.control = Some(cid);
+        // Both sides may have opened this channel. Both ends keep the one of the
+        // host.
+        let slot = if psm == CONTROL_CHANNEL_PSM {
+            &mut self.control
         } else {
-            self.interrupt = Some(cid);
+            &mut self.interrupt
+        };
+        let surplus = if direction == ChannelDirection::Outbound && slot.is_some() {
+            Some(cid)
+        } else {
+            slot.replace(cid)
+        };
+        if let Some(surplus) = surplus {
+            if surplus != cid {
+                for message in self.out.iter_mut() {
+                    if message.cid == surplus {
+                        message.cid = cid;
+                    }
+                }
+            }
+            self.setup.close(surplus);
+            self.push_action(QueuedAction::L2capDisconnect(surplus))?;
+        }
+        if surplus == Some(cid) {
+            self.maybe_connected();
+            return Ok(());
+        }
+        if direction == ChannelDirection::Inbound && self.setup.cancel_queued(psm) {
+            self.actions.retain(
+                |action| !matches!(action, QueuedAction::L2capConnect { psm: queued, .. } if *queued == psm),
+            );
         }
         self.mtu = mtu;
         info!(
@@ -734,17 +761,22 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
             self.queue_connect(ChannelKind::Interrupt)?;
         }
 
+        self.maybe_connected();
+        Ok(())
+    }
+
+    fn maybe_connected(&mut self) {
         if let Some(channels) = self.channels()
             && self.state != HidState::Connected
+            && !self.setup.is_opening()
         {
             self.state = HidState::Connected;
             self.connected_emitted = true;
             let Some(handle) = self.handle else {
-                return Ok(());
+                return;
             };
             self.emit(QueuedEvent::Connected { handle, channels });
         }
-        Ok(())
     }
 
     fn on_channel_closed(
@@ -770,6 +802,14 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
         } else if self.interrupt == Some(cid) {
             self.interrupt = None;
         } else if !refused || self.is_open(psm) {
+            if self.state == HidState::Connecting
+                && self.control.is_some()
+                && self.interrupt.is_some()
+                && !self.setup.is_opening()
+            {
+                self.maybe_connected();
+                return Ok(());
+            }
             if self.state != HidState::Connecting
                 || self.control.is_some()
                 || self.interrupt.is_some()

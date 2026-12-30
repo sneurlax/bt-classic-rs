@@ -61,6 +61,11 @@ impl ObexSession<...> {
   outbound queue has drained, so a final response reaches the peer first. The
   exception is a DISCONNECT that finds the queue full: its answer takes the
   place of the last response in the queue.
+- A client request that gets no response within `ObexConfig::response_timeout`
+  ends with `Error::Timeout`. An operation leaves the session connected, `CONNECT`
+  and `DISCONNECT` close the channel. OBEX packets carry no request identifier, so
+  a response that arrives after its request was given up counts for the next one.
+  Disconnect after a timeout if the peer may only have been slow.
 - Time comes only from the caller. `Instant::reached` makes deadline checks
   wrap-safe.
 

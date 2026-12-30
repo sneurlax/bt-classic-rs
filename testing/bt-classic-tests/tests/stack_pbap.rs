@@ -504,6 +504,31 @@ fn client_navigates_and_pulls_phonebook_listing_and_vcard() {
 }
 
 #[test]
+fn an_unanswered_pull_times_out_and_leaves_the_session_usable() {
+    let mut harness = Harness::new();
+    harness.start();
+    assert_eq!(harness.client.next_deadline(), None);
+    harness
+        .client
+        .pull_phonebook(
+            harness.now,
+            b"/telecom/pb.vcf",
+            &ApplicationParameters::new(),
+        )
+        .unwrap();
+
+    let deadline = harness.client.next_deadline().expect("a response deadline");
+    harness.client.handle_timeout(deadline);
+    assert!(matches!(
+        harness.client.poll_event(),
+        Some(ClientEvent::Error(Error::Obex(
+            bt_classic_obex::Error::Timeout
+        )))
+    ));
+    assert_eq!(harness.client.state(), ClientState::Connected);
+}
+
+#[test]
 fn phonebook_helpers_build_the_standard_paths() {
     let mut path = [0u8; bt_classic_pbap::MAX_PATH];
     assert_eq!(

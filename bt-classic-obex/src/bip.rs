@@ -567,9 +567,7 @@ impl<
             },
             ObexEvent::Request { .. } => BipClientEvent::Error(Error::UnexpectedState),
             ObexEvent::Error(error) => {
-                if !matches!(error, Error::Timeout) {
-                    self.active = None;
-                }
+                self.active = None;
                 BipClientEvent::Error(error)
             }
         })

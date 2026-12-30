@@ -155,8 +155,6 @@ pub struct SinkConfig {
     pub local_capabilities: bt_classic_sbc::Capabilities,
     /// Codec preferences used when the sink initiates setup.
     pub preferences: Preferences,
-    /// Expected RTP payload type.
-    pub payload_type: u8,
     /// Reordering window in RTP timestamp units.
     ///
     /// Packets with a timestamp behind the expected one by more than this
@@ -172,7 +170,6 @@ impl Default for SinkConfig {
             avdtp: SessionConfig::default(),
             local_capabilities: bt_classic_sbc::Capabilities::a2dp_mandatory(),
             preferences: Preferences::default(),
-            payload_type: rtp::DEFAULT_PAYLOAD_TYPE,
             jitter_target: DEFAULT_JITTER_TARGET,
         }
     }
@@ -182,7 +179,7 @@ impl SinkConfig {
     /// Validates the configuration.
     pub fn validate(&self) -> Result<(), Error> {
         self.avdtp.validate()?;
-        if self.payload_type > 0x7f || self.local_capabilities.validate().is_err() {
+        if self.local_capabilities.validate().is_err() {
             return Err(Error::InvalidParameter);
         }
         Ok(())
@@ -1757,11 +1754,6 @@ impl<'a> A2dpSink<'a> {
                 return;
             }
         };
-        if packet.header.payload_type != self.config.payload_type {
-            warn!("rtp", "unexpected payload type", text("packet dropped"));
-            self.stats.malformed = self.stats.malformed.saturating_add(1);
-            return;
-        }
         let payload = match rtp::MediaPayload::parse(packet.payload) {
             Ok(payload) => payload,
             Err(_) => {
@@ -2499,14 +2491,6 @@ mod tests {
                 "A2DP MTUs below 335 bytes must be rejected"
             );
         }
-        assert!(
-            SinkConfig {
-                payload_type: 0x80,
-                ..SinkConfig::default()
-            }
-            .validate()
-            .is_err()
-        );
     }
 
     #[test]

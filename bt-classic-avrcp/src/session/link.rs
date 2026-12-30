@@ -308,12 +308,8 @@ impl<
             self.control.close();
             self.clear_transactions();
             self.reset_registrations();
-            if self.browsing.is_open() {
-                let browsing = self.browsing.cid;
-                self.browsing.close();
-                if let Some(browsing) = browsing {
-                    let _ = self.push_action(ControlAction::Disconnect { cid: browsing });
-                }
+            if let Some(browsing) = self.browsing.release() {
+                let _ = self.push_action(ControlAction::Disconnect { cid: browsing });
                 self.emit(QueuedEvent::BrowsingDisconnected { handle });
             }
             if self.session_active {
@@ -328,13 +324,40 @@ impl<
             if self.state == AvrcpState::Browsing {
                 self.state = AvrcpState::Connected;
             }
+        } else if self.control.closing == Some(cid) {
+            self.control.closing = None;
+        } else if self.browsing.closing == Some(cid) {
+            self.browsing.closing = None;
         } else if self.role == AvrcpRole::Controller {
             // The SDP probe owns its own channel.
-            let _ = self
+            if let Err(error) = self
                 .discovery
-                .on_channel_closed(handle, cid, psm, direction);
+                .on_channel_closed(handle, cid, psm, direction)
+            {
+                return self.on_discovery_failed(error.into());
+            }
+            if direction == ChannelDirection::Outbound && self.handle == Some(handle) {
+                self.on_channel_refused(handle, psm, reason);
+            }
         }
         Ok(())
+    }
+
+    /// Reports a channel this controller asked for and did not get.
+    fn on_channel_refused(&mut self, handle: ConnHandle, psm: u16, reason: Status) {
+        match (psm, self.state) {
+            (CONTROL_PSM, AvrcpState::Connecting) => {
+                self.pending_browsing_psm = None;
+                self.state = AvrcpState::Idle;
+                self.emit(QueuedEvent::Disconnected { handle, reason });
+            }
+            // The control channel works without it.
+            (BROWSING_PSM, AvrcpState::BrowsingConnecting) => {
+                self.state = AvrcpState::Connected;
+                self.emit(QueuedEvent::BrowsingDisconnected { handle });
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn handle_message(

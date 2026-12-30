@@ -61,6 +61,9 @@ return the one-element array form. Each record builder accepts an optional
   channel.
 - A controller falls back to the well-known control PSM when SDP discovery
   fails (configurable).
+- A controller reports a refused control channel as `Disconnected`. When only the
+  browsing channel is refused, it reports `BrowsingDisconnected` and stays
+  connected.
 
 ## Cover art
 

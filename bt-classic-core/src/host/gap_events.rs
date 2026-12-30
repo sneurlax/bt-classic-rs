@@ -166,6 +166,7 @@ impl<
             addr,
             class_of_device,
             state: IncomingState::Pending,
+            crossed: self.gap.has_pending_connect(addr) || self.gap.has_cancelled_connect(addr),
             observed_role: None,
             deadline: self
                 .now
@@ -228,6 +229,101 @@ impl<
         Ok(())
     }
 
+    /// Handles a failed connection while two procedures for `addr` are running,
+    /// because both devices paged each other. Returns `false` if there was only
+    /// one.
+    ///
+    /// The controller completes each procedure on its own, so a failure ends one
+    /// of them and leaves the other alone. While the inbound request is still
+    /// undecided, accept-timeout and post-paging link termination statuses end
+    /// that inbound request and keep our page running; other statuses end our
+    /// own page and report `ConnectionFailed` unless it was cancelled. Once the
+    /// inbound request is accepted, either procedure may win, so no
+    /// `ConnectionFailed` is emitted for the first failure and the remaining
+    /// entry records that the link role must be verified via `Role Discovery`.
+    fn end_crossed_page(&mut self, status: Status, addr: BdAddr) -> bool {
+        let Some(undecided) = self
+            .gap
+            .pending_incoming
+            .iter()
+            .find(|pending| pending.addr == addr)
+            .map(|pending| matches!(pending.state, IncomingState::Pending))
+        else {
+            return false;
+        };
+        let paging = self.gap.has_pending_connect(addr);
+        let cancelled = self.gap.has_cancelled_connect(addr);
+        if !paging && !cancelled {
+            return false;
+        }
+
+        if undecided {
+            // While an incoming request sits undecided in the controller,
+            // accept-timeout and peer-initiated baseband detach/timeout
+            // statuses end that inbound request rather than our separate page.
+            let inbound_aborted = matches!(
+                status,
+                Status::CONNECTION_ACCEPT_TIMEOUT_EXCEEDED
+                    | Status::REMOTE_USER_TERMINATED_CONNECTION
+                    | Status::REMOTE_DEVICE_TERMINATED_CONNECTION_LOW_RESOURCES
+                    | Status::REMOTE_DEVICE_TERMINATED_CONNECTION_POWER_OFF
+                    | Status::CONNECTION_TIMEOUT
+                    | Status::LMP_OR_LL_RESPONSE_TIMEOUT
+            );
+            if inbound_aborted {
+                if paging {
+                    let _ = self.gap.take_pending_incoming(addr);
+                }
+                return paging;
+            }
+            if paging {
+                let _ = self.gap.take_pending_connect(addr);
+                // The application still has to answer the inbound request, so
+                // the attempt it started itself is over.
+                self.push_event(EventMeta::ConnectionFailed { addr, status });
+            } else {
+                let _ = self.gap.take_cancelled_connect(addr);
+            }
+            return true;
+        }
+
+        if status == Status::CONNECTION_ACCEPT_TIMEOUT_EXCEEDED {
+            if paging {
+                let incoming = self.gap.take_pending_incoming(addr);
+                if let Some(pending) = self
+                    .gap
+                    .pending_connects
+                    .iter_mut()
+                    .find(|pending| pending.addr == addr)
+                {
+                    if pending.observed_role.is_none() {
+                        pending.observed_role = incoming.and_then(|entry| entry.observed_role);
+                    }
+                    pending.allow_role_switch = true;
+                }
+            }
+            return paging;
+        }
+
+        let ended = if paging {
+            self.gap.take_pending_connect(addr)
+        } else {
+            self.gap.take_cancelled_connect(addr)
+        };
+        if let Some(pending) = self
+            .gap
+            .pending_incoming
+            .iter_mut()
+            .find(|pending| pending.addr == addr)
+        {
+            if pending.observed_role.is_none() {
+                pending.observed_role = ended.and_then(|entry| entry.observed_role);
+            }
+            pending.crossed = true;
+        }
+        true
+    }
+
     pub(super) fn handle_connection_complete(
         &mut self,
         status: Status,
@@ -259,16 +355,6 @@ impl<
             }
         }
 
-        let pending_incoming = self.gap.take_pending_incoming(addr);
-        let pending_connect = self.gap.take_pending_connect(addr);
-        // A completion for an explicitly cancelled outbound connect is still
-        // tolerated until that procedure's original deadline.
-        let cancelled_connect = if pending_incoming.is_none() && pending_connect.is_none() {
-            self.gap.take_cancelled_connect(addr)
-        } else {
-            None
-        };
-
         if !status.is_success() {
             warn!(
                 "gap",
@@ -277,6 +363,25 @@ impl<
                 hex(&addr.octets()),
                 u8("status", status.raw())
             );
+            if link_type == ACL_LINK_TYPE && self.end_crossed_page(status, addr) {
+                return Ok(());
+            }
+        }
+
+        let pending_incoming = self.gap.take_pending_incoming(addr);
+        let pending_connect = self.gap.take_pending_connect(addr);
+        // A completion for an explicitly cancelled outbound connect is still
+        // tolerated until that procedure's original deadline. Always drain it
+        // on a successful completion so a stale entry cannot swallow a later
+        // inbound failure for the same address.
+        let cancelled_connect =
+            if status.is_success() || (pending_incoming.is_none() && pending_connect.is_none()) {
+                self.gap.take_cancelled_connect(addr)
+            } else {
+                None
+            };
+
+        if !status.is_success() {
             if pending_incoming.is_some() || pending_connect.is_some() {
                 self.push_event(EventMeta::ConnectionFailed { addr, status });
             }
@@ -324,12 +429,15 @@ impl<
         // An accepted inbound link uses the role the application requested.
         // Otherwise the matched procedure is outbound, and the paging device is
         // the Central. `Accept Connection Request` and `Create Connection`
-        // only request a role, and a setup-time role switch may fail or change
-        // an outbound link, so the controller's `Role Discovery` result is
-        // authoritative when the request allowed a switch (Vol 4 Part E
-        // §7.1.5, §7.1.8, §7.2.7).
+        // only request a role, and a setup-time role switch or crossed page
+        // can leave the controller in either role, so `Role Discovery` is
+        // authoritative when the request allowed a switch or procedures
+        // overlapped (Vol 4 Part E §7.1.5, §7.1.8, §7.2.7).
+        let crossed = pending_incoming.is_some_and(|pending| pending.crossed)
+            || pending_connect.is_some()
+            || cancelled_connect.is_some();
         let (role, role_uncertain) = if let Some(role) = accepted_incoming_role {
-            (role, role == Role::Central)
+            (role, role == Role::Central || crossed)
         } else if let Some(pending) = pending_connect.as_ref().or(cancelled_connect.as_ref()) {
             (Role::Central, pending.allow_role_switch)
         } else {
@@ -1324,6 +1432,422 @@ mod tests {
         );
     }
 
+    /// Both devices page each other. The controller reports that our own page
+    /// lost before it reports the inbound link the application accepted.
+    #[test]
+    fn own_failed_page_keeps_the_accepted_inbound_link() {
+        for cancelled in [false, true] {
+            let mut host = test_host();
+            host.config.scan_enable = ScanEnable::Both;
+            host.connect(Instant::ZERO, peer()).unwrap();
+            host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+                .unwrap();
+            if cancelled {
+                host.cancel_connect(peer()).unwrap();
+            }
+            host.accept_connection(peer(), Role::Peripheral).unwrap();
+            while host.poll_event().is_some() {}
+
+            for (status, handle) in [
+                (
+                    Status::CONNECTION_ALREADY_EXISTS,
+                    ConnHandle::new(0).unwrap(),
+                ),
+                (Status::SUCCESS, handle()),
+            ] {
+                host.handle_connection_complete(
+                    status,
+                    handle,
+                    peer(),
+                    ACL_LINK_TYPE,
+                    EncryptionEnabled::Off,
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                host.poll_event(),
+                Some(Event::Connected {
+                    role: Role::Peripheral,
+                    ..
+                })
+            ));
+        }
+    }
+
+    /// The attempt the application started is over, but the request it has not
+    /// answered yet is not.
+    #[test]
+    fn own_failed_page_keeps_an_undecided_request() {
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        while host.poll_event().is_some() {}
+
+        host.handle_connection_complete(
+            Status::PAGE_TIMEOUT,
+            ConnHandle::new(0).unwrap(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::ConnectionFailed {
+                status: Status::PAGE_TIMEOUT,
+                ..
+            })
+        ));
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+    }
+
+    /// A cancelled outbound connect must not linger after the link comes up
+    /// (or after the controller rejects the cancel or the original connect)
+    /// and swallow a later accepted inbound failure.
+    #[test]
+    fn stale_cancelled_connect_does_not_swallow_later_inbound_failure() {
+        // Case 1: cancel completes with `Connection Already Exists`, accepted
+        // inbound succeeds, disconnects, and a later accepted inbound fails.
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        let create = host.poll_command().expect("create connection");
+        host.handle_command_status(Status::SUCCESS, 1, create.opcode())
+            .unwrap();
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        host.cancel_connect(peer()).unwrap();
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+        let cancel = host.poll_command().expect("cancel connect");
+        host.handle_command_complete(
+            1,
+            cancel.opcode(),
+            &[Status::CONNECTION_ALREADY_EXISTS.raw()],
+        )
+        .unwrap();
+        let accept = host.poll_command().expect("accept");
+        host.handle_command_status(Status::SUCCESS, 1, accept.opcode())
+            .unwrap();
+        while host.poll_event().is_some() {}
+
+        host.handle_connection_complete(
+            Status::SUCCESS,
+            handle(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(host.poll_event(), Some(Event::Connected { .. })));
+        host.handle_disconnection_complete(
+            Status::SUCCESS,
+            handle(),
+            Status::REMOTE_USER_TERMINATED_CONNECTION,
+        )
+        .unwrap();
+        while host.poll_event().is_some() {}
+        host.commands.clear();
+
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        let _ = host.poll_event();
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+        host.handle_connection_complete(
+            Status::LMP_OR_LL_RESPONSE_TIMEOUT,
+            ConnHandle::new(0).unwrap(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::ConnectionFailed {
+                status: Status::LMP_OR_LL_RESPONSE_TIMEOUT,
+                ..
+            })
+        ));
+        assert!(host.gap.pending_incoming.is_empty());
+
+        // Case 2: failed `CreateConnectionCancel` (`Unknown Connection
+        // Identifier`) clears `cancelled_connects` so an accepted inbound
+        // failure is still reported.
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        let create = host.poll_command().expect("create connection");
+        host.handle_command_status(Status::SUCCESS, 1, create.opcode())
+            .unwrap();
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        host.cancel_connect(peer()).unwrap();
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+        let cancel = host.poll_command().expect("cancel connect");
+        host.handle_command_complete(
+            1,
+            cancel.opcode(),
+            &[Status::UNKNOWN_CONNECTION_IDENTIFIER.raw()],
+        )
+        .unwrap();
+        while host.poll_event().is_some() {}
+        host.handle_connection_complete(
+            Status::LMP_OR_LL_RESPONSE_TIMEOUT,
+            ConnHandle::new(0).unwrap(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::ConnectionFailed {
+                status: Status::LMP_OR_LL_RESPONSE_TIMEOUT,
+                ..
+            })
+        ));
+
+        // Case 3: `CreateConnection` failing in `Command Status` after
+        // `cancel_connect` clears `cancelled_connects`.
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        let create = host.poll_command().expect("create connection");
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        host.cancel_connect(peer()).unwrap();
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+        while host.poll_event().is_some() {}
+        host.handle_command_status(Status::CONNECTION_ALREADY_EXISTS, 1, create.opcode())
+            .unwrap();
+        assert!(host.poll_event().is_none());
+        assert!(host.gap.cancelled_connects.is_empty());
+        host.handle_connection_complete(
+            Status::LMP_OR_LL_RESPONSE_TIMEOUT,
+            ConnHandle::new(0).unwrap(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::ConnectionFailed {
+                status: Status::LMP_OR_LL_RESPONSE_TIMEOUT,
+                ..
+            })
+        ));
+    }
+
+    /// While an incoming request is undecided, the peer detaching its inbound
+    /// link ends only that request and keeps our own page alive.
+    #[test]
+    fn peer_aborting_undecided_inbound_keeps_our_outbound_page() {
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        while host.poll_event().is_some() {}
+
+        host.handle_connection_complete(
+            Status::REMOTE_USER_TERMINATED_CONNECTION,
+            ConnHandle::new(0).unwrap(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(host.poll_event().is_none());
+        assert_eq!(
+            host.accept_connection(peer(), Role::Peripheral),
+            Err(Error::NotFound)
+        );
+
+        host.handle_connection_complete(
+            Status::SUCCESS,
+            handle(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::Connected {
+                role: Role::Central,
+                ..
+            })
+        ));
+
+        // If our outbound page was cancelled and an undecided inbound request
+        // times out, report ConnectionFailed for that inbound request while
+        // still keeping cancelled_connects for a late outbound completion.
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        host.cancel_connect(peer()).unwrap();
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        while host.poll_event().is_some() {}
+
+        host.handle_connection_complete(
+            Status::CONNECTION_ACCEPT_TIMEOUT_EXCEEDED,
+            ConnHandle::new(0).unwrap(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::ConnectionFailed {
+                status: Status::CONNECTION_ACCEPT_TIMEOUT_EXCEEDED,
+                ..
+            })
+        ));
+        assert!(!host.gap.cancelled_connects.is_empty());
+    }
+
+    /// When a crossed page settles after accepting as Peripheral, the winning
+    /// link may have been our outbound page; `Role Discovery` resolves the
+    /// authoritative role and applies Central-only setup.
+    #[test]
+    fn crossed_page_queries_role_discovery_and_applies_central_supervision_timeout() {
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.config.link_supervision_timeout = Some(0x2000);
+        host.connect(Instant::ZERO, peer()).unwrap();
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+        host.commands.clear();
+        while host.poll_event().is_some() {}
+
+        host.handle_connection_complete(
+            Status::LMP_OR_LL_RESPONSE_TIMEOUT,
+            ConnHandle::new(0).unwrap(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(host.poll_event().is_none());
+
+        host.handle_connection_complete(
+            Status::SUCCESS,
+            handle(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::Connected {
+                role: Role::Peripheral,
+                ..
+            })
+        ));
+
+        let discovery = host.poll_command().expect("role discovery command");
+        assert!(matches!(discovery, Command::RoleDiscovery(h) if h == handle()));
+        let mut params = [0u8; 4];
+        params[0] = Status::SUCCESS.raw();
+        params[1..3].copy_from_slice(&handle().raw().to_le_bytes());
+        params[3] = 0x00; // Central
+        host.handle_command_complete(1, discovery.opcode(), &params)
+            .unwrap();
+
+        assert_eq!(host.gap.connection(handle()).unwrap().role, Role::Central);
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::RoleChanged {
+                role: Role::Central,
+                status: Status::SUCCESS,
+                ..
+            })
+        ));
+        let supervision = host.poll_command().expect("link supervision timeout");
+        assert!(matches!(
+            supervision,
+            Command::WriteLinkSupervisionTimeout {
+                handle: h,
+                timeout: 0x2000,
+            } if h == handle()
+        ));
+    }
+
+    /// A `Command Status` error on one half of an accepted crossed page must
+    /// not emit `ConnectionFailed` while the other half is still active.
+    #[test]
+    fn command_status_failure_during_crossed_page_keeps_single_outcome() {
+        // Create Connection fails in Command Status while Accept is active.
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        let create = host.poll_command().expect("create");
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+        while host.poll_event().is_some() {}
+
+        host.handle_command_status(Status::CONNECTION_ALREADY_EXISTS, 1, create.opcode())
+            .unwrap();
+        assert!(host.poll_event().is_none());
+
+        host.handle_connection_complete(
+            Status::SUCCESS,
+            handle(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::Connected {
+                role: Role::Peripheral,
+                ..
+            })
+        ));
+
+        // Accept Connection Request fails in Command Status while Create
+        // Connection is still active.
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        let create = host.poll_command().expect("create");
+        host.handle_command_status(Status::SUCCESS, 1, create.opcode())
+            .unwrap();
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
+        let accept = host.poll_command().expect("accept");
+        while host.poll_event().is_some() {}
+
+        host.handle_command_status(Status::UNKNOWN_CONNECTION_IDENTIFIER, 1, accept.opcode())
+            .unwrap();
+        assert!(host.poll_event().is_none());
+
+        host.handle_connection_complete(
+            Status::SUCCESS,
+            handle(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::Connected {
+                role: Role::Central,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn unaccepted_incoming_completion_is_disconnected() {
         let mut host = test_host();
@@ -1334,6 +1858,7 @@ mod tests {
                 addr: peer(),
                 class_of_device: ClassOfDevice::UNSPECIFIED,
                 state: IncomingState::Pending,
+                crossed: false,
                 observed_role: None,
                 deadline: Instant::from_micros(0),
             })

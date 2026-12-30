@@ -131,6 +131,14 @@ impl<
             observed_role: None,
             deadline: now.wrapping_add(self.config.connect_timeout),
         });
+        if let Some(pending) = self
+            .gap
+            .pending_incoming
+            .iter_mut()
+            .find(|pending| pending.addr == addr)
+        {
+            pending.crossed = true;
+        }
         Ok(())
     }
 

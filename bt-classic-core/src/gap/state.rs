@@ -103,6 +103,9 @@ pub(crate) struct PendingIncoming {
     pub class_of_device: ClassOfDevice,
     /// Whether the request is undecided or already accepted.
     pub state: IncomingState,
+    /// Whether this inbound request overlapped with an outbound page to the
+    /// same peer, so the winning link's controller role must be verified.
+    pub crossed: bool,
     /// Current role reported by a `Role Change` event that raced ahead of
     /// `Connection Complete`.
     pub observed_role: Option<Role>,
@@ -628,6 +631,27 @@ impl<const MAX_CONNECTIONS: usize, const MAX_DEVICES: usize>
     }
 
     // ---- pending procedures ----
+
+    #[must_use]
+    pub fn has_pending_connect(&self, addr: BdAddr) -> bool {
+        self.pending_connects
+            .iter()
+            .any(|pending| pending.addr == addr)
+    }
+
+    #[must_use]
+    pub fn has_cancelled_connect(&self, addr: BdAddr) -> bool {
+        self.cancelled_connects
+            .iter()
+            .any(|cancelled| cancelled.addr == addr)
+    }
+
+    #[must_use]
+    pub fn has_accepted_incoming(&self, addr: BdAddr) -> bool {
+        self.pending_incoming.iter().any(|pending| {
+            pending.addr == addr && matches!(pending.state, IncomingState::Accepted { .. })
+        })
+    }
 
     pub fn take_pending_connect(&mut self, addr: BdAddr) -> Option<PendingConnect> {
         let index = self

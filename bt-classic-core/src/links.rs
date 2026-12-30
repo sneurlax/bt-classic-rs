@@ -72,6 +72,12 @@ impl Links {
     pub fn by_addr(&self, addr: BdAddr) -> Option<Link> {
         self.0.iter().find(|link| link.addr == addr).copied()
     }
+
+    /// Returns the link with this handle, if it is up.
+    #[must_use]
+    pub fn by_handle(&self, handle: ConnHandle) -> Option<Link> {
+        self.0.iter().find(|link| link.handle == handle).copied()
+    }
 }
 
 #[cfg(test)]
@@ -127,8 +133,11 @@ mod tests {
         assert_eq!(headset.handle, handle(2));
         assert_eq!(headset.security.encryption, EncryptionEnabled::On);
 
+        assert_eq!(links.by_handle(handle(2)), Some(headset));
+
         links.update(down(1));
         assert_eq!(links.by_addr(KEYBOARD), None);
+        assert_eq!(links.by_handle(handle(1)), None);
         assert_eq!(links.by_addr(HEADSET), Some(headset));
     }
 

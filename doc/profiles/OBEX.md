@@ -72,6 +72,9 @@ feeds each SDU to `ObexSession::received` and maps `poll_packet` to
 client that needs SDP discovery owns a core `SdpProbe` and calls
 `connect_direct` with the PSM it selects.
 
+Both transports remember the security of every ACL link. A client may connect
+on any link, and the configured requirement applies to that one.
+
 ## RFCOMM transport and sharing
 
 `ObexRfcommTransport` consumes `RfcommEvent` and returns `ObexAction::Rfcomm`

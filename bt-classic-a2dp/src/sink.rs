@@ -868,7 +868,11 @@ impl<'a> A2dpSink<'a> {
 
     /// Opens the stream once the initial Delay Report has been attempted.
     fn try_open(&mut self) {
-        if !self.pending_open || self.delay_due.is_some() || self.pending_delay.is_some() {
+        if !self.pending_open
+            || matches!(self.state, SinkState::Closing | SinkState::Aborting)
+            || self.delay_due.is_some()
+            || self.pending_delay.is_some()
+        {
             return;
         }
         let Some(seid) = self.remote_seid else {
@@ -1243,7 +1247,10 @@ impl<'a> A2dpSink<'a> {
                     .stream()
                     .map(|stream| stream.initiator)
                     .unwrap_or(false);
-                if initiator {
+                if matches!(self.state, SinkState::Closing | SinkState::Aborting) {
+                    // The release waited for the answer to Open.
+                    self.run_pending(true);
+                } else if initiator {
                     self.state = SinkState::Opening;
                     self.request_start();
                 } else {

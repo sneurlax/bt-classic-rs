@@ -985,7 +985,10 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                     .stream()
                     .map(|stream| stream.initiator)
                     .unwrap_or(false);
-                if initiator {
+                if matches!(self.state, SourceState::Closing | SourceState::Aborting) {
+                    // The release waited for the answer to Open.
+                    self.run_pending(true);
+                } else if initiator {
                     self.state = SourceState::Opening;
                     self.request_start();
                 } else {

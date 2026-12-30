@@ -166,16 +166,21 @@ impl Harness {
         self.collect_events();
     }
 
+    /// Runs both ends once and delivers what they sent.
+    fn pass(&mut self) {
+        self.forward();
+        self.apply_actions();
+        self.pair.pump();
+        self.collect_events();
+    }
+
     fn drive(&mut self) {
         let mut idle = 0;
         for _ in 0..512 {
             let mut progressed = false;
             let before_a = self.source_events.len();
             let before_b = self.sink_events.len();
-            self.forward();
-            self.apply_actions();
-            self.pair.pump();
-            self.collect_events();
+            self.pass();
             progressed |= self.source_events.len() != before_a;
             progressed |= self.sink_events.len() != before_b;
             progressed |= !self.pending_a.is_empty();
@@ -203,6 +208,11 @@ impl Harness {
     }
 
     fn setup_with(&mut self, sink_initiates: bool) {
+        self.connect(sink_initiates);
+        self.wait_for_streaming();
+    }
+
+    fn connect(&mut self, sink_initiates: bool) {
         if sink_initiates {
             self.sink
                 .connect(self.pair.now, support::stack::PEER_A)
@@ -213,7 +223,6 @@ impl Harness {
                 .connect(self.pair.now, support::stack::PEER_B)
                 .unwrap();
         }
-        self.wait_for_streaming();
     }
 
     fn wait_for_streaming(&mut self) {
@@ -858,6 +867,52 @@ fn disconnect_during_streaming_is_clean() {
             .any(|event| matches!(event, A2dpEvent::Disconnected { .. }))
     );
     let _ = channel;
+}
+
+#[test]
+fn close_ends_the_stream_at_any_point_of_its_setup() {
+    use bt_classic_a2dp::{SinkState, SourceState};
+
+    for sink_initiates in [false, true] {
+        for passes in 0.. {
+            let mut harness = Harness::new();
+            harness.connect(sink_initiates);
+            for _ in 0..passes {
+                harness.pass();
+            }
+            let now = harness.pair.now;
+            if sink_initiates {
+                harness.sink.close(now).unwrap();
+            } else {
+                harness.source.close(now).unwrap();
+            }
+            let streaming = harness
+                .source_events
+                .iter()
+                .any(|event| matches!(event, A2dpEvent::Streaming { .. }));
+
+            for _ in 0..8 {
+                harness.drive();
+                harness.pair.now = harness.pair.now.wrapping_add(Duration::from_millis(5));
+                harness.source.handle_timeout(harness.pair.now);
+                harness.sink.handle_timeout(harness.pair.now);
+            }
+            let states = (harness.source.state(), harness.sink.state());
+            assert!(
+                matches!(
+                    states,
+                    (SourceState::Idle, SinkState::Idle | SinkState::Listening)
+                ),
+                "{states:?} after a close at pass {passes}, sink initiates: {sink_initiates}"
+            );
+            assert!(harness.source.session().stream().is_none());
+            assert!(harness.sink.session().stream().is_none());
+            if streaming {
+                break;
+            }
+            assert!(passes < 64, "the stream did not start");
+        }
+    }
 }
 
 #[test]

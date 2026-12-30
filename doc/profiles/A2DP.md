@@ -71,7 +71,8 @@ depends on the profile crate.
 - `close()` waits in `Closing` for the peer's release response before returning
   to a resting state; a basic signaling command that hits a busy transaction is
   deferred and retried within the session response timeout instead of stalling
-  or being dropped, and a media-channel wait is bounded. SDP discovery failures
+  or being dropped, and a media-channel wait is bounded. A `close()` that waits
+  for the answer to Open goes out before Start. SDP discovery failures
   emit `Error` and return the facade to its resting state. A listening sink
   performs SDP discovery for an inbound source on ACL connection (or when
   `listen` is called with a known handle) and keeps the discovered record in

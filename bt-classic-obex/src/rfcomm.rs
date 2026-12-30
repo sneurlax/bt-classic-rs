@@ -487,7 +487,9 @@ impl<
 
     /// Consumes an RFCOMM event from the application's shared session.
     ///
-    /// Events for other DLCs owned by SPP or HFP are ignored.
+    /// The session is shared, so events for the DLCs and server channels of
+    /// other profiles arrive here too. They are ignored: a server owns its
+    /// configured server channel, a client the one it asked for.
     pub fn handle_rfcomm_event(
         &mut self,
         core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>,
@@ -507,11 +509,12 @@ impl<
                 dlci,
                 server_channel,
             } => {
-                if self.role != ObexRole::Server
-                    || !self.listening
-                    || self.dlci.is_some()
-                    || *server_channel != self.config.server_channel
-                {
+                // The session refuses channels that nobody listens on, so any
+                // other channel has an owner that answers for it.
+                if self.role != ObexRole::Server || *server_channel != self.config.server_channel {
+                    return Ok(());
+                }
+                if !self.listening || self.dlci.is_some() {
                     self.push_action(QueuedAction::Reject { dlci: *dlci })?;
                     return Ok(());
                 }
@@ -530,6 +533,9 @@ impl<
             }
             RfcommEvent::ChannelOpened { handle, dlci } => {
                 if self.handle.is_some() && self.handle != Some(*handle) {
+                    return Ok(());
+                }
+                if !self.owns_dlci(*dlci) {
                     return Ok(());
                 }
                 if let Some(current) = self.dlci {
@@ -644,12 +650,37 @@ impl<
         None
     }
 
-    /// Queues a rejection for an inbound DLC owned by another profile.
-    ///
-    /// Composed servers use this when a DLC arrives on the PBAP/RFCOMM server
-    /// channel while the facade already has an active L2CAP session.
-    pub fn reject_dlci(&mut self, dlci: u8) -> Result<(), Error> {
-        self.push_action(QueuedAction::Reject { dlci })
+    /// Returns whether `dlci` carries the server channel this transport uses.
+    fn owns_dlci(&self, dlci: u8) -> bool {
+        let channel = match self.role {
+            ObexRole::Server => Some(self.config.server_channel),
+            ObexRole::Client => self.connect_channel,
+        };
+        channel
+            .is_some_and(|channel| channel.get() == bt_classic_rfcomm::frame::server_channel(dlci))
+    }
+
+    /// Refuses a DLC on this server's channel while another bearer carries the
+    /// session on `link`. Another link may have a server of its own.
+    pub(crate) fn refuse_while_busy(
+        &mut self,
+        link: Option<ConnHandle>,
+        event: &RfcommEvent<'_>,
+    ) -> Result<(), Error> {
+        match event {
+            RfcommEvent::Incoming { handle, dlci, .. }
+                if link == Some(*handle) && self.owns_dlci(*dlci) =>
+            {
+                self.push_action(QueuedAction::Reject { dlci: *dlci })
+            }
+            // The session accepted the DLC by itself.
+            RfcommEvent::ChannelOpened { handle, dlci }
+                if link == Some(*handle) && self.owns_dlci(*dlci) =>
+            {
+                self.push_action(QueuedAction::Disconnect { dlci: *dlci })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Commits or retries the send most recently yielded by
@@ -1253,9 +1284,81 @@ mod tests {
         ));
     }
 
+    /// Everything another profile's DLC reports on a shared session.
+    fn foreign_dlc_events(server_channel: u8) -> [RfcommEvent<'static>; 4] {
+        let dlci = frame::dlci_for(server_channel, false);
+        [
+            RfcommEvent::Incoming {
+                handle: handle(),
+                dlci,
+                server_channel: ServerChannel::new(server_channel).unwrap(),
+            },
+            RfcommEvent::ChannelOpened {
+                handle: handle(),
+                dlci,
+            },
+            RfcommEvent::Data {
+                handle: handle(),
+                dlci,
+                data: b"AT\r",
+            },
+            RfcommEvent::Closed {
+                handle: handle(),
+                dlci,
+                reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+            },
+        ]
+    }
+
+    #[test]
+    fn dlcs_of_other_profiles_are_left_alone() {
+        for connected in [false, true] {
+            for mut adapter in [server(), client()] {
+                if adapter.transport.role == ObexRole::Client {
+                    adapter
+                        .transport
+                        .connect_channel(
+                            &mut adapter.core,
+                            Instant::ZERO,
+                            handle(),
+                            ServerChannel::new(3).unwrap(),
+                        )
+                        .unwrap();
+                }
+                while adapter.poll_action().is_some() {}
+                if connected {
+                    open_server(&mut adapter);
+                    while adapter.poll_action().is_some() {
+                        adapter.send_complete(Ok(()));
+                    }
+                }
+                let own = adapter.dlci();
+                for event in foreign_dlc_events(4) {
+                    adapter.handle_rfcomm_event(Instant::ZERO, &event).unwrap();
+                    assert!(adapter.poll_action().is_none(), "{event:?}");
+                    assert!(adapter.poll_event().is_none(), "{event:?}");
+                    assert_eq!(adapter.dlci(), own, "{event:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn would_block_retries_the_same_packet() {
         let mut adapter = client();
+        adapter
+            .transport
+            .connect_channel(
+                &mut adapter.core,
+                Instant::ZERO,
+                handle(),
+                ServerChannel::new(3).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            adapter.poll_action(),
+            Some(ObexAction::Rfcomm(RfcommObexAction::Connect { .. }))
+        ));
         adapter
             .handle_rfcomm_event(
                 Instant::ZERO,

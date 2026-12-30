@@ -329,6 +329,14 @@ pub enum SecurityNotice {
         /// Previously tracked connection handle.
         handle: ConnHandle,
     },
+    /// A bonded peer tried to pair again and was refused.
+    ///
+    /// The peer has lost its key, or another device uses its address. Call
+    /// [`SecurityManager::forget`] to let it pair again.
+    PairingRefused {
+        /// Remote address.
+        addr: BdAddr,
+    },
     /// The link is authenticated but not encrypted.
     ///
     /// `ready` is true only when the configured [`SecurityLevel`] is
@@ -382,10 +390,16 @@ pub enum SecurityNotice {
 /// `DisplayYesNo` device that wants that protection selects [`Self::Deferred`]
 /// and answers the prompt from the UI; [`Self::Accept`] is equivalent to Just
 /// Works and is suitable only for a `NoInputNoOutput` device.
+///
+/// Nobody is asked before an automatic reply, and any device can use the
+/// address of a bonded one. [`Self::Accept`], [`PasskeyPolicy::Fixed`], and the
+/// PIN of [`SecurityPolicy`] therefore refuse a peer whose bond is still good
+/// for the active level, and report [`SecurityNotice::PairingRefused`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum UserConfirmationPolicy {
-    /// Accept every comparison without involving the user.
+    /// Accept a comparison without involving the user, except for a peer that
+    /// is bonded already.
     #[default]
     Accept,
     /// Reject every comparison without involving the user.
@@ -619,6 +633,8 @@ pub struct SecurityManager {
     addr: Option<BdAddr>,
     /// Prompt the policy deferred to the application, if any.
     pending: Option<PendingInteraction>,
+    /// Peer whose pairing the application accepted, until that pairing ends.
+    accepted: Option<BdAddr>,
     authentication_requested: bool,
     encryption_requested: bool,
     /// Authoritative security snapshot reported by the controller.
@@ -665,6 +681,7 @@ impl SecurityManager {
             handle: None,
             addr: None,
             pending: None,
+            accepted: None,
             authentication_requested: false,
             encryption_requested: false,
             security: SecurityState::NONE,
@@ -850,6 +867,21 @@ impl SecurityManager {
         self.find_link_key(addr).map(|index| self.link_keys[index])
     }
 
+    /// Returns whether an automatic reply refuses the pairing of `addr`,
+    /// because it would replace a bond that is still good.
+    fn refuses_pairing(&mut self, addr: BdAddr, remote_supports_ssp: bool) -> bool {
+        let level = self.link_key_level(addr);
+        let refuses = self.accepted != Some(addr)
+            && self.link_key_entry(addr).is_some_and(|entry| {
+                entry.bonded
+                    && link_key_meets_level(entry.key_type, level, Some(remote_supports_ssp))
+            });
+        if refuses {
+            self.notify(SecurityNotice::PairingRefused { addr });
+        }
+        refuses
+    }
+
     /// Returns the index of the entry for `addr`, if any.
     fn find_link_key(&self, addr: BdAddr) -> Option<usize> {
         self.link_keys.iter().position(|entry| entry.addr == addr)
@@ -919,6 +951,14 @@ impl SecurityManager {
     /// not service the manager. A full notice queue likewise drops the new
     /// notice, so drain it on every service pass.
     pub fn handle_event(&mut self, event: &Event<'_>) {
+        if let Event::LinkKeyNotification { addr, .. }
+        | Event::SimplePairingComplete { addr, .. }
+        | Event::AuthenticationComplete { addr, .. }
+        | Event::Disconnected { addr, .. } = event
+            && self.accepted == Some(*addr)
+        {
+            self.accepted = None;
+        }
         match event {
             Event::Connected { handle, addr, .. } if self.handle == Some(*handle) => {
                 // Learn the peer address early so per-peer failure backoff can
@@ -1021,9 +1061,10 @@ impl SecurityManager {
                 self.failure_recorded_for_attempt = false;
                 match self.policy.user_confirmation {
                     UserConfirmationPolicy::Accept => {
+                        let accept = !self.refuses_pairing(*addr, true);
                         self.queue(SecurityAction::ReplyUserConfirmation {
                             addr: *addr,
-                            accept: true,
+                            accept,
                         });
                     }
                     UserConfirmationPolicy::Reject => {
@@ -1043,15 +1084,20 @@ impl SecurityManager {
             }
             Event::UserPasskeyRequest { addr } => {
                 self.failure_recorded_for_attempt = false;
-                match self.policy.passkey {
-                    PasskeyPolicy::Fixed(passkey) => self.queue(SecurityAction::ReplyPasskey {
-                        addr: *addr,
-                        passkey,
-                    }),
-                    PasskeyPolicy::Reject => self.queue(SecurityAction::Reject {
-                        addr: *addr,
-                        reason: IoCapabilityNegativeReplyReason::PIN_OR_KEY_MISSING,
-                    }),
+                let policy = self.policy.passkey;
+                match policy {
+                    PasskeyPolicy::Fixed(passkey) if !self.refuses_pairing(*addr, true) => {
+                        self.queue(SecurityAction::ReplyPasskey {
+                            addr: *addr,
+                            passkey,
+                        });
+                    }
+                    PasskeyPolicy::Fixed(_) | PasskeyPolicy::Reject => {
+                        self.queue(SecurityAction::Reject {
+                            addr: *addr,
+                            reason: IoCapabilityNegativeReplyReason::PIN_OR_KEY_MISSING,
+                        });
+                    }
                     PasskeyPolicy::Deferred => {
                         self.pending = Some(PendingInteraction::Passkey { addr: *addr });
                     }
@@ -1066,10 +1112,19 @@ impl SecurityManager {
             }
             Event::PinCodeRequest { addr } => {
                 self.failure_recorded_for_attempt = false;
-                self.queue(SecurityAction::ReplyPin {
-                    addr: *addr,
-                    pin: self.policy.pin,
-                });
+                // Only a pairing without Secure Simple Pairing asks for a PIN.
+                let action = if self.refuses_pairing(*addr, false) {
+                    SecurityAction::Reject {
+                        addr: *addr,
+                        reason: IoCapabilityNegativeReplyReason::PIN_OR_KEY_MISSING,
+                    }
+                } else {
+                    SecurityAction::ReplyPin {
+                        addr: *addr,
+                        pin: self.policy.pin,
+                    }
+                };
+                self.queue(action);
                 self.notify(SecurityNotice::PinCodeRequest { addr: *addr });
             }
             Event::SimplePairingComplete {
@@ -1258,8 +1313,10 @@ impl SecurityManager {
     /// Call this from the event handler; the reply is applied by the next
     /// [`Self::service`] pass, so the manager stays the single place that
     /// answers controller prompts. This is the queued equivalent of
-    /// [`crate::Host::accept_pairing`].
+    /// [`crate::Host::accept_pairing`]. This pairing may also replace a bond of
+    /// the peer.
     pub fn accept_pairing(&mut self, addr: BdAddr) {
+        self.accepted = Some(addr);
         self.queue(SecurityAction::AcceptPairing { addr });
     }
 
@@ -2668,6 +2725,142 @@ mod tests {
             security.link_key(NEW),
             Some(StoredLinkKey::new(NEW, new_key))
         );
+    }
+
+    const GENUINE: LinkKey = LinkKey::new([0x5a; 16]);
+    const REFUSED: IoCapabilityNegativeReplyReason =
+        IoCapabilityNegativeReplyReason::PIN_OR_KEY_MISSING;
+
+    /// The prompts of a pairing, with the answers that end it.
+    const PAIRING_PROMPTS: [(Event<'static>, SecurityAction); 3] = [
+        (
+            Event::UserConfirmationRequest {
+                addr: PEER,
+                numeric_value: 123_456,
+            },
+            SecurityAction::ReplyUserConfirmation {
+                addr: PEER,
+                accept: false,
+            },
+        ),
+        (
+            Event::UserPasskeyRequest { addr: PEER },
+            SecurityAction::Reject {
+                addr: PEER,
+                reason: REFUSED,
+            },
+        ),
+        (
+            Event::PinCodeRequest { addr: PEER },
+            SecurityAction::Reject {
+                addr: PEER,
+                reason: REFUSED,
+            },
+        ),
+    ];
+
+    /// A manager that answers every prompt by itself and has a key of `PEER`.
+    fn automatic(key: StoredLinkKey) -> SecurityManager {
+        let mut security = SecurityManager::with_policy(SecurityPolicy {
+            passkey: PasskeyPolicy::Fixed(Passkey::new(42).unwrap()),
+            ..SecurityPolicy::default()
+        });
+        security.store_link_key(key).unwrap();
+        security
+    }
+
+    /// Returns which of the prompts `security` refuses, and checks the notices.
+    fn refused_prompts(security: &mut SecurityManager) -> [bool; 3] {
+        PAIRING_PROMPTS.map(|(prompt, refusal)| {
+            security.handle_event(&prompt);
+            let refused = security.pop_action() == Some(refusal);
+            let mut reported = false;
+            while let Some(notice) = security.poll_notice() {
+                reported |= notice == SecurityNotice::PairingRefused { addr: PEER };
+            }
+            assert_eq!(reported, refused, "{prompt:?}");
+            refused
+        })
+    }
+
+    #[test]
+    fn automatic_replies_do_not_replace_a_bond() {
+        for key_type in [
+            LinkKeyType::UnauthenticatedCombination,
+            LinkKeyType::AuthenticatedCombinationP256,
+        ] {
+            let bond = StoredLinkKey::with_type(PEER, GENUINE, key_type);
+            let mut security = automatic(bond);
+            assert_eq!(refused_prompts(&mut security), [true; 3], "{key_type:?}");
+            assert_eq!(security.link_key(PEER), Some(bond));
+            security.forget(PEER);
+            assert_eq!(refused_prompts(&mut security), [false; 3], "{key_type:?}");
+        }
+    }
+
+    /// The manager would not offer these keys, so the peer has to pair again.
+    #[test]
+    fn automatic_replies_replace_a_key_that_is_no_good_bond() {
+        let key_type = LinkKeyType::UnauthenticatedCombination;
+        let bond = StoredLinkKey::with_type(PEER, GENUINE, key_type);
+        let mut temporary = automatic(bond.with_bonded(false));
+        assert_eq!(refused_prompts(&mut temporary), [false; 3]);
+        let mut untyped = automatic(StoredLinkKey::new(PEER, GENUINE));
+        assert_eq!(refused_prompts(&mut untyped), [false; 3]);
+        // A PIN is as good as the key of a peer without Secure Simple Pairing.
+        let mut weak = automatic(bond).with_level(SecurityLevel::Level3);
+        assert_eq!(refused_prompts(&mut weak), [false, false, true]);
+    }
+
+    #[test]
+    fn an_accepted_pairing_may_replace_the_bond_once() {
+        let key_type = LinkKeyType::AuthenticatedCombination;
+        for end in [
+            Event::LinkKeyNotification {
+                handle: Some(handle()),
+                addr: PEER,
+                key: GENUINE,
+                key_type,
+                bonded: true,
+                security: level_two_state(),
+            },
+            Event::SimplePairingComplete {
+                handle: Some(handle()),
+                addr: PEER,
+                status: Status::AUTHENTICATION_FAILURE,
+                security: SecurityState::NONE,
+            },
+            Event::Disconnected {
+                handle: handle(),
+                addr: PEER,
+                reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+            },
+        ] {
+            let mut security = automatic(StoredLinkKey::with_type(PEER, GENUINE, key_type));
+            security.accept_pairing(PEER);
+            assert_eq!(
+                security.pop_action(),
+                Some(SecurityAction::AcceptPairing { addr: PEER })
+            );
+            // Another device that comes or goes does not take the permission away.
+            let other = ConnHandle::new(2).unwrap();
+            security.on_connected(other);
+            security.handle_event(&Event::Disconnected {
+                handle: other,
+                addr: BdAddr::new([1; 6]),
+                reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+            });
+            assert_eq!(refused_prompts(&mut security), [false; 3]);
+
+            security.handle_event(&end);
+            assert_eq!(refused_prompts(&mut security), [true; 3], "{end:?}");
+        }
+
+        let bond = StoredLinkKey::with_type(PEER, GENUINE, key_type);
+        let mut security = automatic(bond);
+        security.accept_pairing(BdAddr::new([1; 6]));
+        security.pop_action();
+        assert_eq!(refused_prompts(&mut security), [true; 3]);
     }
 
     #[test]

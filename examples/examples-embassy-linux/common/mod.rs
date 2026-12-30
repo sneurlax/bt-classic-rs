@@ -318,5 +318,8 @@ pub fn print_security_notice(notice: &SecurityNotice) {
         SecurityNotice::LinkAbandoned { handle } => {
             println!("security manager abandoned the procedure on link {handle:?}");
         }
+        SecurityNotice::PairingRefused { addr } => {
+            println!("{addr} is bonded and may not pair again; forget the bond to allow it");
+        }
     }
 }

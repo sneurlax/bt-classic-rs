@@ -541,6 +541,16 @@ requirement needs an authenticated key and the peer supports SSP, calls
 refuses with a non-retryable error are reported through
 `SecurityNotice::ActionFailed` rather than dropped silently.
 
+An automatic reply does not replace a bond. Any device can use the address of a
+bonded one, say that it has no key, and pair again, and nobody is asked before
+`UserConfirmationPolicy::Accept`, `PasskeyPolicy::Fixed`, or the configured PIN
+answers. These replies refuse a peer whose stored bond the manager would offer
+in a `Link Key Request`, and report `SecurityNotice::PairingRefused { addr }`. A
+peer that really lost its key can pair again after
+`SecurityManager::forget(addr)`, or when the application accepts that pairing
+with `SecurityManager::accept_pairing(addr)`. The deferred policies leave the
+decision to the application.
+
 On a failed authentication or pairing, `SecurityManager` moves the link to
 `SecurityStage::Failed` and applies `SecurityPolicy::authentication_failure`.
 The default `AuthenticationFailurePolicy::Notify` leaves the link up for the

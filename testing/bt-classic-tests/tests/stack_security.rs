@@ -707,6 +707,53 @@ fn security_manager_returns_a_link_key_that_meets_the_level() {
     assert_eq!(&packet[9..25], key.as_bytes());
 }
 
+/// Another device uses the address of a bonded one, says that it has no key, and
+/// pairs with Just Works.
+#[test]
+fn security_manager_keeps_the_bond_when_the_peer_pairs_again() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut stack = initialized_with(&controller, HostConfig::default(), now);
+    let handle = ConnHandle::new(16).unwrap();
+    establish_link(&mut stack, &controller, now, handle, PEER);
+
+    let key_type = LinkKeyType::AuthenticatedCombinationP256;
+    let bond = StoredLinkKey::with_type(PEER, LinkKey::new([0x5a; 16]), key_type);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    security.store_link_key(bond).unwrap();
+
+    for (forgotten, reply) in [
+        (false, op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY),
+        (true, op::USER_CONFIRMATION_REQUEST_REPLY),
+    ] {
+        if forgotten {
+            security.forget(PEER);
+        }
+        controller.io_capability_request(&mut stack, now, PEER);
+        let event = stack.poll_event().expect("IO capability request");
+        security.handle_event(&event);
+        security.service(now, &mut stack);
+        let opcode = poll_one(&mut stack).opcode();
+        assert_eq!(opcode, op::IO_CAPABILITY_REQUEST_REPLY);
+        controller.command_complete(&mut stack, now, opcode, &[Status::SUCCESS.raw()]);
+
+        // NoInputNoOutput and general bonding select Just Works.
+        controller.io_capability_response(&mut stack, now, PEER, 0x03, 0x00, 0x04);
+        controller.user_confirmation_request(&mut stack, now, PEER, 123_456);
+        let event = stack.poll_event().expect("user confirmation request");
+        security.handle_event(&event);
+        security.service(now, &mut stack);
+        let opcode = poll_one(&mut stack).opcode();
+        assert_eq!(opcode, reply, "forgotten: {forgotten}");
+        controller.command_complete(&mut stack, now, opcode, &[Status::SUCCESS.raw()]);
+
+        controller.simple_pairing_complete(&mut stack, now, Status::AUTHENTICATION_FAILURE, PEER);
+        let event = stack.poll_event().expect("pairing event");
+        security.handle_event(&event);
+        assert_eq!(security.link_key(PEER), (!forgotten).then_some(bond));
+    }
+}
+
 #[test]
 fn security_manager_authorizes_pairing() {
     let now = Instant::from_micros(0);

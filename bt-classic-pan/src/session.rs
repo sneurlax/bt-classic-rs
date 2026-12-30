@@ -335,7 +335,8 @@ impl<
     ///
     /// The frame is encoded in general form. The peer's network-type and
     /// multicast filters are applied first; a filtered frame returns
-    /// [`Error::Filtered`].
+    /// [`Error::Filtered`]. A frame that does not fit [`Self::mtu`] with its
+    /// 15-octet header returns [`Error::NoResources`].
     pub fn send(
         &mut self,
         now: Instant,
@@ -353,7 +354,7 @@ impl<
             return Err(Error::Filtered);
         }
         let cid = self.links[index].cid.ok_or(Error::UnexpectedState)?;
-        if frame.encoded_len() > BUFFER {
+        if frame.encoded_len() > BUFFER.min(usize::from(self.links[index].mtu)) {
             return Err(Error::NoResources);
         }
         let mut buffer = [0u8; BUFFER];

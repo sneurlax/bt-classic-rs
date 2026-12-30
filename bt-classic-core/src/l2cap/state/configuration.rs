@@ -668,6 +668,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
     }
 
     pub(super) fn try_open(&mut self, index: usize, effects: &mut Effects) {
+        let max_mtu = self.max_mtu();
         let Some(channel) = self.channels[index].as_ref() else {
             return;
         };
@@ -764,7 +765,9 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
                     handle,
                     cid: ChannelId::from_raw(local_cid),
                     psm,
-                    mtu,
+                    // Profiles size their packets by this value, so it must not
+                    // promise more than `send` accepts.
+                    mtu: mtu.min(max_mtu),
                     direction,
                     owner,
                 },

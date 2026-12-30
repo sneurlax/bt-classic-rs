@@ -794,6 +794,34 @@ fn basic_configure_accept_advertises_agreed_mtu() {
     );
 }
 
+/// The MTU reported for an opened channel is what `send` accepts, also when the
+/// peer can receive more.
+#[test]
+fn an_opened_channel_reports_an_mtu_this_device_can_send() {
+    let now = Instant::from_micros(0);
+    let (mut state, handle, local_cid) = basic_inbound_config_with_mtu(64);
+    let mut options = std::vec::Vec::new();
+    options.extend_from_slice(&[option::MTU, 2]);
+    options.extend_from_slice(&512u16.to_le_bytes());
+    let request = configure_request_with_flags(local_cid, 9, 0, &options);
+    state
+        .receive(handle, PbFlag::Complete, &request, now)
+        .unwrap();
+    let _ = poll_signaling(&mut state, now);
+
+    let pending = state.connections[0].as_ref().unwrap().pending.unwrap();
+    let response = configure_response(local_cid, pending.identifier, config_result::SUCCESS);
+    let effects = state
+        .receive(handle, PbFlag::Complete, &response, now)
+        .unwrap();
+    let [L2capEvent::ChannelOpened { cid, mtu, .. }] = effects.as_slice() else {
+        panic!("the channel did not open: {effects:?}");
+    };
+    assert_eq!(*mtu, 64);
+    assert_eq!(state.send(*cid, &[0; 65]), Err(Error::BufferTooSmall));
+    state.send(*cid, &[0; 64]).unwrap();
+}
+
 #[test]
 fn guaranteed_qos_is_rejected_with_a_best_effort_proposal() {
     let now = Instant::from_micros(0);

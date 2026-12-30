@@ -13,7 +13,7 @@ use bt_core::{Instant, Role, Status};
 use support::action_queue::ActionQueue;
 use support::stack::{PEER_A, PEER_B, Pair};
 
-type TestPan = Pan<2, 512, 16, 16, 8, 8>;
+type TestPan = Pan<2, 1691, 16, 16, 8, 8>;
 
 const CLIENT_MAC: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
 const SERVER_MAC: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
@@ -366,6 +366,25 @@ fn panu_discovers_nap_and_exchanges_frames() {
         }
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn a_frame_larger_than_the_channel_is_refused() {
+    let mut harness = Harness::new(sdp_services![NAP_SERVICE]);
+    harness.connect();
+
+    // The facade asks for 1691 octets, but the host carries 672.
+    assert_eq!(harness.client.mtu(harness.handle()), Some(672));
+    let largest = [0x5a; 672 - 15];
+    harness.client_send(NET_PROTOCOL_IPV4, &largest).unwrap();
+    assert!(matches!(
+        Harness::last_frame(&harness.server_events),
+        Some(AppEvent::Frame { payload, .. }) if *payload == largest
+    ));
+    assert_eq!(
+        harness.client_send(NET_PROTOCOL_IPV4, &[0x5a; 672 - 14]),
+        Err(bt_classic_pan::Error::NoResources)
+    );
 }
 
 #[test]

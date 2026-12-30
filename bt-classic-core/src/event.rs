@@ -265,7 +265,8 @@ pub enum Event<'a> {
         cid: ChannelId,
         /// Channel PSM.
         psm: u16,
-        /// Peer receive MTU.
+        /// Largest SDU the channel carries to the peer: the peer's receive MTU,
+        /// bounded by the host's own `L2CAP_MTU`.
         mtu: u16,
         /// Whether the local stack opened the channel or accepted it from the
         /// peer.

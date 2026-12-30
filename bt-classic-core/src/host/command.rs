@@ -286,7 +286,10 @@ impl<
                     self.push_event(EventMeta::ConnectionFailed { addr, status });
                 }
             }
-            CommandContext::GapReject(_) => {}
+            CommandContext::GapReject(addr, expected) => {
+                let _ = self.gap.take_rejected_incoming_exact(addr, expected);
+            }
+            CommandContext::GapRejectRaw(_) => {}
             CommandContext::GapDisconnect(handle) => {
                 if let Some(connection) = self.gap.connection_mut(handle) {
                     connection.disconnecting = false;
@@ -622,7 +625,10 @@ impl<
                     self.push_event(EventMeta::ConnectionFailed { addr, status });
                 }
             }
-            CommandContext::GapReject(_) => {}
+            CommandContext::GapReject(addr, expected) => {
+                let _ = self.gap.take_rejected_incoming_exact(addr, expected);
+            }
+            CommandContext::GapRejectRaw(_) => {}
             CommandContext::GapDisconnect(handle) => {
                 // A link the controller already dropped can surface as a failed
                 // `Disconnect` instead of `Disconnection Complete`. Other
@@ -880,7 +886,8 @@ pub(super) enum CommandContext {
     GapConnect(BdAddr),
     GapConnectCancel(BdAddr),
     GapAccept(BdAddr),
-    GapReject(BdAddr),
+    GapReject(BdAddr, Status),
+    GapRejectRaw(BdAddr),
     GapDisconnect(ConnHandle),
     GapDisconnectRaw(ConnHandle),
     GapLinkInfo {

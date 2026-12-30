@@ -176,6 +176,10 @@ Completion:
   `ConnectionFailed` for the side that lost (including `Command Status`
   errors), and `Role Discovery` verifies the controller's role when the link
   comes up.
+- The controller also completes a request the host rejected, with the reason of
+  the rejection (or `Connection Accept Timeout Exceeded` if the controller's
+  accept timer fired first). The host skips that completion, so its own page to
+  the same peer goes on. The two procedures need room for one link only.
 - An unmatched successful completion is not tracked and emits no `Connected`
   event; the host queues a `Disconnect` for the unexpected link. An inbound
   request the application has not accepted counts as unmatched.

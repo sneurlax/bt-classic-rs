@@ -595,9 +595,17 @@ impl<
     pub fn handle_core_event(&mut self, now: Instant, event: &Event<'_>) -> Result<(), Error> {
         if let Some(link) = event.link() {
             match link {
-                LinkEvent::Connected { handle, .. } => self.handle = Some(handle),
-                LinkEvent::Disconnected { .. } => self.handle = None,
-                LinkEvent::SecurityRequired { .. } | LinkEvent::SecurityState { .. } => {}
+                // Like the AVRCP session, cover art follows one link and
+                // ignores the others.
+                LinkEvent::Connected { handle, .. } => {
+                    self.handle.get_or_insert(handle);
+                }
+                LinkEvent::Disconnected { handle, .. } if self.handle == Some(handle) => {
+                    self.handle = None;
+                }
+                LinkEvent::Disconnected { .. }
+                | LinkEvent::SecurityRequired { .. }
+                | LinkEvent::SecurityState { .. } => {}
             }
         }
         self.transport.handle_core_event(now, event)

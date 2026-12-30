@@ -18,11 +18,13 @@ use bt_classic_hid::{
     HidHostConfig, INTERRUPT_PSM as HID_INTERRUPT_PSM,
 };
 use bt_classic_hsp::{DefaultHspHeadset, HspConfig, HspFacade};
+use bt_classic_map::{DefaultMapClient, DefaultMapNotificationClient, MapConfig};
 use bt_classic_obex::{BipClientConfig, DefaultBipClient};
+use bt_classic_pbap::{DefaultPbapClient, PbapConfig};
 use bt_classic_rfcomm::{DefaultRfcommSession, RfcommConfig};
 use bt_classic_spp::{DefaultSpp, SppConfig};
 use bt_classic_tests::support::pcm as shared_pcm;
-use bt_core::{ConnHandle, Instant};
+use bt_core::{BdAddr, ConnHandle, Instant, Role, Status};
 use support::{fake_controller::FakeController, stack::initialized};
 
 const MTU: u16 = 672;
@@ -432,4 +434,88 @@ fn every_facade_ignores_channels_it_does_not_own() {
             }
         }
     }
+}
+
+/// An OBEX client follows the link it was asked to connect on. The first link
+/// of the host and a later one both leave while its session is open.
+#[test]
+fn obex_clients_outlive_the_other_links() {
+    let now = Instant::from_micros(0);
+    let cid = ChannelId::new(0x0050).unwrap();
+    let handle = |raw: u16| ConnHandle::new(raw).unwrap();
+    let up = |raw: u16| Event::Connected {
+        handle: handle(raw),
+        addr: BdAddr::new([raw as u8; 6]),
+        role: Role::Central,
+        encryption: Default::default(),
+    };
+    let down = |raw: u16| Event::Disconnected {
+        handle: handle(raw),
+        addr: BdAddr::new([raw as u8; 6]),
+        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+    };
+    // `CONNECT` answered with success, version 1.0 and 512 octet packets.
+    let accepted = [0xa0, 0, 12, 0x10, 0, 0x02, 0x00, 0xcb, 0, 0, 0, 1];
+
+    macro_rules! check {
+        ($client:expr) => {{
+            let mut client = $client;
+            for link in [1, 2, 3] {
+                client.handle_core_event(now, &up(link)).unwrap();
+            }
+            client
+                .connect_direct(now, handle(2), bt_classic_obex::PSM)
+                .unwrap();
+            while client.poll_action().is_some() {}
+            let opened = Event::L2capChannelOpened {
+                handle: handle(2),
+                cid,
+                psm: bt_classic_obex::PSM,
+                mtu: MTU,
+                direction: ChannelDirection::Outbound,
+            };
+            client.handle_core_event(now, &opened).unwrap();
+            while client.poll_action().is_some() {}
+            let answer = Event::L2capData {
+                handle: handle(2),
+                cid,
+                data: &accepted,
+            };
+            client.handle_core_event(now, &answer).unwrap();
+            while client.poll_event().is_some() {}
+            assert!(client.is_connected());
+
+            for other in [1, 3] {
+                client.handle_core_event(now, &down(other)).unwrap();
+                assert!(client.is_connected(), "ended by link {other}");
+                assert!(client.poll_event().is_none(), "link {other} was reported");
+            }
+            client.handle_core_event(now, &down(2)).unwrap();
+            assert!(!client.is_connected());
+        }};
+    }
+
+    check!(
+        DefaultPbapClient::new(PbapConfig {
+            security: None,
+            ..PbapConfig::DEFAULT
+        })
+        .unwrap()
+    );
+    let map = MapConfig {
+        security: None,
+        ..MapConfig::DEFAULT
+    };
+    check!(DefaultMapClient::new(map).unwrap());
+    check!(DefaultMapNotificationClient::new(map).unwrap());
+    check!(
+        DefaultBipClient::new(BipClientConfig {
+            obex: bt_classic_obex::ObexL2capConfig {
+                security: None,
+                ..bt_classic_obex::ObexL2capConfig::DEFAULT
+            },
+            ..BipClientConfig::default()
+        })
+        .unwrap()
+    );
 }

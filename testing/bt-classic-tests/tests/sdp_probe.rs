@@ -11,12 +11,12 @@ mod support;
 use std::collections::VecDeque;
 
 use bt_classic_core::{
-    AttributeList, AttributeRange, HostConfig, OwnerId, PendingActions, SdpConfig, ServiceRecord,
-    ServiceSet, drive_for, sdp::DiscoveryError, sdp::RecordView, sdp::SdpProbe,
+    AttributeList, AttributeRange, HostConfig, OwnerId, PendingActions, Psm, PsmPolicy, SdpConfig,
+    ServiceRecord, ServiceSet, drive_for, sdp::DiscoveryError, sdp::RecordView, sdp::SdpProbe,
     sdp::SdpProbeDescriptor, sdp::SdpProbeOutcome, sdp_services_from_records,
 };
 use bt_classic_spp::ServerChannel;
-use bt_core::{ConnHandle, Duration, PbFlag, well_known};
+use bt_core::{ConnHandle, Duration, Error, PbFlag, well_known};
 use support::stack::Pair;
 
 static RECORD: ServiceRecord = bt_classic_spp::spp_record!(5);
@@ -236,10 +236,18 @@ fn step(
     !air.is_empty()
 }
 
+/// Starts and stops a probe four times, at any four points of the first packets.
+/// A probe that was stopped has to leave the SDP client free, and the next search
+/// has to work.
 #[test]
-fn a_probe_can_restart_at_any_point_of_a_discovery() {
-    let mut restarts = 0;
-    for (packets, pause) in (0..12).flat_map(|packets| (0..6).map(move |pause| (packets, pause))) {
+fn a_probe_can_stop_and_restart_at_any_point_of_a_discovery() {
+    const PACKETS: usize = 12;
+    let points = (0..PACKETS).flat_map(|a| {
+        (a..PACKETS).flat_map(move |b| {
+            (b..PACKETS).flat_map(move |c| (c..PACKETS).map(move |d| [a, b, c, d]))
+        })
+    });
+    for (points, stop) in points.flat_map(|points| [(points, false), (points, true)]) {
         let mut pair = server_pair();
         let handle = pair.handle;
         let mut air = VecDeque::new();
@@ -247,29 +255,73 @@ fn a_probe_can_restart_at_any_point_of_a_discovery() {
         let mut pending = PendingActions::new();
         let mut result = None;
 
-        probe.start(handle).unwrap();
-        for _ in 0..packets {
+        for packet in 0..PACKETS {
+            for _ in points.iter().filter(|point| **point == packet) {
+                if probe.is_active() {
+                    probe.abort(handle);
+                } else {
+                    result = None;
+                    probe.start(handle).unwrap();
+                }
+            }
             step(&mut pair, &mut air, &mut probe, &mut pending, &mut result);
         }
-        if !probe.is_active() {
-            continue;
+        if stop {
+            probe.abort(handle);
+            while step(&mut pair, &mut air, &mut probe, &mut pending, &mut result) {}
+            assert_eq!(pair.a.sdp_owner(handle), None, "stopped after {points:?}");
         }
-        probe.abort(handle);
-        for _ in 0..pause {
-            step(&mut pair, &mut air, &mut probe, &mut pending, &mut result);
+        if stop || !probe.is_active() {
+            result = None;
+            probe.start(handle).unwrap();
         }
-        probe.start(handle).unwrap();
         while step(&mut pair, &mut air, &mut probe, &mut pending, &mut result) {}
 
         assert_eq!(
             result.map(|result| result.map(|info| info.channel.get())),
             Some(Ok(5)),
-            "restarted {pause} passes after a stop at packet {packets}"
+            "{points:?}, stopped: {stop}"
         );
-        assert_eq!(pair.a.sdp_owner(handle), None);
-        restarts += 1;
+        assert_eq!(
+            pair.a.sdp_owner(handle),
+            None,
+            "{points:?}, stopped: {stop}"
+        );
     }
-    assert!(restarts > 24, "the discovery ended too early to be stopped");
+}
+
+/// The channel table is full, so the first search gets no channel and no event
+/// that says so. The next one works once there is room again.
+#[test]
+fn a_probe_can_restart_after_its_connect_failed() {
+    let mut pair = server_pair();
+    let (handle, now) = (pair.handle, pair.now);
+    let psm = Psm::new(0x1001).unwrap();
+    pair.b.register_psm(psm, PsmPolicy::accepting(672)).unwrap();
+    let mut channels = Vec::new();
+    while let Ok(cid) = pair.a.l2cap_connect(now, handle, psm) {
+        channels.push(cid);
+        pair.pump();
+    }
+
+    let mut air = VecDeque::new();
+    let mut probe = SdpProbe::new(DESCRIPTOR);
+    let mut pending = PendingActions::new();
+    probe.start(handle).unwrap();
+    assert_eq!(
+        drive_for(&mut probe, OwnerId::new(1), &mut pair.a, now, &mut pending),
+        Err(Error::NoResources)
+    );
+    probe.abort(handle);
+    for cid in channels {
+        pair.a.l2cap_disconnect(cid).unwrap();
+        pair.pump();
+    }
+
+    let mut result = None;
+    probe.start(handle).unwrap();
+    while step(&mut pair, &mut air, &mut probe, &mut pending, &mut result) {}
+    assert!(matches!(result, Some(Ok(info)) if info.channel.get() == 5));
 }
 
 #[test]

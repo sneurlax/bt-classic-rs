@@ -80,7 +80,8 @@ pub struct Discovery<T: Copy> {
     phase: Phase,
     handle: Option<ConnHandle>,
     cid: Option<ChannelId>,
-    /// The connection on which the channel of an aborted discovery is opening.
+    /// The connection on which the channel of an aborted discovery may still
+    /// open.
     abandoned: Option<ConnHandle>,
     /// The channel an earlier discovery asked to close.
     closing: Option<(ConnHandle, ChannelId)>,
@@ -187,10 +188,11 @@ impl<T: Copy> Discovery<T> {
         // An earlier channel still has to be closed.
         self.pending
             .retain(|action| matches!(action, DiscoveryAction::Disconnect(_)));
-        if self.abandoned == Some(handle) {
-            self.abandoned = None;
-            return Ok(());
-        }
+        // This discovery uses the channel of an aborted one if that still opens.
+        // It asks for a channel in any case, because the earlier request may have
+        // failed without an event. The link has one SDP client, so the request
+        // waits as long as the other channel is there, and the disconnect at the
+        // end takes it back.
         self.pending
             .push_back(DiscoveryAction::Connect(handle))
             .map_err(|_| DiscoveryError::NoResources)
@@ -234,8 +236,11 @@ impl<T: Copy> Discovery<T> {
         } else if matches!(self.pending.back(), Some(DiscoveryAction::Connect(_))) {
             // Nobody has applied the connect yet.
             self.pending.pop_back();
-        } else {
-            self.abandoned = Some(handle);
+        } else if let Some(other) = self.abandoned.replace(handle)
+            && other != handle
+        {
+            // Only one can be remembered, so the other one closes now.
+            let _ = self.pending.push_back(DiscoveryAction::Disconnect(other));
         }
     }
 
@@ -272,12 +277,14 @@ impl<T: Copy> Discovery<T> {
         if psm != SDP_PSM || direction != ChannelDirection::Outbound {
             return;
         }
+        let wanted = self.is_active() && self.handle == Some(handle);
         if self.abandoned == Some(handle) {
             self.abandoned = None;
-            self.close(handle, cid);
-            return;
+            if !wanted {
+                self.close(handle, cid);
+            }
         }
-        if !self.is_active() || self.handle != Some(handle) {
+        if !wanted {
             return;
         }
         self.cid = Some(cid);
@@ -307,13 +314,13 @@ impl<T: Copy> Discovery<T> {
         if psm != SDP_PSM || direction != ChannelDirection::Outbound {
             return Ok(());
         }
-        if self.abandoned == Some(handle) {
-            self.abandoned = None;
-            return Ok(());
-        }
         if self.closing == Some((handle, cid)) {
             self.closing = None;
             return Ok(());
+        }
+        let abandoned = self.abandoned == Some(handle);
+        if abandoned {
+            self.abandoned = None;
         }
         if self.phase == Phase::Connecting {
             if self.handle != Some(handle) {
@@ -323,6 +330,10 @@ impl<T: Copy> Discovery<T> {
             self.handle = None;
             self.cid = None;
             self.clear_pending_work();
+            if abandoned {
+                // The request of this discovery may still wait.
+                let _ = self.pending.push_back(DiscoveryAction::Disconnect(handle));
+            }
             return Err(DiscoveryError::NotFound);
         }
         if self.cid != Some(cid) || self.handle != Some(handle) {
@@ -333,6 +344,8 @@ impl<T: Copy> Discovery<T> {
         if self.is_active() {
             self.phase = Phase::Idle;
             self.clear_pending_work();
+            // As above, if the channel came from an aborted discovery.
+            let _ = self.pending.push_back(DiscoveryAction::Disconnect(handle));
             return Err(DiscoveryError::NotFound);
         }
         Ok(())
@@ -629,12 +642,63 @@ mod tests {
         let _ = discovery.pop_action();
         discovery.abort(handle);
         discovery.start(handle).unwrap();
-        assert_eq!(discovery.pop_action(), None);
+        // The earlier channel may never open, so this one is always asked for.
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Connect(handle))
+        );
 
         discovery.on_channel_opened(handle, cid(), SDP_PSM, ChannelDirection::Outbound);
         assert_eq!(
             discovery.pop_action(),
             Some(DiscoveryAction::Search(handle))
+        );
+    }
+
+    /// The restarted discovery shares the fate of the channel it waits for, and
+    /// takes back its own request.
+    #[test]
+    fn a_restart_fails_with_the_abandoned_channel() {
+        let handle = handle();
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        discovery.start(handle).unwrap();
+        let _ = discovery.pop_action();
+        discovery.abort(handle);
+        discovery.start(handle).unwrap();
+        let _ = discovery.pop_action();
+
+        assert_eq!(
+            discovery.on_channel_closed(handle, cid(), SDP_PSM, ChannelDirection::Outbound),
+            Err(DiscoveryError::NotFound)
+        );
+        assert!(!discovery.is_active());
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(handle))
+        );
+        assert_eq!(discovery.pop_action(), None);
+    }
+
+    #[test]
+    fn aborts_on_two_connections_close_both_channels() {
+        let (first, second) = (handle(), ConnHandle::new(0x0002).unwrap());
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        for handle in [first, second] {
+            discovery.start(handle).unwrap();
+            assert_eq!(
+                discovery.pop_action(),
+                Some(DiscoveryAction::Connect(handle))
+            );
+            discovery.abort(handle);
+        }
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(first))
+        );
+        discovery.on_channel_opened(second, cid(), SDP_PSM, ChannelDirection::Outbound);
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(second))
         );
     }
 

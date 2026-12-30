@@ -295,7 +295,8 @@ Each SDP client (and its outbound SDP L2CAP channel) is stamped with the
 `PendingSdp`. Every SDP client event and the SDP channel's L2CAP events carry
 that owner in `RoutedEvent`, so `dispatch` and `ComposedStack` deliver them
 only to the owning facade. Search, continue, disconnect, and raw requests on a
-transaction owned by another facade fail with `Error::NotOwner`.
+transaction owned by another facade fail with `Error::NotOwner`. `PendingSdp`
+takes that error of a disconnect for a client that is already gone.
 
 The core still allows one SDP client per link. When two profiles start
 discovery on the same link, the first connect wins and the second returns

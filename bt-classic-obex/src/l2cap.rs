@@ -520,7 +520,13 @@ impl<
                     direction,
                 } => self.on_channel_opened(core, handle, cid, psm, mtu, direction),
                 L2capEvent::Data { cid, data, .. } => self.on_data(core, cid, data),
-                L2capEvent::Closed { cid, reason, .. } => self.on_channel_closed(core, cid, reason),
+                L2capEvent::Closed {
+                    handle,
+                    cid,
+                    psm,
+                    direction,
+                    reason,
+                } => self.on_channel_closed(core, handle, cid, psm, direction, reason),
                 L2capEvent::TxReady { .. } => Ok(()),
             };
         }
@@ -704,8 +710,8 @@ impl<
             return Ok(());
         }
         // The other bearer may carry the shared session over another link.
-        if self.cid.is_some() {
-            core.disconnected(self.now, DisconnectReason::from(reason));
+        if self.cid.is_some() || self.is_opening() || self.connect_requested {
+            core.disconnected_with_link(self.now, u32::from(handle.raw()), reason.into());
             core.set_bearer_max_packet(0);
         }
         self.reset_link();
@@ -728,10 +734,10 @@ impl<
             return Ok(());
         };
         if self.role == ObexRole::Client && self.connect_requested {
-            self.connect_requested = false;
             if let Some(psm) = self.connect_psm {
                 self.begin_connect(handle, psm)
             } else {
+                self.connect_requested = false;
                 Ok(())
             }
         } else if self.role == ObexRole::Server && self.listening {
@@ -809,6 +815,9 @@ impl<
         if self.role == ObexRole::Server && direction != ChannelDirection::Inbound {
             return Ok(());
         }
+        if self.role == ObexRole::Client && direction != ChannelDirection::Outbound {
+            return Ok(());
+        }
         self.handle = Some(handle);
         self.cid = Some(cid);
         self.mtu = mtu;
@@ -835,13 +844,20 @@ impl<
     fn on_channel_closed(
         &mut self,
         core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>,
+        handle: ConnHandle,
         cid: ChannelId,
+        psm: u16,
+        direction: ChannelDirection,
         reason: Status,
     ) -> Result<(), Error> {
-        if self.cid != Some(cid) {
+        let refused = self.is_opening()
+            && direction == ChannelDirection::Outbound
+            && self.handle == Some(handle)
+            && self.connect_psm == Some(psm);
+        if self.cid != Some(cid) && !refused {
             return Ok(());
         }
-        core.disconnected(self.now, DisconnectReason::from(reason));
+        core.disconnected_with_link(self.now, u32::from(handle.raw()), reason.into());
         self.cid = None;
         self.mtu = 0;
         core.set_bearer_max_packet(0);
@@ -853,14 +869,21 @@ impl<
         Ok(())
     }
 
+    /// Returns whether a client's channel request has no answer yet.
+    fn is_opening(&self) -> bool {
+        self.role == ObexRole::Client && self.cid.is_none() && self.state == ObexState::Connecting
+    }
+
     fn begin_connect(&mut self, handle: ConnHandle, psm: u16) -> Result<(), Error> {
-        self.connect_psm = Some(psm);
-        self.state = ObexState::Connecting;
         self.push_action(QueuedAction::Connect {
             handle,
             psm,
             params: self.config.params,
-        })
+        })?;
+        self.connect_requested = false;
+        self.connect_psm = Some(psm);
+        self.state = ObexState::Connecting;
+        Ok(())
     }
 
     fn sync_state(&mut self, core: &ObexSession<PACKET, BODY, EVENTS, OUT>) {

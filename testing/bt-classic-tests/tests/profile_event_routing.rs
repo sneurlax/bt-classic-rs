@@ -442,88 +442,209 @@ fn every_facade_ignores_channels_it_does_not_own() {
     }
 }
 
+/// Runs the block with a fresh client of every OBEX profile that can use RFCOMM.
+macro_rules! for_each_rfcomm_obex_client {
+    (|$client:ident| $body:block) => {{
+        let map = MapConfig {
+            security: None,
+            ..MapConfig::DEFAULT
+        };
+        {
+            let config = PbapConfig {
+                security: None,
+                ..PbapConfig::DEFAULT
+            };
+            let mut $client = DefaultPbapClient::new(config).unwrap();
+            $body
+        }
+        {
+            let mut $client = DefaultMapClient::new(map).unwrap();
+            $body
+        }
+        {
+            let mut $client = DefaultMapNotificationClient::new(map).unwrap();
+            $body
+        }
+    }};
+}
+
+/// Runs the block with a fresh client of every OBEX profile.
+macro_rules! for_each_obex_client {
+    (|$client:ident| $body:block) => {{
+        for_each_rfcomm_obex_client!(|$client| $body);
+        {
+            let config = BipClientConfig {
+                obex: bt_classic_obex::ObexL2capConfig {
+                    security: None,
+                    ..bt_classic_obex::ObexL2capConfig::DEFAULT
+                },
+                ..BipClientConfig::default()
+            };
+            let mut $client = DefaultBipClient::new(config).unwrap();
+            $body
+        }
+    }};
+}
+
+fn link_up(raw: u16) -> Event<'static> {
+    Event::Connected {
+        handle: ConnHandle::new(raw).unwrap(),
+        addr: BdAddr::new([raw as u8; 6]),
+        role: Role::Central,
+        encryption: Default::default(),
+    }
+}
+
+fn link_down(raw: u16) -> Event<'static> {
+    Event::Disconnected {
+        handle: ConnHandle::new(raw).unwrap(),
+        addr: BdAddr::new([raw as u8; 6]),
+        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+    }
+}
+
+/// The client's channel on link 2.
+fn obex_channel_opened() -> Event<'static> {
+    Event::L2capChannelOpened {
+        handle: ConnHandle::new(2).unwrap(),
+        cid: ChannelId::new(0x0050).unwrap(),
+        psm: bt_classic_obex::PSM,
+        mtu: MTU,
+        direction: ChannelDirection::Outbound,
+    }
+}
+
+fn obex_channel_closed() -> Event<'static> {
+    Event::L2capChannelClosed {
+        handle: ConnHandle::new(2).unwrap(),
+        cid: ChannelId::new(0x0050).unwrap(),
+        psm: bt_classic_obex::PSM,
+        direction: ChannelDirection::Outbound,
+        reason: Status::SUCCESS,
+    }
+}
+
+/// `CONNECT` answered with success, version 1.0 and 512 octet packets.
+fn obex_accepted() -> Event<'static> {
+    Event::L2capData {
+        handle: ConnHandle::new(2).unwrap(),
+        cid: ChannelId::new(0x0050).unwrap(),
+        data: &[0xa0, 0, 12, 0x10, 0, 0x02, 0x00, 0xcb, 0, 0, 0, 1],
+    }
+}
+
 /// An OBEX client follows the link it was asked to connect on. The first link
 /// of the host and a later one both leave while its session is open.
 #[test]
 fn obex_clients_outlive_the_other_links() {
     let now = Instant::from_micros(0);
-    let cid = ChannelId::new(0x0050).unwrap();
-    let handle = |raw: u16| ConnHandle::new(raw).unwrap();
-    let up = |raw: u16| Event::Connected {
-        handle: handle(raw),
-        addr: BdAddr::new([raw as u8; 6]),
-        role: Role::Central,
-        encryption: Default::default(),
-    };
-    let down = |raw: u16| Event::Disconnected {
-        handle: handle(raw),
-        addr: BdAddr::new([raw as u8; 6]),
-        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
-    };
-    // `CONNECT` answered with success, version 1.0 and 512 octet packets.
-    let accepted = [0xa0, 0, 12, 0x10, 0, 0x02, 0x00, 0xcb, 0, 0, 0, 1];
+    for_each_obex_client!(|client| {
+        for link in [1, 2, 3] {
+            client.handle_core_event(now, &link_up(link)).unwrap();
+        }
+        client
+            .connect_direct(now, ConnHandle::new(2).unwrap(), bt_classic_obex::PSM)
+            .unwrap();
+        for event in [obex_channel_opened(), obex_accepted()] {
+            while client.poll_action().is_some() {}
+            client.handle_core_event(now, &event).unwrap();
+        }
+        while client.poll_event().is_some() {}
+        assert!(client.is_connected());
 
-    macro_rules! check {
-        ($client:expr) => {{
-            let mut client = $client;
-            for link in [1, 2, 3] {
-                client.handle_core_event(now, &up(link)).unwrap();
-            }
+        for other in [1, 3] {
+            client.handle_core_event(now, &link_down(other)).unwrap();
+            assert!(client.is_connected(), "ended by link {other}");
+            assert!(client.poll_event().is_none(), "link {other} was reported");
+        }
+        client.handle_core_event(now, &link_down(2)).unwrap();
+        assert!(!client.is_connected());
+    });
+}
+
+/// Whatever ends a connection the application asked for, the client says so
+/// once and can connect again.
+#[test]
+fn obex_clients_report_every_end_of_a_connection() {
+    let now = Instant::from_micros(0);
+    let handle = ConnHandle::new(2).unwrap();
+    let endings: [&[Event<'static>]; 5] = [
+        // The peer has no server on the PSM.
+        &[obex_channel_closed()],
+        &[link_down(2)],
+        // The peer closes the channel instead of answering `CONNECT`.
+        &[obex_channel_opened(), obex_channel_closed()],
+        &[obex_channel_opened(), link_down(2)],
+        &[obex_channel_opened(), obex_accepted(), link_down(2)],
+    ];
+    for ending in endings {
+        for_each_obex_client!(|client| {
+            client.handle_core_event(now, &link_up(2)).unwrap();
             client
-                .connect_direct(now, handle(2), bt_classic_obex::PSM)
+                .connect_direct(now, handle, bt_classic_obex::PSM)
                 .unwrap();
-            while client.poll_action().is_some() {}
-            let opened = Event::L2capChannelOpened {
-                handle: handle(2),
-                cid,
-                psm: bt_classic_obex::PSM,
-                mtu: MTU,
-                direction: ChannelDirection::Outbound,
-            };
-            client.handle_core_event(now, &opened).unwrap();
-            while client.poll_action().is_some() {}
-            let answer = Event::L2capData {
-                handle: handle(2),
-                cid,
-                data: &accepted,
-            };
-            client.handle_core_event(now, &answer).unwrap();
-            while client.poll_event().is_some() {}
-            assert!(client.is_connected());
-
-            for other in [1, 3] {
-                client.handle_core_event(now, &down(other)).unwrap();
-                assert!(client.is_connected(), "ended by link {other}");
-                assert!(client.poll_event().is_none(), "link {other} was reported");
+            for event in ending {
+                while client.poll_action().is_some() {}
+                client.handle_core_event(now, event).unwrap();
             }
-            client.handle_core_event(now, &down(2)).unwrap();
-            assert!(!client.is_connected());
-        }};
-    }
+            let mut reports = 0;
+            while let Some(event) = client.poll_event() {
+                reports += usize::from(format!("{event:?}").starts_with("Disconnected"));
+            }
+            assert_eq!(reports, 1, "{ending:?}");
 
-    check!(
-        DefaultPbapClient::new(PbapConfig {
-            security: None,
-            ..PbapConfig::DEFAULT
-        })
-        .unwrap()
-    );
-    let map = MapConfig {
-        security: None,
-        ..MapConfig::DEFAULT
+            client.handle_core_event(now, &link_up(2)).unwrap();
+            client
+                .connect_direct(now, handle, bt_classic_obex::PSM)
+                .unwrap();
+            assert!(client.poll_action().is_some());
+        });
+    }
+}
+
+/// The same over RFCOMM, where the peer can also close the whole multiplexer.
+#[test]
+fn obex_clients_report_every_end_of_an_rfcomm_connection() {
+    let now = Instant::from_micros(0);
+    let handle = ConnHandle::new(2).unwrap();
+    let channel = ServerChannel::new(5).unwrap();
+    let opened = RfcommEvent::ChannelOpened { handle, dlci: 10 };
+    let closed = |dlci| RfcommEvent::Closed {
+        handle,
+        dlci,
+        reason: Status::SUCCESS,
     };
-    check!(DefaultMapClient::new(map).unwrap());
-    check!(DefaultMapNotificationClient::new(map).unwrap());
-    check!(
-        DefaultBipClient::new(BipClientConfig {
-            obex: bt_classic_obex::ObexL2capConfig {
-                security: None,
-                ..bt_classic_obex::ObexL2capConfig::DEFAULT
-            },
-            ..BipClientConfig::default()
-        })
-        .unwrap()
-    );
+    let endings: [&[RfcommEvent<'static>]; 4] = [
+        &[closed(10)],
+        &[closed(0)],
+        &[opened, closed(10)],
+        // The link goes down while the channel opens.
+        &[],
+    ];
+    for ending in endings {
+        for_each_rfcomm_obex_client!(|client| {
+            client.handle_core_event(now, &link_up(2)).unwrap();
+            client.connect_channel(now, handle, channel).unwrap();
+            for event in ending {
+                while client.poll_action().is_some() {
+                    client.send_complete(Ok(()));
+                }
+                client.handle_rfcomm_event(now, event).unwrap();
+            }
+            if ending.is_empty() {
+                client.handle_core_event(now, &link_down(2)).unwrap();
+            }
+            let mut reports = 0;
+            while let Some(event) = client.poll_event() {
+                reports += usize::from(format!("{event:?}").starts_with("Disconnected"));
+            }
+            assert_eq!(reports, 1, "{ending:?}");
+
+            client.handle_core_event(now, &link_up(2)).unwrap();
+            client.connect_channel(now, handle, channel).unwrap();
+            assert!(client.poll_action().is_some());
+        });
+    }
 }
 
 /// Cover art comes from the device that plays the music. The host has links to
@@ -548,15 +669,6 @@ fn cover_art_uses_the_link_it_is_given() {
         cover.poll_action(),
         Some(L2capAction::Connect { handle, psm: 0x1001, .. }) if handle == player
     ));
-}
-
-fn link_up(raw: u16) -> Event<'static> {
-    Event::Connected {
-        handle: ConnHandle::new(raw).unwrap(),
-        addr: BdAddr::new([raw as u8; 6]),
-        role: Role::Central,
-        encryption: EncryptionEnabled::Off,
-    }
 }
 
 fn link_secured(raw: u16) -> Event<'static> {
@@ -734,4 +846,131 @@ fn an_obex_server_made_on_an_open_link_sees_its_security() {
             assert_eq!(accepted, secure, "over RFCOMM: {over_rfcomm}");
         }
     }
+}
+
+/// An OBEX client does not ask for link security until the application starts
+/// a connection, so polling events after `Connected` cannot drain that request
+/// before `connect_direct` or `connect_channel` runs.
+#[test]
+fn obex_clients_ask_for_security_when_connecting_after_draining_link_events() {
+    let now = Instant::from_micros(0);
+    let link = ConnHandle::new(2).unwrap();
+    let psm = bt_classic_obex::PSM;
+    let channel = ServerChannel::new(5).unwrap();
+
+    macro_rules! check_client {
+        ($client:expr, $rfcomm:expr, $check_state:expr) => {{
+            let mut client = $client;
+            client.handle_core_event(now, &link_up(2)).unwrap();
+            assert!(
+                client.poll_event().is_none(),
+                "idle client must not emit SecurityRequired before connect"
+            );
+            if $rfcomm {
+                client.connect_channel(now, link, channel).unwrap();
+            } else {
+                client.connect_direct(now, link, psm).unwrap();
+            }
+            $check_state(&client, "WaitingForSecurity");
+            assert!(client.poll_action().is_none());
+            let mut asked = 0;
+            while let Some(event) = client.poll_event() {
+                asked += usize::from(format!("{event:?}").starts_with("SecurityRequired"));
+            }
+            assert_eq!(asked, 1);
+
+            client.handle_core_event(now, &link_secured(2)).unwrap();
+            $check_state(&client, "Connecting");
+            assert!(client.poll_action().is_some());
+        }};
+    }
+
+    for over_rfcomm in [false, true] {
+        check_client!(
+            DefaultPbapClient::new(PbapConfig::DEFAULT).unwrap(),
+            over_rfcomm,
+            |client: &DefaultPbapClient, expected: &str| {
+                assert_eq!(format!("{:?}", client.state()), expected);
+            }
+        );
+        check_client!(
+            DefaultMapClient::new(MapConfig::DEFAULT).unwrap(),
+            over_rfcomm,
+            |client: &DefaultMapClient, expected: &str| {
+                assert_eq!(format!("{:?}", client.state()), expected);
+            }
+        );
+        check_client!(
+            DefaultMapNotificationClient::new(MapConfig::DEFAULT).unwrap(),
+            over_rfcomm,
+            |_: &DefaultMapNotificationClient, _: &str| {}
+        );
+    }
+
+    let bip_config = BipClientConfig {
+        obex: bt_classic_obex::ObexL2capConfig {
+            security: PbapConfig::DEFAULT.security,
+            ..bt_classic_obex::ObexL2capConfig::DEFAULT
+        },
+        ..BipClientConfig::default()
+    };
+    let mut bip = DefaultBipClient::new(bip_config).unwrap();
+    bip.handle_core_event(now, &link_up(2)).unwrap();
+    assert!(bip.poll_event().is_none());
+    bip.connect_direct(now, link, psm).unwrap();
+    assert_eq!(format!("{:?}", bip.state()), "WaitingForSecurity");
+    assert!(bip.poll_action().is_none());
+    let mut asked = 0;
+    while let Some(event) = bip.poll_event() {
+        asked += usize::from(format!("{event:?}").starts_with("SecurityRequired"));
+    }
+    assert_eq!(asked, 1);
+    bip.handle_core_event(now, &link_secured(2)).unwrap();
+    assert_eq!(format!("{:?}", bip.state()), "Connecting");
+    assert!(bip.poll_action().is_some());
+}
+
+/// While a client is already opening its channel, a broadcast `SecurityRequired`
+/// on the same link and PSM (for example from an inbound server request) must
+/// not flip it back to `WaitingForSecurity`, and an inbound open on the same
+/// PSM must not be adopted by the client.
+#[test]
+fn opening_obex_client_ignores_broadcast_security_required_and_inbound_channels() {
+    let now = Instant::from_micros(0);
+    let link = ConnHandle::new(2).unwrap();
+    let psm = bt_classic_obex::PSM;
+    let inbound_security = Event::SecurityRequired {
+        handle: link,
+        addr: BdAddr::new([2; 6]),
+        psm,
+        requirements: PbapConfig::DEFAULT.security.unwrap(),
+    };
+    let inbound_open = Event::L2capChannelOpened {
+        handle: link,
+        cid: ChannelId::new(0x0051).unwrap(),
+        psm,
+        mtu: MTU,
+        direction: ChannelDirection::Inbound,
+    };
+
+    let mut client = DefaultPbapClient::new(PbapConfig::DEFAULT).unwrap();
+    client.handle_core_event(now, &link_up(2)).unwrap();
+    client.handle_core_event(now, &link_secured(2)).unwrap();
+    client.connect_direct(now, link, psm).unwrap();
+    assert_eq!(format!("{:?}", client.state()), "Connecting");
+    assert!(client.poll_action().is_some());
+
+    client.handle_core_event(now, &inbound_security).unwrap();
+    assert_eq!(format!("{:?}", client.state()), "Connecting");
+    assert!(client.poll_event().is_none());
+
+    client.handle_core_event(now, &inbound_open).unwrap();
+    assert_eq!(client.channel(), None);
+    assert!(client.poll_action().is_none());
+
+    client
+        .handle_core_event(now, &obex_channel_opened())
+        .unwrap();
+    assert_eq!(client.channel(), Some(ChannelId::new(0x0050).unwrap()));
+    assert!(client.poll_action().is_some());
 }

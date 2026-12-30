@@ -578,10 +578,14 @@ impl<
         self.now = now;
         self.transport
             .handle_core_event(&mut self.core, now, event)?;
-        if let Some(LinkEvent::Disconnected { handle, .. }) = event.link()
+        if let Some(LinkEvent::Disconnected { handle, reason }) = event.link()
             && self.handle == Some(handle)
         {
-            self.discovery.reset();
+            if self.discovery.is_active() {
+                self.discovery.reset();
+                self.core
+                    .disconnected_with_link(now, u32::from(handle.raw()), reason.into());
+            }
             self.handle = None;
         }
         match event.l2cap() {

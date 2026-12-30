@@ -1,9 +1,9 @@
 //! The PAN/BNEP facade.
 
 use bt_classic_core::{
-    ChannelDirection, ChannelId, ConnectionResult, CoreEventHandler, Event, HostOps, L2capAction,
-    L2capEvent, LinkEvent, Listening, OwnerId, Psm, Registrar, SdpEvent, SecurityState, Timeline,
-    sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ChannelDirection, ChannelId, ChannelSetup, ConnectionResult, CoreEventHandler, Event, HostOps,
+    L2capAction, L2capEvent, LinkEvent, Listening, OpenedChannel, OwnerId, Psm, Registrar,
+    SdpEvent, SecurityState, Timeline, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
 };
 use bt_core::collections::{Deque, Vec};
 use bt_core::{BdAddr, ConnHandle, Error as CoreError, Instant, Status};
@@ -24,6 +24,7 @@ struct Link<const FILTERS: usize> {
     connect_requested: bool,
     security: SecurityState,
     awaiting_security: bool,
+    setup: ChannelSetup,
     cid: Option<ChannelId>,
     mtu: u16,
     discovery: SdpProbe<RecordInfo>,
@@ -46,6 +47,7 @@ impl<const FILTERS: usize> Link<FILTERS> {
             connect_requested: false,
             security: SecurityState::NONE,
             awaiting_security: false,
+            setup: ChannelSetup::new(),
             cid: None,
             mtu: 0,
             discovery: pan_sdp::discovery().with_max_bytes(_config.sdp_max_bytes),
@@ -286,7 +288,8 @@ impl<
     /// channel.
     ///
     /// The ACL link must already be established. If the link is not known yet,
-    /// discovery starts when its `Connected` input arrives.
+    /// discovery starts when its `Connected` input arrives. After
+    /// [`Self::disconnect`] it starts once the old channel is closed.
     pub fn connect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
         if !bnep::role_pair_allowed(self.config.peer_role, self.config.role) {
@@ -294,6 +297,9 @@ impl<
         }
         let index = self.link_index_or_insert(handle)?;
         self.links[index].connect_requested = true;
+        if self.links[index].state == PanState::Disconnecting {
+            return Ok(());
+        }
         if !self.security_satisfied(index) {
             self.require_security(index);
             return Ok(());
@@ -302,10 +308,7 @@ impl<
             || self.links[index].connected_emitted
             || matches!(
                 self.links[index].state,
-                PanState::Discovering
-                    | PanState::Connecting
-                    | PanState::SettingUp
-                    | PanState::Disconnecting
+                PanState::Discovering | PanState::Connecting | PanState::SettingUp
             )
         {
             return Ok(());
@@ -317,13 +320,17 @@ impl<
         self.begin_discovery(index)
     }
 
-    /// Closes the BNEP channel on `handle`.
+    /// Closes the BNEP channel on `handle`, also when it is still opening.
     pub fn disconnect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
         let index = self.link_index(handle).ok_or(Error::NotFound)?;
+        self.links[index].connect_requested = false;
+        self.links[index].deadline = None;
+        self.links[index].discovery.abort(handle);
+        self.drain_sdp(index)?;
+        self.give_up_opening(index)?;
         if let Some(cid) = self.links[index].cid {
             self.links[index].state = PanState::Disconnecting;
-            self.links[index].deadline = None;
             self.push_action(QueuedAction::L2capDisconnect(cid))
         } else {
             self.links[index].state = PanState::Idle;
@@ -480,9 +487,7 @@ impl<
                     Ok(_) => Ok(()),
                     Err(error) => {
                         let error = Error::from(error);
-                        self.links[index].state = PanState::Idle;
-                        self.links[index].deadline = None;
-                        self.emit(QueuedEvent::Error(error));
+                        self.search_failed(index, error);
                         Err(error)
                     }
                 }
@@ -491,9 +496,7 @@ impl<
                 if let Err(error) = self.links[index].discovery.handle_event(event) {
                     self.drain_sdp(index)?;
                     let error = Error::from(error);
-                    self.links[index].state = PanState::Idle;
-                    self.links[index].deadline = None;
-                    self.emit(QueuedEvent::Error(error));
+                    self.search_failed(index, error);
                     return Err(error);
                 }
                 Ok(())
@@ -512,14 +515,8 @@ impl<
                 continue;
             }
             let handle = self.links[index].handle;
-            let was_connected = self.links[index].connected_emitted;
-            let cid = self.links[index].cid;
-            self.links[index].deadline = None;
-            self.links[index].discovery.reset();
-            if let Some(cid) = cid {
-                let _ = self.push_action(QueuedAction::L2capDisconnect(cid));
-            }
-            self.links[index].reset_connection();
+            let was_connected = core::mem::take(&mut self.links[index].connected_emitted);
+            let _ = self.disconnect(now, handle);
             if was_connected {
                 self.emit(QueuedEvent::Disconnected {
                     handle,
@@ -578,6 +575,9 @@ impl<
                     psm,
                     params,
                 } => {
+                    if let Some(index) = self.link_index(handle) {
+                        self.links[index].setup.sent(psm);
+                    }
                     return Some(L2capAction::Connect {
                         handle,
                         psm,
@@ -789,13 +789,16 @@ impl<
                 });
             }
         };
-        if self.links[index].cid.is_some() {
+        let link = &mut self.links[index];
+        if link.state == PanState::Disconnecting
+            || link.cid.is_some()
+            || !link.setup.accept(psm, cid)
+        {
             return self.push_action(QueuedAction::L2capReject {
                 cid,
                 result: ConnectionResult::NoResourcesAvailable,
             });
         }
-        self.links[index].connect_requested = true;
         self.links[index].state = PanState::Connecting;
         self.links[index].set_deadline(self.now, self.config.connect_timeout);
         self.push_action(QueuedAction::L2capAccept {
@@ -831,6 +834,16 @@ impl<
         let Some(index) = self.link_index(handle) else {
             return Ok(());
         };
+        match self.links[index]
+            .setup
+            .on_channel_opened(cid, psm, direction)
+        {
+            OpenedChannel::Wanted => {}
+            OpenedChannel::Unwanted => {
+                return self.push_action(QueuedAction::L2capDisconnect(cid));
+            }
+            OpenedChannel::Unknown => return Ok(()),
+        }
         self.links[index].cid = Some(cid);
         self.links[index].mtu = mtu;
         if direction == ChannelDirection::Outbound {
@@ -867,23 +880,83 @@ impl<
                 .on_channel_closed(handle, cid, psm, direction)
                 .is_err()
             {
-                self.links[index].state = PanState::Idle;
-                self.links[index].deadline = None;
-                self.emit(QueuedEvent::Error(Error::NotFound));
+                self.search_failed(index, Error::NotFound);
             }
         }
 
-        let Some(index) = self.index_for_cid(cid) else {
+        if psm != bnep::PSM {
+            return Ok(());
+        }
+        let Some(index) = self.link_index(handle) else {
             return Ok(());
         };
-        let handle = self.links[index].handle;
-        let was_connected = self.links[index].connected_emitted;
-        self.links[index].reset_connection();
-        self.links[index].discovery.reset();
-        if was_connected {
+        let link = &mut self.links[index];
+        let refused = link.setup.on_channel_closed(cid, psm, direction);
+        if link.cid != Some(cid) && (!refused || link.cid.is_some()) {
+            return self.on_accepted_channel_closed(index);
+        }
+
+        let disconnecting = link.state == PanState::Disconnecting;
+        let was_connected = link.connected_emitted;
+        link.reset_connection();
+        let _ = self.give_up_opening(index);
+        let link = &mut self.links[index];
+        let searching = link.discovery.is_active();
+        let requested = link.connect_requested && !searching;
+        // `connect` was called after `disconnect`.
+        let restart = disconnecting && requested;
+        if was_connected || (requested && !restart) {
             self.emit(QueuedEvent::Disconnected { handle, reason });
         }
+        let link = &mut self.links[index];
+        if searching {
+            // The peer ended its own attempt. The one of `connect` goes on.
+            link.state = PanState::Discovering;
+            link.set_deadline(self.now, self.config.connect_timeout);
+            return Ok(());
+        }
+        link.connect_requested = false;
+        if restart {
+            return self.connect(self.now, handle);
+        }
         Ok(())
+    }
+
+    /// Handles the end of an attempt of the peer that did not get as far as an
+    /// open channel. A `connect` that relied on it starts over.
+    fn on_accepted_channel_closed(&mut self, index: usize) -> Result<(), Error> {
+        let link = &mut self.links[index];
+        if link.state != PanState::Connecting || link.setup.is_opening() {
+            return Ok(());
+        }
+        if link.discovery.is_active() {
+            link.state = PanState::Discovering;
+            return Ok(());
+        }
+        link.state = PanState::Idle;
+        link.deadline = None;
+        if link.connect_requested {
+            let handle = link.handle;
+            return self.connect(self.now, handle);
+        }
+        Ok(())
+    }
+
+    /// Stops waiting for channels that are still opening.
+    fn give_up_opening(&mut self, index: usize) -> Result<(), Error> {
+        let handle = self.links[index].handle;
+        self.actions.retain(|action| !action.connects(handle));
+        while let Some(cid) = self.links[index].setup.give_up() {
+            self.push_action(QueuedAction::L2capDisconnect(cid))?;
+        }
+        Ok(())
+    }
+
+    fn search_failed(&mut self, index: usize, error: Error) {
+        self.links[index].state = PanState::Idle;
+        self.links[index].deadline = None;
+        self.links[index].connect_requested = false;
+        self.emit(QueuedEvent::Error(error));
     }
 
     fn begin_discovery(&mut self, index: usize) -> Result<(), Error> {
@@ -904,6 +977,7 @@ impl<
         };
         self.links[index].state = PanState::Connecting;
         self.links[index].set_deadline(self.now, self.config.connect_timeout);
+        self.links[index].setup.request(info.psm);
         self.push_action(QueuedAction::L2capConnect {
             handle,
             psm: info.psm,
@@ -931,6 +1005,9 @@ impl<
         let Some(index) = self.index_for_cid(cid) else {
             return Ok(());
         };
+        if self.links[index].state == PanState::Disconnecting {
+            return Ok(());
+        }
         match bnep::parse(packet) {
             Ok(Packet::Control(control)) => self.on_control(index, control),
             Ok(Packet::Ethernet(frame)) => self.on_frame(
@@ -1080,6 +1157,7 @@ impl<
         let handle = self.links[index].handle;
         self.emit(QueuedEvent::SetupFailed { handle, code });
         self.links[index].state = PanState::Disconnecting;
+        self.links[index].connect_requested = false;
         self.links[index].disconnect_after_out = self.links[index].cid.is_some();
         Ok(())
     }
@@ -1131,6 +1209,7 @@ impl<
         }
         self.emit(QueuedEvent::SetupFailed { handle, code });
         self.links[index].state = PanState::Disconnecting;
+        self.links[index].connect_requested = false;
         self.links[index].deadline = None;
         self.links[index].disconnect_after_out = self.links[index].cid.is_some();
         Ok(())

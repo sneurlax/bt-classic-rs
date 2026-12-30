@@ -123,7 +123,8 @@ pub enum PanEvent<'a> {
         /// The failure or the peer's response code.
         code: SetupResponse,
     },
-    /// The BNEP connection closed.
+    /// The BNEP connection closed, or the peer did not accept the one that
+    /// `connect` asked for.
     Disconnected {
         /// ACL connection handle.
         handle: ConnHandle,

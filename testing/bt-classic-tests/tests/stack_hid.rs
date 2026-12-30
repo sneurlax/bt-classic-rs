@@ -187,18 +187,46 @@ impl Harness {
 
     fn settle(&mut self) {
         for _ in 0..4096 {
-            let mut progress = false;
-            progress |= self.flush_host();
-            progress |= self.service_host_actions();
-            progress |= self.flush_device();
-            progress |= self.service_device_actions();
-            self.pair.pump();
-            progress |= self.service_host_core();
-            progress |= self.service_device_core();
-            if !progress {
+            if !self.pass() {
                 break;
             }
         }
+    }
+
+    fn pass(&mut self) -> bool {
+        let mut progress = false;
+        progress |= self.flush_host();
+        progress |= self.service_host_actions();
+        progress |= self.flush_device();
+        progress |= self.service_device_actions();
+        self.pair.pump();
+        progress |= self.service_host_core();
+        progress |= self.service_device_core();
+        progress
+    }
+
+    fn connect_from(&mut self, device: bool) {
+        if device {
+            self.device.connect(self.now, self.pair.handle).unwrap();
+        } else {
+            self.host.connect(self.now, self.pair.handle).unwrap();
+        }
+    }
+
+    fn disconnect_from(&mut self, device: bool) {
+        if device {
+            self.device.disconnect(self.now).unwrap();
+        } else {
+            let _ = self.host.disconnect(self.now, self.pair.handle);
+        }
+    }
+
+    /// Returns whether both channels are open on the host and on the device.
+    fn channels_open(&self) -> [bool; 2] {
+        [
+            self.host.channels(self.pair.handle).is_some(),
+            self.device.channels().is_some(),
+        ]
     }
 
     fn flush_host(&mut self) -> bool {
@@ -611,6 +639,134 @@ fn device_can_initiate_the_connection() {
 }
 
 #[test]
+fn disconnect_ends_the_setup_at_any_point() {
+    for (device_connects, device_disconnects) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        for passes in 0.. {
+            let mut harness =
+                Harness::new(sdp_services![KEYBOARD_SERVICE], Protocol::Report, false);
+            harness.connect_inputs();
+            harness.connect_from(device_connects);
+            for _ in 0..passes {
+                harness.pass();
+            }
+            let complete = harness.channels_open() == [true; 2];
+
+            harness.disconnect_from(device_disconnects);
+            harness.settle();
+            let open = harness.channels_open();
+            // The side that was called keeps listening.
+            if complete || device_connects == device_disconnects || open != [true; 2] {
+                let context = format!(
+                    "connected by the device: {device_connects}, \
+                     disconnected by the device: {device_disconnects}, after {passes} passes"
+                );
+                assert_eq!(open, [false; 2], "{context}");
+                assert_eq!(harness.device.state(), HidState::Idle, "{context}");
+                for stack in [&harness.pair.a, &harness.pair.b] {
+                    assert_eq!(stack.l2cap_channels().count(), 0, "{context}");
+                }
+                // The side that asked for the connection hears of its end once.
+                if device_connects != device_disconnects {
+                    let ended = if device_connects {
+                        let ended = |event: &&_| matches!(event, DeviceApp::Disconnected(_));
+                        harness.device_events.iter().filter(ended).count()
+                    } else {
+                        let ended = |event: &&_| matches!(event, HostApp::Disconnected(_));
+                        harness.host_events.iter().filter(ended).count()
+                    };
+                    assert_eq!(ended, 1, "{context}");
+                }
+            }
+            if complete {
+                break;
+            }
+        }
+    }
+}
+
+/// The host does not accept the device before the link is secure.
+#[test]
+fn a_refused_reconnect_is_reported() {
+    let mut harness = Harness::new(sdp_services![KEYBOARD_SERVICE], Protocol::Report, false);
+    let accepting = core::mem::replace(
+        &mut harness.host,
+        TestHost::new(HidHostConfig::default()).unwrap(),
+    );
+    harness.connect_inputs();
+    harness.connect_from(true);
+    harness.settle();
+    assert_eq!(harness.device.state(), HidState::Idle);
+    assert!(matches!(
+        harness.device_events[..],
+        [DeviceApp::Disconnected(_)]
+    ));
+
+    harness.host = accepting;
+    harness.connect_from(true);
+    harness.settle();
+    assert_eq!(harness.device.state(), HidState::Connected);
+}
+
+#[test]
+fn a_connect_right_after_disconnect_is_carried_out() {
+    for device in [false, true] {
+        for passes in 0.. {
+            let mut harness =
+                Harness::new(sdp_services![KEYBOARD_SERVICE], Protocol::Report, false);
+            harness.connect_inputs();
+            harness.connect_from(device);
+            for _ in 0..passes {
+                harness.pass();
+            }
+            let complete = harness.channels_open() == [true; 2];
+
+            harness.disconnect_from(device);
+            harness.connect_from(device);
+            harness.settle();
+            let context = format!("by the device: {device}, after {passes} passes");
+            assert_eq!(harness.channels_open(), [true; 2], "{context}");
+            for stack in [&harness.pair.a, &harness.pair.b] {
+                assert_eq!(stack.l2cap_channels().count(), 2, "{context}");
+            }
+            if complete {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_connect_timeout_ends_the_setup() {
+    for passes in 0.. {
+        let mut harness = Harness::new(sdp_services![KEYBOARD_SERVICE], Protocol::Report, false);
+        harness.connect_inputs();
+        harness.connect_from(false);
+        for _ in 0..passes {
+            harness.pass();
+        }
+        if harness.channels_open()[0] {
+            break;
+        }
+
+        harness.now = harness.host.next_deadline().unwrap();
+        harness.host.handle_timeout(harness.now);
+        harness.settle();
+        assert_eq!(harness.channels_open(), [false; 2], "after {passes} passes");
+        assert_eq!(
+            harness.pair.a.l2cap_channels().count(),
+            0,
+            "after {passes} passes"
+        );
+
+        harness.connect_from(false);
+        harness.settle();
+        assert_eq!(harness.channels_open(), [true; 2], "after {passes} passes");
+    }
+}
+
+#[test]
 fn disconnect_tears_down_both_channels() {
     let mut harness = Harness::new(sdp_services![KEYBOARD_SERVICE], Protocol::Report, false);
     harness.start();
@@ -745,4 +901,61 @@ fn psms_and_service_uuid_are_advertised() {
         bt_classic_hid::sdp::KEYBOARD_HANDLE
     );
     assert_eq!(MOUSE_RECORD[0].handle, bt_classic_hid::sdp::MOUSE_HANDLE);
+}
+
+/// The host stack can refuse a request, for example because its channel table is
+/// full. Then no event answers it.
+#[test]
+fn a_request_that_failed_locally_does_not_block_the_next_connect() {
+    for device in [false, true] {
+        let mut harness = Harness::new(sdp_services![KEYBOARD_SERVICE], Protocol::Report, false);
+        harness.connect_inputs();
+        // The host needs no search the second time.
+        harness.connect_from(device);
+        harness.settle();
+        harness.disconnect_from(device);
+        harness.settle();
+
+        harness.connect_from(device);
+        if device {
+            assert!(harness.device.poll_action().is_some());
+        } else {
+            while harness.host.poll_action().is_some() {}
+        }
+        harness.disconnect_from(device);
+        harness.connect_from(device);
+        harness.settle();
+        assert_eq!(harness.channels_open(), [true; 2], "device: {device}");
+    }
+}
+
+#[test]
+fn giving_up_again_and_again_leaves_no_channel_behind() {
+    for device in [false, true] {
+        for passes in 0..8 {
+            let mut harness =
+                Harness::new(sdp_services![KEYBOARD_SERVICE], Protocol::Report, false);
+            harness.connect_inputs();
+            for _ in 0..12 {
+                harness.connect_from(device);
+                for _ in 0..passes {
+                    harness.pass();
+                }
+                harness.disconnect_from(device);
+            }
+            harness.settle();
+            let context = format!("by the device: {device}, after {passes} passes");
+            assert_eq!(harness.channels_open(), [false; 2], "{context}");
+            for stack in [&harness.pair.a, &harness.pair.b] {
+                assert_eq!(stack.l2cap_channels().count(), 0, "{context}");
+            }
+            for next in [!device, device] {
+                harness.connect_from(next);
+                harness.settle();
+                assert_eq!(harness.channels_open(), [true; 2], "{context}");
+                harness.disconnect_from(next);
+                harness.settle();
+            }
+        }
+    }
 }

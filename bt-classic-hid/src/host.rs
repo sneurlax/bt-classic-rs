@@ -11,9 +11,10 @@ use bt_core::{debug, info, warn};
 use bt_core::collections::{Deque, Vec};
 
 use bt_classic_core::{
-    ChannelDirection, ChannelId, ConnectionResult, CoreEventHandler, DefaultHost, Event, HostOps,
-    L2capAction, L2capEvent, LinkEvent, OwnerId, Psm, Registrar, SdpEvent, SecurityState, Timeline,
-    sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ChannelDirection, ChannelId, ChannelSetup, ConnectionResult, CoreEventHandler, DefaultHost,
+    Event, HostOps, L2capAction, L2capChannelParams, L2capEvent, LinkEvent, OpenedChannel, OwnerId,
+    Psm, Registrar, SdpEvent, SecurityState, Timeline, sdp::SDP_PSM, sdp::SdpProbe,
+    sdp::SdpProbeOutcome,
 };
 use bt_core::{BdAddr, ConnHandle, Error as CoreError, Instant, Status};
 
@@ -56,6 +57,7 @@ struct HostLink<const DESCRIPTOR: usize> {
     connect_requested: bool,
     security: SecurityState,
     awaiting_security: bool,
+    setup: ChannelSetup,
     control: Option<ChannelId>,
     interrupt: Option<ChannelId>,
     mtu: u16,
@@ -80,6 +82,7 @@ impl<const DESCRIPTOR: usize> HostLink<DESCRIPTOR> {
             connect_requested: false,
             security: SecurityState::NONE,
             awaiting_security: false,
+            setup: ChannelSetup::new(),
             control: None,
             interrupt: None,
             mtu: 0,
@@ -96,14 +99,11 @@ impl<const DESCRIPTOR: usize> HostLink<DESCRIPTOR> {
         }
     }
 
-    fn reset_connection(&mut self) {
-        self.control = None;
-        self.interrupt = None;
-        self.mtu = 0;
-        self.pending.clear();
-        self.deadline = None;
-        self.connected_emitted = false;
-        self.state = HidState::Idle;
+    const fn is_open(&self, psm: u16) -> bool {
+        match psm {
+            CONTROL_CHANNEL_PSM => self.control.is_some(),
+            _ => self.interrupt.is_some(),
+        }
     }
 
     fn connected(&self) -> Option<HidChannels> {
@@ -302,11 +302,15 @@ impl<
     /// The ACL link must already be established; an application normally calls
     /// this from the `Event::Connected` handler, or once
     /// [`bt_classic_core::SecurityManager::is_ready`] returns `true`. Discovery
-    /// starts as soon as the link meets the configured security.
+    /// starts as soon as the link meets the configured security. After
+    /// [`Self::disconnect`] it starts once the old channels are closed.
     pub fn connect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
         let index = self.link_index_or_insert(handle)?;
         self.links[index].connect_requested = true;
+        if self.links[index].state == HidState::Disconnecting {
+            return Ok(());
+        }
         if !self.security_satisfied(index) {
             self.require_security(index);
             return Ok(());
@@ -334,10 +338,15 @@ impl<
         self.begin_discovery(index)
     }
 
-    /// Closes both HID channels on `handle`.
+    /// Closes both HID channels on `handle`, also when they are still opening.
     pub fn disconnect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
         let index = self.link_index(handle).ok_or(Error::NotFound)?;
+        self.links[index].connect_requested = false;
+        self.links[index].deadline = None;
+        self.links[index].discovery.abort(handle);
+        self.drain_sdp(index)?;
+        self.give_up_opening(index)?;
         let control = self.links[index].control;
         let interrupt = self.links[index].interrupt;
         if control.is_none() && interrupt.is_none() {
@@ -578,9 +587,7 @@ impl<
                             "SDP discovery failed",
                             text("no usable HID service record")
                         );
-                        self.links[index].state = HidState::Idle;
-                        self.links[index].deadline = None;
-                        self.emit(QueuedEvent::Error(error));
+                        self.search_failed(index, error);
                         Err(error)
                     }
                 }
@@ -589,9 +596,7 @@ impl<
                 if let Err(error) = self.links[index].discovery.handle_event(event) {
                     self.drain_sdp(index)?;
                     let error = Error::from(error);
-                    self.links[index].state = HidState::Idle;
-                    self.links[index].deadline = None;
-                    self.emit(QueuedEvent::Error(error));
+                    self.search_failed(index, error);
                     return Err(error);
                 }
                 Ok(())
@@ -628,17 +633,8 @@ impl<
                 "connection timeout",
                 text("tearing down the HID channels")
             );
-            let was_connected = self.links[index].connected_emitted;
-            let control = self.links[index].control;
-            let interrupt = self.links[index].interrupt;
-            self.links[index].reset_connection();
-            self.links[index].discovery.reset();
-            if let Some(cid) = control {
-                let _ = self.push_action(QueuedAction::L2capDisconnect(cid));
-            }
-            if let Some(cid) = interrupt {
-                let _ = self.push_action(QueuedAction::L2capDisconnect(cid));
-            }
+            let was_connected = core::mem::take(&mut self.links[index].connected_emitted);
+            let _ = self.disconnect(now, handle);
             if was_connected {
                 self.emit(QueuedEvent::Disconnected {
                     handle,
@@ -697,6 +693,9 @@ impl<
                     psm,
                     params,
                 } => {
+                    if let Some(index) = self.link_index(handle) {
+                        self.links[index].setup.sent(psm);
+                    }
                     return Some(L2capAction::Connect {
                         handle,
                         psm,
@@ -926,12 +925,11 @@ impl<
                 result: ConnectionResult::SecurityBlock,
             });
         }
-        let taken = if psm == CONTROL_CHANNEL_PSM {
-            self.links[index].control.is_some()
-        } else {
-            self.links[index].interrupt.is_some()
-        };
-        if taken {
+        let link = &mut self.links[index];
+        if link.state == HidState::Disconnecting
+            || link.is_open(psm)
+            || !link.setup.accept(psm, cid)
+        {
             return self.push_action(QueuedAction::L2capReject {
                 cid,
                 result: ConnectionResult::NoResourcesAvailable,
@@ -944,7 +942,6 @@ impl<
         };
         if self.links[index].state != HidState::Connected {
             self.links[index].state = HidState::Connecting;
-            self.links[index].connect_requested = true;
         }
         self.push_action(QueuedAction::L2capAccept { cid, params })
     }
@@ -976,6 +973,16 @@ impl<
         let Some(index) = self.link_index(handle) else {
             return Ok(());
         };
+        match self.links[index]
+            .setup
+            .on_channel_opened(cid, psm, direction)
+        {
+            OpenedChannel::Wanted => {}
+            OpenedChannel::Unwanted => {
+                return self.push_action(QueuedAction::L2capDisconnect(cid));
+            }
+            OpenedChannel::Unknown => return Ok(()),
+        }
         if psm == CONTROL_CHANNEL_PSM {
             self.links[index].control = Some(cid);
         } else {
@@ -999,7 +1006,6 @@ impl<
             HidState::Idle | HidState::WaitingForLink
         ) {
             self.links[index].state = HidState::Connecting;
-            self.links[index].connect_requested = true;
         }
 
         if psm == CONTROL_CHANNEL_PSM
@@ -1010,11 +1016,7 @@ impl<
             let Some(info) = self.links[index].info else {
                 return Err(Error::NotFound);
             };
-            self.push_action(QueuedAction::L2capConnect {
-                handle,
-                psm: info.interrupt_psm,
-                params: self.config.interrupt_params,
-            })?;
+            self.queue_connect(index, info.interrupt_psm, self.config.interrupt_params)?;
         }
 
         self.maybe_connected(index)
@@ -1037,47 +1039,104 @@ impl<
                 .on_channel_closed(handle, cid, psm, direction)
                 .is_err()
             {
-                self.links[index].state = HidState::Idle;
-                self.links[index].deadline = None;
-                self.emit(QueuedEvent::Error(Error::NotFound));
+                self.search_failed(index, Error::NotFound);
             }
         }
 
-        let Some(index) = self
-            .links
-            .iter()
-            .position(|link| link.channel(cid).is_some())
-        else {
+        if psm != CONTROL_CHANNEL_PSM && psm != INTERRUPT_CHANNEL_PSM {
+            return Ok(());
+        }
+        let Some(index) = self.link_index(handle) else {
             return Ok(());
         };
-        let handle = self.links[index].handle;
+        let link = &mut self.links[index];
+        let refused = link.setup.on_channel_closed(cid, psm, direction);
+        if link.control == Some(cid) {
+            link.control = None;
+        } else if link.interrupt == Some(cid) {
+            link.interrupt = None;
+        } else if !refused || link.is_open(psm) {
+            return self.on_accepted_channel_closed(index);
+        }
         info!(
             "hidp",
             "channel down",
             u16("cid", cid.raw()),
             u8("reason", reason.raw())
         );
-        let was_connected = self.links[index].connected_emitted;
-        let other = if self.links[index].control == Some(cid) {
-            self.links[index].control = None;
-            self.links[index].interrupt
-        } else {
-            self.links[index].interrupt = None;
-            self.links[index].control
-        };
-        self.links[index].pending.clear();
-        self.links[index].deadline = None;
-        self.links[index].connected_emitted = false;
-        self.links[index].state = HidState::Idle;
-        if let Some(other) = other {
-            self.links[index].control = None;
-            self.links[index].interrupt = None;
-            let _ = self.push_action(QueuedAction::L2capDisconnect(other));
+
+        // One channel is useless without the other.
+        let disconnecting = link.state == HidState::Disconnecting;
+        for other in [link.control.take(), link.interrupt.take()]
+            .into_iter()
+            .flatten()
+        {
+            self.links[index].setup.close(other);
+            if !disconnecting {
+                let _ = self.push_action(QueuedAction::L2capDisconnect(other));
+            }
         }
-        if was_connected {
+        let _ = self.give_up_opening(index);
+        let link = &mut self.links[index];
+        if link.discovery.is_active() {
+            // The device ended its own attempt. The one of `connect` goes on.
+            link.state = HidState::Discovering;
+            return Ok(());
+        }
+        link.state = HidState::Idle;
+        link.pending.clear();
+        link.deadline = None;
+        let was_connected = core::mem::take(&mut link.connected_emitted);
+        let requested = core::mem::take(&mut link.connect_requested);
+        // `connect` was called after `disconnect`.
+        let restart = disconnecting && requested;
+        if was_connected || (requested && !restart) {
             self.emit(QueuedEvent::Disconnected { handle, reason });
         }
+        if restart {
+            return self.connect(self.now, handle);
+        }
         Ok(())
+    }
+
+    /// Handles the end of an attempt of the device that did not get as far as an
+    /// open channel. A `connect` that relied on it starts over.
+    fn on_accepted_channel_closed(&mut self, index: usize) -> Result<(), Error> {
+        let link = &mut self.links[index];
+        if link.state != HidState::Connecting
+            || link.control.is_some()
+            || link.interrupt.is_some()
+            || link.setup.is_opening()
+        {
+            return Ok(());
+        }
+        if link.discovery.is_active() {
+            link.state = HidState::Discovering;
+            return Ok(());
+        }
+        link.state = HidState::Idle;
+        if link.connect_requested {
+            let handle = link.handle;
+            return self.connect(self.now, handle);
+        }
+        Ok(())
+    }
+
+    /// Stops waiting for channels that are still opening.
+    fn give_up_opening(&mut self, index: usize) -> Result<(), Error> {
+        let handle = self.links[index].handle;
+        self.actions.retain(|action| !action.connects(handle));
+        while let Some(cid) = self.links[index].setup.give_up() {
+            self.push_action(QueuedAction::L2capDisconnect(cid))?;
+        }
+        Ok(())
+    }
+
+    fn search_failed(&mut self, index: usize, error: Error) {
+        self.links[index].state = HidState::Idle;
+        self.links[index].deadline = None;
+        self.links[index].connect_requested = false;
+        self.emit(QueuedEvent::Error(error));
     }
 
     fn begin_discovery(&mut self, index: usize) -> Result<(), Error> {
@@ -1097,7 +1156,6 @@ impl<
     }
 
     fn begin_connect(&mut self, index: usize) -> Result<(), Error> {
-        let handle = self.links[index].handle;
         let Some(info) = self.links[index].info else {
             return Err(Error::NotFound);
         };
@@ -1118,16 +1176,23 @@ impl<
             return self.maybe_connected(index);
         }
         if control.is_some() {
-            return self.push_action(QueuedAction::L2capConnect {
-                handle,
-                psm: info.interrupt_psm,
-                params: self.config.interrupt_params,
-            });
+            return self.queue_connect(index, info.interrupt_psm, self.config.interrupt_params);
         }
+        self.queue_connect(index, info.control_psm, self.config.control_params)
+    }
+
+    fn queue_connect(
+        &mut self,
+        index: usize,
+        psm: u16,
+        params: L2capChannelParams,
+    ) -> Result<(), Error> {
+        let handle = self.links[index].handle;
+        self.links[index].setup.request(psm);
         self.push_action(QueuedAction::L2capConnect {
             handle,
-            psm: info.control_psm,
-            params: self.config.control_params,
+            psm,
+            params,
         })
     }
 
@@ -1918,6 +1983,8 @@ mod tests {
             (control, CONTROL_CHANNEL_PSM),
             (interrupt, INTERRUPT_CHANNEL_PSM),
         ] {
+            host.handle_core_event(now, &Event::L2capChannelRequest { handle, cid, psm })
+                .unwrap();
             host.handle_core_event(
                 now,
                 &Event::L2capChannelOpened {

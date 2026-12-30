@@ -59,6 +59,7 @@
 //!   pairing prompts and drives authentication and encryption.
 //! - [`sdp`] — SDP data elements, PDUs, the static server, the client, and the
 //!   [`Service`]/[`ServiceSet`] registry with `sdp_services!` composition.
+//! - [`setup`] — tracks the L2CAP channels a profile facade is opening.
 //! - [`pcm`] — caller-provided PCM ring storage shared by the audio profiles.
 //! - `owned_event` — `alloc`-backed owned snapshots of application events
 //!   (available with the `alloc` feature).
@@ -109,6 +110,7 @@ pub mod pending;
 pub mod sco;
 pub mod sdp;
 pub mod security;
+pub mod setup;
 // The `log` module keeps the BR/EDR application-event names; the generic record
 // renderer and level macros live in [`bt_core::log`].
 pub mod log;
@@ -160,3 +162,4 @@ pub use security::{
     SecurityManager, SecurityNotice, SecurityPolicy, SecurityStage, StoredLinkKey,
     UserConfirmationPolicy,
 };
+pub use setup::{ChannelSetup, OpenedChannel};

@@ -74,6 +74,13 @@ pub(crate) enum QueuedAction {
     L2capDisconnect(ChannelId),
 }
 
+impl QueuedAction {
+    /// Returns whether this is a channel request for `link`.
+    pub(crate) fn connects(&self, link: ConnHandle) -> bool {
+        matches!(self, Self::L2capConnect { handle, .. } if *handle == link)
+    }
+}
+
 pub(crate) struct OutMessage<const N: usize> {
     pub(crate) cid: ChannelId,
     len: u16,

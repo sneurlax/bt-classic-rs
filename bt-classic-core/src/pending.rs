@@ -387,6 +387,8 @@ impl PendingSco {
     }
 
     /// Accepts an inbound synchronous request or queues it for a later retry.
+    ///
+    /// The accepted link takes the place of a deferred setup for the same ACL link.
     pub fn accept(
         &mut self,
         stack: &mut impl HostOps,
@@ -394,6 +396,7 @@ impl PendingSco {
         handle: ConnHandle,
         params: ScoParams,
     ) -> Result<(), Error> {
+        self.drop_setups(handle);
         if !self.control.is_empty() {
             return self.push_control(PendingScoControl::Accept { handle, params });
         }
@@ -407,22 +410,27 @@ impl PendingSco {
     }
 
     /// Rejects an inbound synchronous request or queues the rejection.
+    ///
+    /// The rejection goes ahead of a deferred setup for the same ACL link.
     pub fn reject(
         &mut self,
         stack: &mut impl HostOps,
         handle: ConnHandle,
         reason: HostRejectReason,
     ) -> Result<(), Error> {
-        if !self.control.is_empty() {
-            return self.push_control(PendingScoControl::Reject { handle, reason });
+        let only_setups_for_handle = self.control.iter().all(
+            |item| matches!(item, PendingScoControl::Setup { handle: link, .. } if *link == handle),
+        );
+        if only_setups_for_handle {
+            return match stack.reject_sco(handle, reason) {
+                Ok(()) | Err(Error::NotFound) => Ok(()),
+                Err(Error::WouldBlock) => {
+                    self.insert_before_setup(handle, PendingScoControl::Reject { handle, reason })
+                }
+                Err(error) => Err(error),
+            };
         }
-        match stack.reject_sco(handle, reason) {
-            Ok(()) | Err(Error::NotFound) => Ok(()),
-            Err(Error::WouldBlock) => {
-                self.push_control(PendingScoControl::Reject { handle, reason })
-            }
-            Err(error) => Err(error),
-        }
+        self.insert_before_setup(handle, PendingScoControl::Reject { handle, reason })
     }
 
     /// Disconnects the synchronous link or queues the request for a later retry.
@@ -431,6 +439,11 @@ impl PendingSco {
         stack: &mut impl HostOps,
         handle: ConnHandle,
     ) -> Result<(), Error> {
+        if self.control.iter().any(|item| {
+            matches!(item, PendingScoControl::Disconnect { handle: link } if *link == handle)
+        }) {
+            return Ok(());
+        }
         if !self.control.is_empty() {
             return self.push_control(PendingScoControl::Disconnect { handle });
         }
@@ -445,6 +458,49 @@ impl PendingSco {
         self.control
             .push_back(action)
             .map_err(|_| Error::NoResources)
+    }
+
+    /// Removes every deferred setup for `handle` from the queue.
+    ///
+    /// Both sides may ask for audio at the same time. The accepted link takes
+    /// the place of any outbound setup that was waiting for the same ACL link.
+    fn drop_setups(&mut self, handle: ConnHandle) {
+        for _ in 0..self.control.len() {
+            if let Some(action) = self.control.pop_front()
+                && !matches!(action, PendingScoControl::Setup { handle: link, .. } if link == handle)
+            {
+                let _ = self.control.push_back(action);
+            }
+        }
+    }
+
+    /// Inserts `action` ahead of the first deferred setup for `handle`, without
+    /// modifying the queue if it is already full.
+    fn insert_before_setup(
+        &mut self,
+        handle: ConnHandle,
+        action: PendingScoControl,
+    ) -> Result<(), Error> {
+        if self.control.is_full() {
+            return Err(Error::NoResources);
+        }
+        let mut inserted = false;
+        for _ in 0..self.control.len() {
+            let Some(existing) = self.control.pop_front() else {
+                break;
+            };
+            if !inserted
+                && matches!(existing, PendingScoControl::Setup { handle: link, .. } if link == handle)
+            {
+                let _ = self.control.push_back(action);
+                inserted = true;
+            }
+            let _ = self.control.push_back(existing);
+        }
+        if !inserted {
+            let _ = self.control.push_back(action);
+        }
+        Ok(())
     }
 
     /// Sends one SCO packet, or queues it if the host is busy or an earlier
@@ -496,8 +552,23 @@ impl PendingSco {
     /// the operations queued behind it stay deferred for the next pass.
     pub fn retry(&mut self, stack: &mut impl HostOps, now: Instant) -> Result<(), Error> {
         let mut control = core::mem::take(&mut self.control);
-        let mut blocked = false;
         while let Some(action) = control.pop_front() {
+            // Keep later setups for a blocked ACL handle behind the first one,
+            // while letting disconnects, accepts, rejects, and other handles
+            // behind a blocked setup make progress.
+            let blocked_same_setup = matches!(
+                action,
+                PendingScoControl::Setup { handle, .. }
+                    if self.control.iter().any(|queued| {
+                        matches!(queued, PendingScoControl::Setup { handle: link, .. } if *link == handle)
+                    })
+            );
+            if blocked_same_setup {
+                self.control
+                    .push_back(action)
+                    .map_err(|_| Error::NoResources)?;
+                continue;
+            }
             let result = match action {
                 PendingScoControl::Setup { handle, params } => stack.setup_sco(now, handle, params),
                 PendingScoControl::Accept { handle, params } => {
@@ -509,23 +580,19 @@ impl PendingSco {
             match result {
                 Ok(()) | Err(Error::NotFound) => {}
                 Err(Error::WouldBlock) => {
+                    let is_setup = matches!(action, PendingScoControl::Setup { .. });
                     self.control
                         .push_back(action)
                         .map_err(|_| Error::NoResources)?;
-                    blocked = true;
-                    break;
+                    if !is_setup {
+                        requeue(&mut self.control, &mut control);
+                        break;
+                    }
                 }
                 Err(error) => {
                     requeue(&mut self.control, &mut control);
                     return Err(error);
                 }
-            }
-        }
-        if blocked {
-            while let Some(item) = control.pop_front() {
-                self.control
-                    .push_back(item)
-                    .map_err(|_| Error::NoResources)?;
             }
         }
 
@@ -1334,6 +1401,89 @@ mod tests {
         fake.calls.borrow_mut().clear();
         pending.retry(&mut fake, now).unwrap();
         assert_eq!(&*fake.calls.borrow(), &["send"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn an_answer_to_the_peer_does_not_wait_behind_a_sco_setup() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let params = ScoParams::cvsd();
+        let mut fake = Fake::default();
+        fake.sco_defer.set(true);
+        let mut pending = PendingSco::new();
+        pending.setup(&mut fake, now, handle, params).unwrap();
+
+        // The setup is still wanted after a rejection, and not after an accept.
+        fake.sco_defer.set(false);
+        fake.calls.borrow_mut().clear();
+        let reason = HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES;
+        pending.reject(&mut fake, handle, reason).unwrap();
+        assert!(!pending.is_empty());
+        pending.accept(&mut fake, now, handle, params).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(&*fake.calls.borrow(), &["reject", "accept"]);
+    }
+
+    #[test]
+    fn a_disconnect_does_not_deadlock_behind_a_blocked_sco_setup() {
+        let now = Instant::from_micros(0);
+        let acl = ConnHandle::new(1).unwrap();
+        let sco = ConnHandle::new(0x100).unwrap();
+        let params = ScoParams::cvsd();
+        let mut fake = Fake::default();
+        fake.busy_setup.set(true);
+        let mut pending = PendingSco::new();
+
+        // Setup is deferred because an existing SCO link is still open.
+        pending.setup(&mut fake, now, acl, params).unwrap();
+        pending.disconnect(&mut fake, sco).unwrap();
+
+        // Setup still returns WouldBlock until the disconnect finishes, so
+        // retry() must still run the disconnect behind it.
+        fake.busy_setup.set(true);
+        fake.calls.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.calls.borrow(), &["setup", "disconnect"]);
+        assert!(!pending.is_empty());
+
+        // Once the link has closed, the deferred setup succeeds.
+        fake.calls.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.calls.borrow(), &["setup"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_full_sco_control_queue_does_not_drop_a_deferred_setup_on_reject() {
+        let now = Instant::from_micros(0);
+        let h1 = ConnHandle::new(1).unwrap();
+        let params = ScoParams::cvsd();
+        let mut fake = Fake::default();
+        fake.sco_defer.set(true);
+        let mut pending = PendingSco::new();
+
+        for raw in 2..=4 {
+            pending
+                .disconnect(&mut fake, ConnHandle::new(raw).unwrap())
+                .unwrap();
+        }
+        pending.setup(&mut fake, now, h1, params).unwrap();
+
+        let reason = HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES;
+        assert_eq!(
+            pending.reject(&mut fake, h1, reason),
+            Err(Error::NoResources)
+        );
+
+        // The deferred setup must still be queued and run when the host clears.
+        fake.sco_defer.set(false);
+        fake.calls.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(
+            &*fake.calls.borrow(),
+            &["disconnect", "disconnect", "disconnect", "setup"]
+        );
         assert!(pending.is_empty());
     }
 

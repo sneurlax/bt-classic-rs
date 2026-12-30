@@ -258,6 +258,10 @@ stateDiagram-v2
 - Unknown option types (`0x00`-`0x7F`) receive an "Unknown Options" response
   containing only those offending option bytes. Hint options (`0x80`-`0xFF`)
   are ignored and never echoed.
+- A positive Configure Response states what this device will send: the requested
+  MTU, bounded by the host's `L2CAP_MTU`, and the peer's MPS (§5.1, §5.4). What
+  this device can receive is in its own Configure Request and must not lower
+  either value, because a peer may drop or refuse what exceeds the answer.
 - A negative Configure Response proposes values this device accepts rather than
   echoing the rejected ones (§7.1.4 rule 2): a rejected MTU is answered with the
   local receive MTU (at least 48), a rejected Flush Timeout with the local

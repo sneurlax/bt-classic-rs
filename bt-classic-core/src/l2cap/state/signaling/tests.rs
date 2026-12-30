@@ -737,6 +737,51 @@ fn best_effort_qos_is_accepted_without_a_qos_response() {
     }
 }
 
+/// §5.1 and §5.4: the MTU and MPS of a positive response describe what this
+/// device will send. A smaller limit for receiving must not lower them.
+#[test]
+fn configure_accept_states_what_this_device_will_send() {
+    let now = Instant::from_micros(0);
+    let (mut state, handle, local_cid) = basic_inbound_config_with_mtu(MIN_MTU);
+    let mut options = std::vec::Vec::new();
+    options.extend_from_slice(&[option::MTU, 2]);
+    options.extend_from_slice(&64u16.to_le_bytes());
+    state
+        .receive(
+            handle,
+            PbFlag::Complete,
+            &configure_request_with_flags(local_cid, 9, 0, &options),
+            now,
+        )
+        .unwrap();
+    let response = poll_signaling(&mut state, now);
+    assert_eq!(response_result(&response), config_result::SUCCESS);
+    assert_eq!(&response[14..], &[option::MTU, 2, 64, 0]);
+
+    let peer = SegmentedParams {
+        mps: SegmentedParams::new().mps + 100,
+        fcs: true,
+    };
+    let response = inbound_ertm_configure_accept(
+        extended_features::ENHANCED_RETRANSMISSION | extended_features::FCS,
+        &ertm_configure_request_full(MIN_DYNAMIC_CID, 9, &peer, &ErtmParams::new()),
+    );
+    assert_eq!(response_result(&response), config_result::SUCCESS);
+    let rfc = signal::encode_rfc_mode_option(
+        L2capMode::EnhancedRetransmission,
+        &peer,
+        &ErtmParams::new(),
+    );
+    let sent = response
+        .windows(2)
+        .position(|head| head == &rfc[..2])
+        .expect("RFC option");
+    assert_eq!(
+        response[sent + rfc.len() - 2..sent + rfc.len()],
+        peer.mps.to_le_bytes()
+    );
+}
+
 /// §5.1: a positive Basic-mode Configure Response advertises the actual agreed
 /// MTU, clamped to the local capability and the requester's request.
 #[test]

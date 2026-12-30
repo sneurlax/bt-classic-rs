@@ -260,7 +260,8 @@ pub enum OwnedEvent {
         cid: ChannelId,
         /// Channel PSM.
         psm: u16,
-        /// Peer receive MTU.
+        /// Largest SDU the channel carries to the peer: the peer's receive MTU,
+        /// bounded by the host's own `L2CAP_MTU`.
         mtu: u16,
         /// Whether the local stack opened the channel or accepted it from the
         /// peer.
@@ -281,7 +282,9 @@ pub enum OwnedEvent {
         handle: ConnHandle,
         /// Local channel identifier.
         cid: ChannelId,
-        /// Peer receive MTU after the reconfiguration.
+        /// Largest SDU the channel carries to the peer after the
+        /// reconfiguration: the peer's receive MTU, bounded by the host's own
+        /// `L2CAP_MTU`.
         mtu: u16,
     },
     /// A complete SDU was received on an open channel.

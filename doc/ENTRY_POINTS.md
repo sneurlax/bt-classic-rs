@@ -28,7 +28,7 @@ composition behavior; every implementation lives in `bt-core`,
 | What you are building | Depend on / enable | What you drive |
 |---|---|---|
 | A raw BR/EDR host | `bt-classic` (no features) | `bt_classic::core::DefaultHost` |
-| One L2CAP/SDP profile (HID, PAN) | `bt-classic` with `hid` or `pan` | the profile facade + `core::DefaultHost` |
+| One L2CAP/SDP profile (HID, PAN) | `bt-classic` with `hid` or `pan` | the profile facade + `core::DefaultHost`; PAN needs a `core::Host` with a larger `L2CAP_MTU` for full-size Ethernet frames |
 | One RFCOMM profile (SPP, HFP, HSP) | `bt-classic` with the profile feature | the profile facade + `core::DefaultHost` |
 | Several profiles sharing one RFCOMM multiplexer | `bt-classic` with `stack` + profile features, plus role features on `bt-classic-stack` | `bt_classic::stack::ComposedStack` |
 | A phone / audio gateway (source side) | `bt-classic` with `stack,a2dp,avrcp,hfp,hsp`; `bt-classic-stack` with `a2dp-source,avrcp-target,hfp-ag,hsp-ag` | `bt_classic::stack::ComposedStack` |

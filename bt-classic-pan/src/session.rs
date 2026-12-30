@@ -267,11 +267,13 @@ impl<
         self.link(handle).and_then(|link| link.info)
     }
 
-    /// Returns the negotiated L2CAP MTU on `handle`.
+    /// Returns the largest BNEP packet the channel on `handle` can send: the
+    /// negotiated L2CAP MTU bounded by `BUFFER`.
     pub fn mtu(&self, handle: ConnHandle) -> Option<u16> {
+        let cap = BUFFER.min(usize::from(u16::MAX)) as u16;
         self.link(handle)
             .filter(|link| link.cid.is_some())
-            .map(|link| link.mtu)
+            .map(|link| link.mtu.min(cap))
     }
 
     /// Returns the peer's network-type filter on `handle`.
@@ -390,7 +392,8 @@ impl<
     ///
     /// The frame is encoded in general form. The peer's network-type and
     /// multicast filters are applied first; a filtered frame returns
-    /// [`Error::Filtered`].
+    /// [`Error::Filtered`]. A frame that does not fit [`Self::mtu`] with its
+    /// 15-octet header returns [`Error::NoResources`].
     pub fn send(
         &mut self,
         now: Instant,
@@ -408,7 +411,7 @@ impl<
             return Err(Error::Filtered);
         }
         let cid = self.links[index].cid.ok_or(Error::UnexpectedState)?;
-        if frame.encoded_len() > BUFFER {
+        if frame.encoded_len() > BUFFER.min(usize::from(self.links[index].mtu)) {
             return Err(Error::NoResources);
         }
         let mut buffer = [0u8; BUFFER];
@@ -426,8 +429,9 @@ impl<
         self.now = now;
         let index = self.connected_index(handle)?;
         let cid = self.links[index].cid.ok_or(Error::UnexpectedState)?;
+        let limit = BUFFER.min(usize::from(self.links[index].mtu));
         let mut buffer = [0u8; BUFFER];
-        let len = bnep::encode_filter_net_type_set(ranges, &mut buffer)?;
+        let len = bnep::encode_filter_net_type_set(ranges, &mut buffer[..limit])?;
         self.queue_out(cid, &buffer[..len])
     }
 
@@ -441,8 +445,9 @@ impl<
         self.now = now;
         let index = self.connected_index(handle)?;
         let cid = self.links[index].cid.ok_or(Error::UnexpectedState)?;
+        let limit = BUFFER.min(usize::from(self.links[index].mtu));
         let mut buffer = [0u8; BUFFER];
-        let len = bnep::encode_filter_multicast_set(ranges, &mut buffer)?;
+        let len = bnep::encode_filter_multicast_set(ranges, &mut buffer[..limit])?;
         self.queue_out(cid, &buffer[..len])
     }
 
@@ -1003,7 +1008,8 @@ impl<
             self.push_action(QueuedAction::L2capDisconnect(existing))?;
         }
         self.links[index].cid = Some(cid);
-        self.links[index].mtu = mtu;
+        let cap = BUFFER.min(usize::from(u16::MAX)) as u16;
+        self.links[index].mtu = mtu.min(cap);
         if direction == ChannelDirection::Outbound {
             let peer_role = self.links[index]
                 .info
@@ -2636,5 +2642,74 @@ mod tests {
         )
         .unwrap();
         assert!(pan.poll_action().is_none());
+    }
+
+    #[test]
+    fn mtu_is_clamped_by_buffer_capacity_and_matches_send() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let cid = ChannelId::new(0x40).unwrap();
+        let mut pan: Pan<2, 512, 8, 8, 4, 8> = Pan::new(PanConfig {
+            role: PanRole::Nap,
+            ..PanConfig::default()
+        })
+        .unwrap();
+        pan.listen(now).unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: CLIENT_ADDR,
+                role: Role::Peripheral,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid,
+                psm: bnep::PSM,
+            },
+        )
+        .unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        )
+        .unwrap();
+        let mut req = [0u8; 8];
+        let len =
+            bnep::encode_setup_connection_request(PanRole::Nap, PanRole::Panu, &mut req).unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::L2capData {
+                handle,
+                cid,
+                data: &req[..len],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(pan.mtu(handle), Some(512));
+        let fits = EthernetFrame {
+            destination: MacAddr::new([2, 0, 0, 0, 0, 1]),
+            source: MacAddr::new([2, 0, 0, 0, 0, 2]),
+            protocol: crate::NET_PROTOCOL_IPV4,
+            payload: &[0xaa; 512 - bnep::GENERAL_HEADER_LEN],
+        };
+        assert_eq!(pan.send(now, handle, fits), Ok(()));
+        let too_large = EthernetFrame {
+            payload: &[0xaa; 512 - bnep::GENERAL_HEADER_LEN + 1],
+            ..fits
+        };
+        assert_eq!(pan.send(now, handle, too_large), Err(Error::NoResources));
     }
 }

@@ -385,15 +385,24 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
     }
 
     /// Reports that the bearer was closed.
+    ///
+    /// A client asked for its bearer, so it always hears about the end. A
+    /// server only does once a peer's `CONNECT` was accepted.
     pub fn disconnected(&mut self, now: Instant, reason: DisconnectReason) {
         self.now = now;
         let link_id = self.link_id;
-        let was_active = self.session_active;
+        let report = self.session_active || self.role == ObexRole::Client;
         self.reset_session();
         self.link_id = link_id;
-        if was_active && let Some(link_id) = link_id {
+        if report && let Some(link_id) = link_id {
             self.emit(QueuedEvent::Disconnected { link_id, reason });
         }
+    }
+
+    /// Reports that the bearer on `link_id` was closed, or did not open.
+    pub fn disconnected_with_link(&mut self, now: Instant, link_id: u32, reason: DisconnectReason) {
+        self.link_id = Some(link_id);
+        self.disconnected(now, reason);
     }
 
     /// Bounds outgoing packets by the bearer's maximum packet size.

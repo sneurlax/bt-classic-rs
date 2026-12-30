@@ -404,11 +404,14 @@ impl<
                     self.handle = Some(handle);
                 }
             }
-            Some(LinkEvent::Disconnected { handle, .. }) if self.handle == Some(handle) => {
-                self.discovery.reset();
+            Some(LinkEvent::Disconnected { handle, reason }) if self.handle == Some(handle) => {
+                if self.discovery.is_active() {
+                    self.discovery.reset();
+                    self.core
+                        .disconnected_with_link(now, u32::from(handle.raw()), reason.into());
+                }
                 self.handle = None;
                 self.active = false;
-                self.bearer = None;
             }
             _ => {}
         }
@@ -499,10 +502,12 @@ impl<
         if let Some(error) = self.error.take() {
             return Some(NotificationClientEvent::Error(error));
         }
+        let idle = !self.discovery.is_active()
+            && self.l2cap.state() == ObexState::Idle
+            && self.rfcomm.state() == ObexState::Idle;
         let event = match self.bearer {
-            Some(Bearer::L2cap { .. }) => self.l2cap.poll_event(&mut self.core)?,
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.poll_event(&mut self.core)?,
-            None => return None,
+            Some(Bearer::L2cap { .. }) | None => self.l2cap.poll_event(&mut self.core)?,
         };
         Some(match event {
             ObexEvent::Connected {
@@ -527,7 +532,11 @@ impl<
             ObexEvent::Request { .. } => NotificationClientEvent::Error(Error::UnexpectedState),
             ObexEvent::Disconnected { handle, reason } => {
                 self.active = false;
-                self.bearer = None;
+                // The application may have started the next connection before
+                // it read this.
+                if idle {
+                    self.bearer = None;
+                }
                 NotificationClientEvent::Disconnected { handle, reason }
             }
             ObexEvent::SecurityRequired {

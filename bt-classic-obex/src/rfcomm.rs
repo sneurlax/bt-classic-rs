@@ -466,8 +466,8 @@ impl<
                     }
                     // The other bearer may carry the shared session over
                     // another link.
-                    if self.dlci.is_some() {
-                        core.disconnected(now, DisconnectReason::from(reason));
+                    if self.dlci.is_some() || self.is_opening() || self.connect_requested {
+                        core.disconnected_with_link(now, u32::from(handle.raw()), reason.into());
                         core.set_bearer_max_packet(0);
                     }
                     self.reset_link();
@@ -572,13 +572,20 @@ impl<
                 dlci,
                 reason,
             } => {
-                if *dlci != 0 && self.dlci != Some(*dlci) {
+                let refused = self.is_opening() && self.owns_dlci(*dlci);
+                if *dlci != 0 && self.dlci != Some(*dlci) && !refused {
                     return Ok(());
                 }
                 if self.handle.is_some() && self.handle != Some(*handle) {
                     return Ok(());
                 }
-                core.disconnected(now, DisconnectReason::from(*reason));
+                if self.dlci.is_some() || self.is_opening() {
+                    core.disconnected_with_link(
+                        now,
+                        u32::from(handle.raw()),
+                        DisconnectReason::from(*reason),
+                    );
+                }
                 core.set_bearer_max_packet(0);
                 self.reset_session();
                 Ok(())
@@ -654,6 +661,11 @@ impl<
             return Some(ObexAction::Rfcomm(RfcommObexAction::Send { dlci, data }));
         }
         None
+    }
+
+    /// Returns whether a client's request for a DLC has no answer yet.
+    fn is_opening(&self) -> bool {
+        self.role == ObexRole::Client && self.dlci.is_none() && self.state == ObexState::Connecting
     }
 
     /// Returns whether `dlci` carries the server channel this transport uses.
@@ -873,6 +885,7 @@ impl<
         handle: ConnHandle,
         server_channel: ServerChannel,
     ) -> Result<(), Error> {
+        self.connect_requested = false;
         self.state = ObexState::Connecting;
         self.push_action(QueuedAction::Connect {
             handle,

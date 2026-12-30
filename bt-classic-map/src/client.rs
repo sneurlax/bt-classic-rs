@@ -14,7 +14,7 @@ use bt_classic_core::{
 use bt_classic_obex::sdp::Bearer;
 use bt_classic_obex::{
     GetRequest, ObexAction, ObexEvent, ObexL2capConfig, ObexL2capTransport, ObexRfcommConfig,
-    ObexRfcommTransport, ObexRole, ObexSession, PutRequest,
+    ObexRfcommTransport, ObexRole, ObexSession, ObexState, PutRequest,
 };
 use bt_classic_rfcomm::{RfcommEvent, ServerChannel};
 use bt_core::{ConnHandle, Instant};
@@ -510,13 +510,16 @@ impl<
                     self.handle = Some(handle);
                 }
             }
-            Some(LinkEvent::Disconnected { handle, .. }) if self.handle == Some(handle) => {
-                self.discovery.reset();
+            Some(LinkEvent::Disconnected { handle, reason }) if self.handle == Some(handle) => {
+                if self.discovery.is_active() {
+                    self.discovery.reset();
+                    self.core
+                        .disconnected_with_link(now, u32::from(handle.raw()), reason.into());
+                }
                 self.handle = None;
                 self.folder = None;
                 self.pending_folder_step = false;
-                self.active = None;
-                self.bearer = None;
+                // The session's last events are still to be read.
                 self.state = ClientState::Idle;
             }
             Some(LinkEvent::SecurityRequired { handle, .. }) if self.handle == Some(handle) => {
@@ -629,10 +632,10 @@ impl<
         }
         let active = self.active;
         let connected = self.core.is_connected();
+        let idle = self.is_idle();
         let event = match self.bearer {
-            Some(Bearer::L2cap { .. }) => self.l2cap.poll_event(&mut self.core)?,
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.poll_event(&mut self.core)?,
-            None => return None,
+            Some(Bearer::L2cap { .. }) | None => self.l2cap.poll_event(&mut self.core)?,
         };
         Some(match event {
             ObexEvent::Connected {
@@ -699,11 +702,15 @@ impl<
                 }
             }
             ObexEvent::Disconnected { handle, reason } => {
-                self.state = ClientState::Idle;
                 self.active = None;
                 self.folder = None;
                 self.pending_folder_step = false;
-                self.bearer = None;
+                // The application may have started the next connection before
+                // it read this.
+                if idle {
+                    self.state = ClientState::Idle;
+                    self.bearer = None;
+                }
                 ClientEvent::Disconnected { handle, reason }
             }
             ObexEvent::SecurityRequired {
@@ -896,6 +903,13 @@ impl<
             folder.offset = index as u8;
         }
         Ok(())
+    }
+
+    /// Returns whether neither a search nor a bearer is in progress.
+    fn is_idle(&self) -> bool {
+        !self.discovery.is_active()
+            && self.l2cap.state() == ObexState::Idle
+            && self.rfcomm.state() == ObexState::Idle
     }
 
     fn require_connected(&self) -> Result<(), Error> {

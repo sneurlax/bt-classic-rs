@@ -101,6 +101,7 @@ pub mod gap;
 pub mod hci;
 pub mod host;
 pub mod l2cap;
+pub mod links;
 pub mod ops;
 #[cfg(feature = "alloc")]
 pub mod owned_event;
@@ -137,6 +138,7 @@ pub use l2cap::{
     ErtmParams, L2capChannelParams, L2capMode, L2capModeMask, MIN_DYNAMIC_CID, MIN_MTU, OwnerId,
     Psm, PsmPolicy, RX_OVERRUN_LIMIT, ReliabilityCounters, SIGNALING_CID, SegmentedParams,
 };
+pub use links::{Link, Links};
 pub use ops::{
     ActionProfile, CoreEventHandler, DynCoreEventHandler, HostOps, Listening, ListeningProfile,
     Profile, Registrar, RoutedHandler, Timeline, assign_owner, dispatch,

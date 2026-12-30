@@ -258,6 +258,11 @@ stateDiagram-v2
 - Unknown option types (`0x00`-`0x7F`) receive an "Unknown Options" response
   containing only those offending option bytes. Hint options (`0x80`-`0xFF`)
   are ignored and never echoed.
+- A positive Configure Response states what this device will send: the requested
+  MTU and MPS, each bounded by the host's `L2CAP_MTU`, and in ERTM the peer's
+  requested `TxWindowSize` (§5.1, §5.4). What this device can receive is in its
+  own Configure Request and must not lower any of those values, because a peer
+  may drop or refuse what exceeds the answer.
 - A negative Configure Response proposes values this device accepts rather than
   echoing the rejected ones (§7.1.4 rule 2): a rejected MTU is answered with the
   local receive MTU (at least 48), a rejected Flush Timeout with the local
@@ -619,9 +624,11 @@ frame format, sequence space, SAR, MPS, and FCS, but is not acknowledged.
   response is sent immediately and the replacement request is sent when the
   signaling channel frees.
 - **Positive ERTM configuration responses:** a successful Configure Response
-  must carry the Retransmission and Flow Control option (capped by the values
-  the peer offered) and the FCS option. A bare `Success` leaves the peer
-  without our receive window and MPS and is not accepted by all peers.
+  carries the Retransmission and Flow Control option (with the outgoing
+  `TxWindowSize` and `MPS` from the peer's request, `MPS` bounded by
+  `L2CAP_MTU`, plus our local timer values) and the FCS option. A bare
+  `Success` omits the responder's outgoing RFC parameters and is not accepted
+  by all peers.
 - **Simultaneous mode negotiation:** both sides may send Configure Requests with
   different modes before either sees the other. The §5.4 state-1 precedence
   rules resolve the crossing deterministically: Basic wins over ERTM, which wins

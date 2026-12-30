@@ -2,9 +2,9 @@ mod support;
 
 use bt_classic_core::{
     AssociationModel, AuthenticationFailurePolicy, ChannelState, DefaultHost, EncryptionEnabled,
-    Event, HostConfig, OobData, PsmPolicy, SecurityLevel, SecurityManager, SecurityNotice,
-    SecurityPolicy, SecurityRequestKind, SecurityRequirements, SecurityStage, SecurityState,
-    StoredLinkKey,
+    Event, HostConfig, OobData, PsmPolicy, SecurityAction, SecurityLevel, SecurityManager,
+    SecurityNotice, SecurityPolicy, SecurityRequestKind, SecurityRequirements, SecurityStage,
+    SecurityState, StoredLinkKey,
 };
 use bt_core::{
     AuthenticationRequirements, BdAddr, ClassOfDevice, ConnHandle, Duration, Error, Instant,
@@ -2639,4 +2639,166 @@ fn security_manager_reinitiates_authentication_after_a_non_bonded_failure() {
     security.service(later, &mut stack);
     assert_eq!(poll_one(&mut stack).opcode(), op::AUTHENTICATION_REQUESTED);
     assert_eq!(security.stage(), SecurityStage::Authenticating);
+}
+
+/// Forwards every host event to the manager.
+fn forward_events(stack: &mut DefaultHost, security: &mut SecurityManager) {
+    while let Some(event) = stack.poll_event() {
+        security.handle_event(&event);
+    }
+}
+
+/// Runs one service pass and returns the link key replies that it sent.
+fn link_key_replies(
+    stack: &mut DefaultHost,
+    controller: &FakeController,
+    security: &mut SecurityManager,
+    now: Instant,
+) -> Vec<(u16, BdAddr)> {
+    security.service(now, stack);
+    let mut replies = Vec::new();
+    loop {
+        let commands = controller.poll_commands(stack);
+        if commands.is_empty() {
+            return replies;
+        }
+        for command in commands {
+            controller.command_status(stack, now, command.opcode, Status::SUCCESS);
+            if matches!(
+                command.opcode,
+                op::LINK_KEY_REQUEST_REPLY | op::LINK_KEY_REQUEST_NEGATIVE_REPLY
+            ) {
+                let addr = command.packet[3..9].try_into().unwrap();
+                replies.push((command.opcode, BdAddr::new(addr)));
+            }
+        }
+    }
+}
+
+/// Connects two peers. `PEER` has just failed to authenticate, so its backoff
+/// of one second runs. `PEER_TWO` is bonded. The manager follows `PEER`.
+fn failing_and_bonded_peer(
+    controller: &FakeController,
+    now: Instant,
+) -> (DefaultHost, SecurityManager, [ConnHandle; 2]) {
+    let handles = [31, 32].map(|raw| ConnHandle::new(raw).unwrap());
+    let mut stack = initialized_with(controller, HostConfig::default(), now);
+    let mut security = SecurityManager::new(PinCode::new(b"1234").unwrap());
+    security
+        .store_link_key(StoredLinkKey::with_type(
+            PEER_TWO,
+            LinkKey::new([0x72; 16]),
+            LinkKeyType::AuthenticatedCombination,
+        ))
+        .unwrap();
+    establish_link(&mut stack, controller, now, handles[0], PEER);
+    establish_link(&mut stack, controller, now, handles[1], PEER_TWO);
+    security.on_connected(handles[0]);
+    controller.simple_pairing_complete(&mut stack, now, Status::AUTHENTICATION_FAILURE, PEER);
+    forward_events(&mut stack, &mut security);
+    assert!(security.failed());
+    security.service(now, &mut stack);
+    (stack, security, handles)
+}
+
+#[test]
+fn security_manager_holds_back_only_the_failing_peer() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let (mut stack, mut security, _) = failing_and_bonded_peer(&controller, now);
+    controller.link_key_request(&mut stack, now, PEER);
+    controller.link_key_request(&mut stack, now, PEER_TWO);
+    forward_events(&mut stack, &mut security);
+    assert_eq!(
+        link_key_replies(&mut stack, &controller, &mut security, now),
+        [(op::LINK_KEY_REQUEST_REPLY, PEER_TWO)]
+    );
+
+    let end = now.wrapping_add(Duration::from_millis(1_000));
+    assert_eq!(
+        link_key_replies(&mut stack, &controller, &mut security, end),
+        [(op::LINK_KEY_REQUEST_NEGATIVE_REPLY, PEER)]
+    );
+}
+
+#[test]
+fn security_manager_drops_only_the_replies_of_the_lost_link() {
+    let now = Instant::from_micros(0);
+    for follows_lost_link in [true, false] {
+        let controller = FakeController::default();
+        let (mut stack, mut security, handles) = failing_and_bonded_peer(&controller, now);
+        if !follows_lost_link {
+            security.on_connected(handles[1]);
+        }
+        controller.link_key_request(&mut stack, now, PEER);
+        controller.link_key_request(&mut stack, now, PEER_TWO);
+        controller.disconnection_complete(
+            &mut stack,
+            now,
+            Status::SUCCESS,
+            handles[0],
+            Status::REMOTE_USER_TERMINATED_CONNECTION,
+        );
+        forward_events(&mut stack, &mut security);
+
+        assert_eq!(
+            link_key_replies(&mut stack, &controller, &mut security, now),
+            [(op::LINK_KEY_REQUEST_REPLY, PEER_TWO)],
+            "follows the lost link: {follows_lost_link}"
+        );
+        // Nothing is left for the peer that is gone.
+        assert_eq!(security.pop_action(), None);
+    }
+}
+
+/// The controller can ask for a key while it still sets up the link, and the
+/// application may see that request and the link in the same pass.
+#[test]
+fn security_manager_answers_a_request_that_came_before_the_link() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut stack = initialized_with(&controller, HostConfig::default(), now);
+    let mut security = SecurityManager::new(PinCode::new(b"1234").unwrap());
+    controller.link_key_request(&mut stack, now, PEER);
+    forward_events(&mut stack, &mut security);
+
+    let handle = ConnHandle::new(31).unwrap();
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert_eq!(
+        link_key_replies(&mut stack, &controller, &mut security, now),
+        [(op::LINK_KEY_REQUEST_NEGATIVE_REPLY, PEER)]
+    );
+}
+
+#[test]
+fn security_manager_keeps_the_order_of_waiting_actions() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let (mut stack, mut security, handles) = failing_and_bonded_peer(&controller, now);
+    controller.link_key_request(&mut stack, now, PEER);
+    controller.link_key_request(&mut stack, now, PEER_TWO);
+    forward_events(&mut stack, &mut security);
+    security.disconnect(
+        handles[1],
+        bt_core::DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+
+    // The host is busy with an answer that the application gave by itself.
+    stack
+        .reply_link_key(PEER_TWO, &LinkKey::new([0x72; 16]), None)
+        .unwrap();
+    security.service(now, &mut stack);
+    let waiting: Vec<_> = core::iter::from_fn(|| security.pop_action()).collect();
+    assert!(
+        matches!(
+            waiting[..],
+            [
+                SecurityAction::RejectLinkKey { addr: PEER, .. },
+                SecurityAction::ReplyLinkKey { addr: PEER_TWO, .. },
+                SecurityAction::Disconnect { .. },
+            ]
+        ),
+        "{waiting:?}"
+    );
 }

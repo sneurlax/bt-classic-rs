@@ -25,7 +25,7 @@ use bt_classic_avrcp::{
     PlayStatus,
 };
 use bt_classic_core::{sdp::BROWSE_GROUP_LIST, sdp::ENCODING_UTF8, sdp::LANGUAGE_BASE_ATTRIBUTE_ID_LIST, sdp::LANGUAGE_ENGLISH, sdp::SERVICE_CLASS_ID_LIST, sdp::SERVICE_NAME, sdp::SERVICE_RECORD_HANDLE};
-use bt_core::{AuthenticationRequirements, BdAddr, ClassOfDevice, ConnHandle, Duration, EirAdvertisement, HostRejectReason, Instant, IoCapabilities, LinkKey, PinCode, Role, Status, well_known};
+use bt_core::{AuthenticationRequirements, BdAddr, ClassOfDevice, ConnHandle, Duration, EirAdvertisement, HostRejectReason, Instant, IoCapabilities, LinkKey, LinkKeyType, PinCode, Role, Status, well_known};
 use bt_classic_core::{Attribute, DeviceInfo, Event, Host, HostConfig, InquiryMode, InquiryParams, OwnerId, PairingAuthorization, PendingActions, RoutedEvent, RoutedHandler, ScanEnable, SdpConfig, SecurityConfig, SecurityManager, ServiceRecord, ServiceSet, StoredLinkKey, Value, dispatch, sdp_services_from_records};
 use bt_classic_embassy::Application;
 use defmt::{debug, info, warn};
@@ -279,7 +279,7 @@ pub struct App {
     /// Earliest time the next inquiry or page may start.
     next_attempt: Option<Instant>,
     /// A link key waiting to be persisted once the link is quiet.
-    pending_bond: Option<(BdAddr, LinkKey)>,
+    pending_bond: Option<(BdAddr, LinkKey, LinkKeyType)>,
     /// Whether the stored bond was rejected by the peer and has to be erased.
     forget_bond: bool,
 }
@@ -310,7 +310,7 @@ impl App {
                 bond.addr,
                 defmt::Display2Format(&bond.addr)
             );
-            let _ = security.store_link_key(StoredLinkKey::new(bond.addr, bond.key));
+            let _ = security.store_link_key(StoredLinkKey::with_type(bond.addr, bond.key, bond.key_type));
         } else if bonds.is_some() && !IGNORE_STORED_BOND {
             info!("bond: none stored; the first pairing will be saved");
         }
@@ -370,12 +370,12 @@ impl App {
     }
 
     /// Records a freshly generated link key for the quiet path to persist.
-    fn remember_bond(&mut self, addr: BdAddr, key: LinkKey) {
+    fn remember_bond(&mut self, addr: BdAddr, key: LinkKey, key_type: LinkKeyType) {
         if !self.is_our_peer(addr) {
             info!("bond: ignoring the link key for unknown {}", addr);
             return;
         }
-        self.pending_bond = Some((addr, key));
+        self.pending_bond = Some((addr, key, key_type));
     }
 
     /// Forgets the stored link keys and asks for the stored record to be erased.
@@ -411,7 +411,7 @@ impl App {
             }
         }
 
-        let Some((addr, key)) = self.pending_bond else {
+        let Some((addr, key, key_type)) = self.pending_bond else {
             return;
         };
         let Some(bonds) = self.bonds.as_mut() else {
@@ -419,7 +419,7 @@ impl App {
             self.pending_bond = None;
             return;
         };
-        match bonds.save(addr, key) {
+        match bonds.save(addr, key, key_type) {
             Ok(()) => {
                 info!("bond: link key stored for {}", addr);
                 self.bonded = Some(addr);
@@ -845,7 +845,7 @@ impl Application for App {
                     defmt::Display2Format(addr),
                     key_type
                 );
-                self.remember_bond(*addr, *key);
+                self.remember_bond(*addr, *key, *key_type);
             }
             Event::AuthenticationComplete {
                 addr,

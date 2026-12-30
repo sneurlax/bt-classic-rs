@@ -1,21 +1,23 @@
-//! The persisted bond record: magic, sequence, address, key, and CRC-32.
+//! The persisted bond record: magic, sequence, address, key, key type, and
+//! CRC-32.
 //!
 //! The record is self-describing so the flash-backed bond store can pick the
 //! newest of two sectors and reject a torn write without trusting the flash
 //! contents. Its length is a multiple of four because the ESP32 flash driver
 //! reads and writes whole words.
 
-use bt_core::{BdAddr, LinkKey};
+use bt_core::{BdAddr, LinkKey, LinkKeyType};
 
-/// Marks a record written by this firmware.
-const MAGIC: [u8; 4] = *b"BND1";
+/// Marks a record written by this firmware. Records with `BND1` have no key
+/// type.
+const MAGIC: [u8; 4] = *b"BND2";
 
-/// Number of bytes in a record: magic, sequence, address, key, two padding
-/// bytes, and CRC-32. Kept word-aligned for the flash driver.
+/// Number of bytes in a record: magic, sequence, address, key, key type, one
+/// padding byte, and CRC-32. Kept word-aligned for the flash driver.
 pub const RECORD_LEN: usize = 36;
 
 /// Offset of the CRC-32, which covers everything before it. Also the end of
-/// the meaningful data; the two bytes before it are padding.
+/// the meaningful data; the byte before it is padding.
 const CRC_OFFSET: usize = 32;
 
 /// A stored pairing.
@@ -28,6 +30,9 @@ pub struct Bond {
     pub addr: BdAddr,
     /// The link key the controller generated for it.
     pub key: LinkKey,
+    /// The type of the key. Without it, nobody knows how strong the key is, and
+    /// the security manager does not use it.
+    pub key_type: LinkKeyType,
     /// The record's sequence number, used to pick the newest sector.
     pub sequence: u32,
 }
@@ -38,7 +43,8 @@ pub fn encode(bond: &Bond, record: &mut [u8; RECORD_LEN]) {
     record[4..8].copy_from_slice(&bond.sequence.to_le_bytes());
     record[8..14].copy_from_slice(&bond.addr.octets());
     record[14..30].copy_from_slice(bond.key.as_bytes());
-    record[30..32].fill(0);
+    record[30] = bond.key_type.to_hci();
+    record[31] = 0;
     let crc = crc32(&record[..CRC_OFFSET]);
     record[CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
 }
@@ -62,6 +68,7 @@ pub fn decode(record: &[u8; RECORD_LEN]) -> Option<Bond> {
     Some(Bond {
         addr: BdAddr::new(addr),
         key: LinkKey::new(key),
+        key_type: LinkKeyType::from_hci(record[30])?,
         sequence,
     })
 }

@@ -94,7 +94,7 @@ use bt_classic_hfp::{
 use bt_classic_hsp::{HspConfig, HspCore, HspEvent};
 use bt_core::{
     AuthenticationRequirements, BdAddr, ClassOfDevice, ConnHandle, Duration, Error, Instant,
-    IoCapabilities, LinkKey, Role, Status,
+    IoCapabilities, LinkKey, LinkKeyType, Role, Status,
 };
 use static_cell::StaticCell;
 
@@ -367,7 +367,7 @@ struct Options {
     supervision_timeout: Option<u16>,
     /// A previously generated link key to offer for `target`, so a rerun does
     /// not have to pair again.
-    link_key: Option<LinkKey>,
+    link_key: Option<(LinkKey, LinkKeyType)>,
     /// Keep the HFP/HSP call path narrowband instead of negotiating mSBC.
     cvsd: bool,
 }
@@ -429,14 +429,14 @@ impl AudioSourceApp {
     fn new(
         target: Option<BdAddr>,
         selection: Selection,
-        link_key: Option<LinkKey>,
+        link_key: Option<(LinkKey, LinkKeyType)>,
         wideband: bool,
     ) -> Self {
         let mut security = security_manager("BT_AUDIO_PIN");
-        if let (Some(addr), Some(key)) = (target, link_key) {
+        if let (Some(addr), Some((key, key_type))) = (target, link_key) {
             // A key from a previous run lets the controller answer the
             // `LinkKey Request` without going through pairing again.
-            let _ = security.store_link_key(StoredLinkKey::new(addr, key));
+            let _ = security.store_link_key(StoredLinkKey::with_type(addr, key, key_type));
         }
         let mut hfp_config =
             HfpConfig::audio_gateway(bt_classic_hfp::ServerChannel::new(HFP_CHANNEL).unwrap())
@@ -1341,8 +1341,14 @@ impl Application for AudioSourceApp {
         // The link key is secret material and stays redacted in `Debug`/defmt.
         // Print it explicitly here so a rerun can pass it back with
         // `--link-key` instead of pairing again.
-        if let Event::LinkKeyNotification { addr, key, .. } = &event {
-            let hex = common::format_link_key(key);
+        if let Event::LinkKeyNotification { addr, .. } = &event
+            && let Some(StoredLinkKey {
+                key,
+                key_type: Some(key_type),
+                ..
+            }) = self.security.link_key(*addr)
+        {
+            let hex = common::format_link_key(&key, key_type);
             println!("link key for {addr}: {hex}");
             println!("rerun with `--link-key {hex}` to skip pairing with this device");
         }
@@ -1506,8 +1512,8 @@ fn usage() -> ! {
         "  --a2dp | --hfp | --hsp       shorthand for --profile\n",
         "  --supervision-timeout <secs> link supervision timeout, 0 disables\n",
         "                               (default: 5.12 s)\n",
-        "  --link-key <hex>             128-bit link key from a previous run\n",
-        "                               (32 hex digits), skips pairing\n",
+        "  --link-key <hex>             link key and its type from a previous run\n",
+        "                               (34 hex digits), skips pairing\n",
         "  --cvsd                        keep HFP/HSP narrowband instead of\n",
         "                               negotiating mSBC wideband speech"
     ));

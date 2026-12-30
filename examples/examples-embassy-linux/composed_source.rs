@@ -27,7 +27,7 @@ use bt_classic_hfp::{DEFAULT_PCM_SAMPLES, HfpConfig};
 use bt_classic_hsp::HspConfig;
 use bt_core::{
     AuthenticationRequirements, BdAddr, ClassOfDevice, Error, Instant, IoCapabilities, LinkKey,
-    Role,
+    LinkKeyType, Role,
 };
 use static_cell::StaticCell;
 
@@ -88,10 +88,10 @@ struct ComposedApp {
 }
 
 impl ComposedApp {
-    fn new(target: Option<BdAddr>, link_key: Option<LinkKey>) -> Self {
+    fn new(target: Option<BdAddr>, link_key: Option<(LinkKey, LinkKeyType)>) -> Self {
         let mut security = security_manager("BT_AUDIO_PIN");
-        if let (Some(addr), Some(key)) = (target, link_key) {
-            let _ = security.store_link_key(StoredLinkKey::new(addr, key));
+        if let (Some(addr), Some((key, key_type))) = (target, link_key) {
+            let _ = security.store_link_key(StoredLinkKey::with_type(addr, key, key_type));
         }
 
         let mut config = Config::default();

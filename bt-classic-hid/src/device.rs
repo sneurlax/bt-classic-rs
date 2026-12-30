@@ -692,10 +692,24 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
             }
             OpenedChannel::Unknown => return Ok(()),
         }
-        if psm == CONTROL_CHANNEL_PSM {
-            self.control = Some(cid);
+        // Both sides may have opened this channel. Both ends keep the one of the
+        // host.
+        let slot = if psm == CONTROL_CHANNEL_PSM {
+            &mut self.control
         } else {
-            self.interrupt = Some(cid);
+            &mut self.interrupt
+        };
+        let surplus = if direction == ChannelDirection::Outbound && slot.is_some() {
+            Some(cid)
+        } else {
+            slot.replace(cid)
+        };
+        if let Some(surplus) = surplus {
+            self.setup.close(surplus);
+            self.push_action(QueuedAction::L2capDisconnect(surplus))?;
+        }
+        if surplus == Some(cid) {
+            return Ok(());
         }
         self.mtu = mtu;
         info!(

@@ -983,10 +983,25 @@ impl<
             }
             OpenedChannel::Unknown => return Ok(()),
         }
-        if psm == CONTROL_CHANNEL_PSM {
-            self.links[index].control = Some(cid);
+        // Both sides may have opened this channel. Both ends keep the one of the
+        // host.
+        let link = &mut self.links[index];
+        let slot = if psm == CONTROL_CHANNEL_PSM {
+            &mut link.control
         } else {
-            self.links[index].interrupt = Some(cid);
+            &mut link.interrupt
+        };
+        let surplus = if direction == ChannelDirection::Inbound && slot.is_some() {
+            Some(cid)
+        } else {
+            slot.replace(cid)
+        };
+        if let Some(surplus) = surplus {
+            link.setup.close(surplus);
+            self.push_action(QueuedAction::L2capDisconnect(surplus))?;
+        }
+        if surplus == Some(cid) {
+            return Ok(());
         }
         self.links[index].mtu = mtu;
         info!(

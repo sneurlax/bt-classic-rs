@@ -9,20 +9,21 @@ mod support;
 use bt_classic_a2dp::{A2dpSource, AVDTP_PSM, SourceConfig};
 use bt_classic_avrcp::{AvrcpConfig, AvrcpController, BROWSING_PSM, CONTROL_PSM};
 use bt_classic_core::{
-    ChannelDirection, ChannelId, ConnectionResult, Event, L2capAction, L2capChannelParams,
-    PendingActions,
+    ChannelDirection, ChannelId, ConnectionResult, EncryptionEnabled, Event, L2capAction,
+    L2capChannelParams, PendingActions, sdp::SDP_PSM,
 };
 use bt_classic_hfp::{DefaultHfpHandsFree, HfpConfig, HfpFacade};
 use bt_classic_hid::{
     CONTROL_PSM as HID_CONTROL_PSM, DefaultHidDevice, DefaultHidHost, HidDeviceConfig,
-    HidHostConfig, INTERRUPT_PSM as HID_INTERRUPT_PSM,
+    HidHostConfig, HidState, INTERRUPT_PSM as HID_INTERRUPT_PSM,
 };
 use bt_classic_hsp::{DefaultHspHeadset, HspConfig, HspFacade};
 use bt_classic_obex::{BipClientConfig, DefaultBipClient};
+use bt_classic_pan::{DefaultPan, PanConfig, PanRole, bnep};
 use bt_classic_rfcomm::{DefaultRfcommSession, RfcommConfig};
 use bt_classic_spp::{DefaultSpp, SppConfig};
 use bt_classic_tests::support::pcm as shared_pcm;
-use bt_core::{ConnHandle, Instant};
+use bt_core::{BdAddr, ConnHandle, Instant, Role};
 use support::{fake_controller::FakeController, stack::initialized};
 
 const MTU: u16 = 672;
@@ -275,10 +276,27 @@ enum Facade {
     Hsp(Box<DefaultHspHeadset<'static>>),
     HidHost(Box<DefaultHidHost>),
     HidDevice(Box<DefaultHidDevice>),
+    Pan(Box<DefaultPan>),
 }
 
 impl Facade {
-    fn all() -> [Self; 9] {
+    fn all() -> [Self; 10] {
+        let mut pan = DefaultPan::new(PanConfig {
+            role: PanRole::Nap,
+            ..PanConfig::default()
+        })
+        .expect("PAN configuration");
+        pan.listen(Instant::ZERO).expect("PAN listen");
+        pan.handle_core_event(
+            Instant::ZERO,
+            &Event::Connected {
+                handle: handle(),
+                addr: BdAddr::new([1, 2, 3, 4, 5, 6]),
+                role: Role::Peripheral,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .expect("PAN connected");
         [
             Self::A2dp(Box::new(source())),
             Self::Avrcp(Box::new(controller())),
@@ -307,6 +325,7 @@ impl Facade {
                 DefaultHidDevice::new(HidDeviceConfig::default())
                     .expect("HID device configuration"),
             )),
+            Self::Pan(Box::new(pan)),
         ]
     }
 
@@ -323,6 +342,7 @@ impl Facade {
             Self::HidHost(_) | Self::HidDevice(_) => {
                 psm == HID_CONTROL_PSM || psm == HID_INTERRUPT_PSM
             }
+            Self::Pan(_) => psm == bnep::PSM,
         }
     }
 
@@ -383,6 +403,12 @@ impl Facade {
                     .expect("HID device must accept the event");
                 profile.poll_action().is_some()
             }
+            Self::Pan(profile) => {
+                profile
+                    .handle_core_event(now, event)
+                    .expect("PAN must accept the event");
+                profile.poll_action().is_some()
+            }
         }
     }
 }
@@ -393,6 +419,7 @@ fn every_facade_ignores_channels_it_does_not_own() {
     let handle = handle();
     let cid = ChannelId::new(0x0060).unwrap();
     let psms = [
+        SDP_PSM,
         AVDTP_PSM,
         CONTROL_PSM,
         BROWSING_PSM,
@@ -400,6 +427,7 @@ fn every_facade_ignores_channels_it_does_not_own() {
         bt_classic_rfcomm::PSM,
         HID_CONTROL_PSM,
         HID_INTERRUPT_PSM,
+        bnep::PSM,
     ];
 
     for psm in psms {
@@ -432,4 +460,42 @@ fn every_facade_ignores_channels_it_does_not_own() {
             }
         }
     }
+}
+
+#[test]
+fn idle_hid_host_after_cancel_ignores_foreign_sdp_channel() {
+    let now = Instant::ZERO;
+    let handle = handle();
+    let mut host = DefaultHidHost::new(HidHostConfig {
+        security: None,
+        ..HidHostConfig::default()
+    })
+    .expect("HID host configuration");
+    host.handle_core_event(
+        now,
+        &Event::Connected {
+            handle,
+            addr: BdAddr::new([1, 2, 3, 4, 5, 6]),
+            role: Role::Central,
+            encryption: EncryptionEnabled::Off,
+        },
+    )
+    .unwrap();
+    host.connect(now, handle).unwrap();
+    host.disconnect(now, handle).unwrap();
+    assert_eq!(host.state(handle), Some(HidState::Idle));
+
+    host.handle_core_event(
+        now,
+        &Event::L2capChannelOpened {
+            handle,
+            cid: ChannelId::new(0x0041).unwrap(),
+            psm: SDP_PSM,
+            mtu: MTU,
+            direction: ChannelDirection::Outbound,
+        },
+    )
+    .unwrap();
+    assert!(host.poll_action().is_none());
+    assert_eq!(host.state(handle), Some(HidState::Idle));
 }

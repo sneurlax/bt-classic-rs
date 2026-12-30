@@ -153,8 +153,10 @@ Server (`PanConfig::role = Nap` or `Gn`):
 4. Frames flow in both directions.
 
 The setup handshake and discovery have a `connect_timeout` deadline. A
-timeout, a rejected setup, or a closed channel reports `SetupFailed` or
-`Disconnected` and tears the connection down.
+timeout reports `Error(Timeout)`, a rejected setup `SetupFailed`, and a refused
+or closed channel `Disconnected`. Each of them tears the connection down.
+`disconnect` also ends a setup that is still running, and a `connect` right
+after it starts a new one.
 
 ## Known pitfalls
 

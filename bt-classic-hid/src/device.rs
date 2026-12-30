@@ -11,8 +11,9 @@ use bt_core::{debug, info, warn};
 use bt_core::collections::{Deque, Vec};
 
 use bt_classic_core::{
-    ChannelDirection, ChannelId, ConnectionResult, CoreEventHandler, DefaultHost, Event, HostOps,
-    L2capAction, L2capEvent, LinkEvent, OwnerId, Psm, Registrar, SecurityState, Timeline,
+    ChannelDirection, ChannelId, ChannelSetup, ConnectionResult, CoreEventHandler, DefaultHost,
+    Event, HostOps, L2capAction, L2capEvent, LinkEvent, OpenedChannel, OwnerId, Psm, Registrar,
+    SecurityState, Timeline,
 };
 use bt_core::{BdAddr, ConnHandle, Error as CoreError, Instant, Status};
 
@@ -53,6 +54,8 @@ pub struct HidDevice<
     untracked_security: UntrackedSecurity<{ DefaultHost::CONNECTION_CAPACITY }>,
     awaiting_security: bool,
     connect_requested: bool,
+    connected_emitted: bool,
+    setup: ChannelSetup,
     control: Option<ChannelId>,
     interrupt: Option<ChannelId>,
     mtu: u16,
@@ -100,6 +103,8 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
             untracked_security: UntrackedSecurity::new(),
             awaiting_security: false,
             connect_requested: false,
+            connected_emitted: false,
+            setup: ChannelSetup::new(),
             control: None,
             interrupt: None,
             mtu: 0,
@@ -206,7 +211,8 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
     ///
     /// The ACL link must already be established and reported through
     /// [`bt_classic_core::Event::Connected`]. The host must have bonded to this
-    /// device for the connection to be accepted.
+    /// device for the connection to be accepted. After [`Self::disconnect`] the
+    /// connection starts once the old channels are closed.
     pub fn connect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
         if let Some(current) = self.handle {
@@ -225,6 +231,9 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
             "reconnect initiate",
             text("application requested the HID channels")
         );
+        if self.state == HidState::Disconnecting {
+            return Ok(());
+        }
         if !self.security_satisfied() {
             self.require_security();
             return Ok(());
@@ -232,9 +241,11 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
         self.queue_connect(ChannelKind::Control)
     }
 
-    /// Closes both HID channels.
+    /// Closes both HID channels, also when they are still opening.
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
+        self.give_up_opening()?;
         let control = self.control;
         let interrupt = self.interrupt;
         if control.is_none() && interrupt.is_none() {
@@ -386,7 +397,13 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
                     direction,
                 } => self.on_channel_opened(handle, cid, psm, mtu, direction),
                 L2capEvent::Data { cid, data, .. } => self.on_data(cid, data),
-                L2capEvent::Closed { cid, reason, .. } => self.on_channel_closed(cid, reason),
+                L2capEvent::Closed {
+                    handle,
+                    cid,
+                    psm,
+                    direction,
+                    reason,
+                } => self.on_channel_closed(handle, cid, psm, direction, reason),
                 L2capEvent::TxReady { .. } => Ok(()),
             };
         }
@@ -433,6 +450,7 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
                     psm,
                     params,
                 } => {
+                    self.setup.sent(psm);
                     return Some(L2capAction::Connect {
                         handle,
                         psm,
@@ -584,15 +602,14 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
-        let was_connected = self.control.is_some()
-            || self.interrupt.is_some()
-            || matches!(self.state, HidState::Connected | HidState::Disconnecting);
+        let was_connected = self.connected_emitted;
         self.reset_connection();
         self.handle = None;
         self.addr = None;
         self.security = SecurityState::NONE;
         self.awaiting_security = false;
         self.connect_requested = false;
+        self.setup = ChannelSetup::new();
         if was_connected {
             self.emit(QueuedEvent::Disconnected { handle, reason });
         }
@@ -607,7 +624,14 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
         self.security = state;
         if self.awaiting_security && self.security_satisfied() {
             self.awaiting_security = false;
-            if self.connect_requested && self.control.is_none() && self.handle.is_some() {
+            if self.connect_requested
+                && self.control.is_none()
+                && self.handle.is_some()
+                && matches!(
+                    self.state,
+                    HidState::WaitingForSecurity | HidState::WaitingForLink
+                )
+            {
                 self.queue_connect(ChannelKind::Control)?;
             }
         }
@@ -642,12 +666,10 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
                 result: ConnectionResult::SecurityBlock,
             });
         }
-        let taken = if psm == CONTROL_CHANNEL_PSM {
-            self.control.is_some()
-        } else {
-            self.interrupt.is_some()
-        };
-        if taken {
+        if self.state == HidState::Disconnecting
+            || self.is_open(psm)
+            || !self.setup.accept(psm, cid)
+        {
             return self.push_action(QueuedAction::L2capReject {
                 cid,
                 result: ConnectionResult::NoResourcesAvailable,
@@ -678,7 +700,13 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
-        self.bind(handle);
+        match self.setup.on_channel_opened(cid, psm, direction) {
+            OpenedChannel::Wanted => self.bind(handle),
+            OpenedChannel::Unwanted => {
+                return self.push_action(QueuedAction::L2capDisconnect(cid));
+            }
+            OpenedChannel::Unknown => return Ok(()),
+        }
         if psm == CONTROL_CHANNEL_PSM {
             self.control = Some(cid);
         } else {
@@ -710,6 +738,7 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
             && self.state != HidState::Connected
         {
             self.state = HidState::Connected;
+            self.connected_emitted = true;
             let Some(handle) = self.handle else {
                 return Ok(());
             };
@@ -718,33 +747,87 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
         Ok(())
     }
 
-    fn on_channel_closed(&mut self, cid: ChannelId, reason: Status) -> Result<(), Error> {
-        if self.control != Some(cid) && self.interrupt != Some(cid) {
+    fn on_channel_closed(
+        &mut self,
+        handle: ConnHandle,
+        cid: ChannelId,
+        psm: u16,
+        direction: ChannelDirection,
+        reason: Status,
+    ) -> Result<(), Error> {
+        if psm != CONTROL_CHANNEL_PSM && psm != INTERRUPT_CHANNEL_PSM {
             return Ok(());
         }
-        let Some(handle) = self.handle else {
+        if self.handle != Some(handle) {
             return Ok(());
-        };
+        }
+        if self.control == Some(cid) || self.interrupt == Some(cid) {
+            self.setup.close(cid);
+        }
+        let refused = self.setup.on_channel_closed(cid, psm, direction);
+        if self.control == Some(cid) {
+            self.control = None;
+        } else if self.interrupt == Some(cid) {
+            self.interrupt = None;
+        } else if !refused || self.is_open(psm) {
+            if self.state != HidState::Connecting
+                || self.control.is_some()
+                || self.interrupt.is_some()
+                || self.setup.is_opening()
+            {
+                return Ok(());
+            }
+            if !self.connect_requested {
+                // The host gave up before a channel was open.
+                self.state = HidState::Idle;
+                return Ok(());
+            }
+        }
         info!(
             "hidp",
             "channel down",
             u16("cid", cid.raw()),
             u8("reason", reason.raw())
         );
-        let was_connected = self.control.is_some()
-            || self.interrupt.is_some()
-            || matches!(self.state, HidState::Connected | HidState::Disconnecting);
-        let other = if self.control == Some(cid) {
-            self.interrupt
-        } else {
-            self.control
-        };
-        self.reset_connection();
-        if let Some(other) = other {
-            let _ = self.push_action(QueuedAction::L2capDisconnect(other));
+        // One channel is useless without the other.
+        let disconnecting = self.state == HidState::Disconnecting;
+        for other in [self.control.take(), self.interrupt.take()]
+            .into_iter()
+            .flatten()
+        {
+            self.setup.close(other);
+            if !disconnecting {
+                let _ = self.push_action(QueuedAction::L2capDisconnect(other));
+            }
         }
-        if was_connected {
+        let _ = self.give_up_opening();
+        let was_connected = core::mem::take(&mut self.connected_emitted);
+        let requested = core::mem::take(&mut self.connect_requested);
+        // `connect` was called after `disconnect`.
+        let restart = disconnecting && requested;
+        self.reset_connection();
+        if was_connected || (requested && !restart) {
             self.emit(QueuedEvent::Disconnected { handle, reason });
+        }
+        if restart {
+            return self.connect(self.now, handle);
+        }
+        Ok(())
+    }
+
+    const fn is_open(&self, psm: u16) -> bool {
+        match psm {
+            CONTROL_CHANNEL_PSM => self.control.is_some(),
+            _ => self.interrupt.is_some(),
+        }
+    }
+
+    /// Stops waiting for channels that are still opening.
+    fn give_up_opening(&mut self) -> Result<(), Error> {
+        self.actions
+            .retain(|action| !matches!(action, QueuedAction::L2capConnect { .. }));
+        while let Some(cid) = self.setup.give_up() {
+            self.push_action(QueuedAction::L2capDisconnect(cid))?;
         }
         Ok(())
     }
@@ -999,6 +1082,7 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
             ChannelKind::Interrupt => (INTERRUPT_CHANNEL_PSM, self.config.interrupt_params),
         };
         self.state = HidState::Connecting;
+        self.setup.request(psm);
         self.push_action(QueuedAction::L2capConnect {
             handle,
             psm,
@@ -1070,6 +1154,7 @@ impl<const REPORT: usize, const ACTIONS: usize, const EVENTS: usize, const OUT: 
         self.idle = self.config.idle;
         self.awaiting_report = None;
         self.deadline = None;
+        self.connected_emitted = false;
         self.state = HidState::Idle;
     }
 
@@ -1311,10 +1396,22 @@ mod tests {
     /// A BIOS sets boot protocol. The operating system expects report protocol.
     #[test]
     fn a_new_connection_starts_in_the_configured_protocol() {
-        let mut device = DefaultHidDevice::new(HidDeviceConfig::default()).unwrap();
+        let mut device = DefaultHidDevice::new(HidDeviceConfig {
+            security: None,
+            ..HidDeviceConfig::default()
+        })
+        .unwrap();
         let cid = ChannelId::new(0x40).unwrap();
         for link_goes_down in [false, true] {
             link_up(&mut device, COMPUTER);
+            input(
+                &mut device,
+                Event::L2capChannelRequest {
+                    handle: COMPUTER,
+                    cid,
+                    psm: CONTROL_CHANNEL_PSM,
+                },
+            );
             input(
                 &mut device,
                 Event::L2capChannelOpened {
@@ -1354,5 +1451,147 @@ mod tests {
             }
             assert_eq!((device.protocol(), device.idle()), (Protocol::Report, 0));
         }
+    }
+
+    #[test]
+    fn given_up_control_refusal_does_not_abort_next_connect() {
+        let mut device = DefaultHidDevice::new(HidDeviceConfig {
+            security: None,
+            ..HidDeviceConfig::default()
+        })
+        .unwrap();
+        link_up(&mut device, COMPUTER);
+        device.connect(Instant::ZERO, COMPUTER).unwrap();
+        assert!(matches!(
+            device.poll_action(),
+            Some(L2capAction::Connect {
+                psm: CONTROL_CHANNEL_PSM,
+                ..
+            })
+        ));
+        device.disconnect(Instant::ZERO).unwrap();
+        device.connect(Instant::ZERO, COMPUTER).unwrap();
+        assert!(matches!(
+            device.poll_action(),
+            Some(L2capAction::Connect {
+                psm: CONTROL_CHANNEL_PSM,
+                ..
+            })
+        ));
+
+        // Attempt 1 is refused before opening; Attempt 2 stays alive and opens.
+        input(
+            &mut device,
+            Event::L2capChannelClosed {
+                handle: COMPUTER,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: CONTROL_CHANNEL_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+            },
+        );
+        assert_eq!(device.state(), HidState::Connecting);
+        assert!(device.poll_event().is_none());
+
+        input(
+            &mut device,
+            Event::L2capChannelOpened {
+                handle: COMPUTER,
+                cid: ChannelId::new(0x41).unwrap(),
+                psm: CONTROL_CHANNEL_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        );
+        assert!(matches!(
+            device.poll_action(),
+            Some(L2capAction::Connect {
+                psm: INTERRUPT_CHANNEL_PSM,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn passive_half_open_drop_and_foreign_security_or_psm_do_not_corrupt_device() {
+        let mut device = DefaultHidDevice::new(HidDeviceConfig {
+            security: None,
+            ..HidDeviceConfig::default()
+        })
+        .unwrap();
+        let control = ChannelId::new(0x40).unwrap();
+        link_up(&mut device, COMPUTER);
+        input(
+            &mut device,
+            Event::L2capChannelRequest {
+                handle: COMPUTER,
+                cid: control,
+                psm: CONTROL_CHANNEL_PSM,
+            },
+        );
+        let _ = device.poll_action();
+        input(
+            &mut device,
+            Event::L2capChannelOpened {
+                handle: COMPUTER,
+                cid: control,
+                psm: CONTROL_CHANNEL_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        );
+        assert_eq!(device.state(), HidState::Connecting);
+        assert!(device.poll_event().is_none());
+
+        // Foreign PSM close is ignored while connecting.
+        input(
+            &mut device,
+            Event::L2capChannelClosed {
+                handle: COMPUTER,
+                cid: ChannelId::new(0x50).unwrap(),
+                psm: 0x0019,
+                direction: ChannelDirection::Outbound,
+                reason: Status::SUCCESS,
+            },
+        );
+        assert_eq!(device.state(), HidState::Connecting);
+
+        // Passive half-open drop emits no Disconnected.
+        input(
+            &mut device,
+            Event::L2capChannelClosed {
+                handle: COMPUTER,
+                cid: control,
+                psm: CONTROL_CHANNEL_PSM,
+                direction: ChannelDirection::Inbound,
+                reason: Status::SUCCESS,
+            },
+        );
+        assert_eq!(device.state(), HidState::Idle);
+        assert!(device.poll_event().is_none());
+
+        // Security change while already Connecting must not emit a duplicate Connect.
+        let mut secure_device = DefaultHidDevice::new(HidDeviceConfig::default()).unwrap();
+        link_up(&mut secure_device, COMPUTER);
+        security_changed(&mut secure_device, COMPUTER, SECURE);
+        secure_device.connect(Instant::ZERO, COMPUTER).unwrap();
+        assert!(matches!(
+            secure_device.poll_action(),
+            Some(L2capAction::Connect {
+                psm: CONTROL_CHANNEL_PSM,
+                ..
+            })
+        ));
+        input(
+            &mut secure_device,
+            Event::SecurityRequired {
+                handle: COMPUTER,
+                addr: BdAddr::NULL,
+                psm: 0x0003,
+                requirements: bt_classic_core::SecurityRequirements::encrypted(),
+            },
+        );
+        security_changed(&mut secure_device, COMPUTER, SECURE);
+        assert!(secure_device.poll_action().is_none());
     }
 }

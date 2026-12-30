@@ -72,6 +72,9 @@ Where the implementation lives. Paths are relative to the repository root.
 - `bt-classic-core/src/pending.rs` — `PendingActions` and its `PendingL2cap`,
   `PendingSco`, and `PendingSdp` queues: bounded retries for L2CAP
   connects/sends/disconnects, SCO sends, and SDP connects/disconnects.
+- `bt-classic-core/src/setup.rs` — `ChannelSetup`, which tells a facade whether a
+  channel that opened or closed belongs to its current attempt. HID and PAN use
+  it.
 - `bt-classic-core/src/sdp/` — elements, PDUs, server, client, the registry
   (`Service`/`ServiceSet`), the `sdp_services!` database composition macro, and
   record-handle ranges. `Uuid` and `well_known` live in `bt-core`.

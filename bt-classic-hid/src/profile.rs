@@ -131,7 +131,8 @@ pub enum HidEvent<'a> {
         /// ACL connection handle.
         handle: ConnHandle,
     },
-    /// The HID connection closed.
+    /// The HID connection closed, or the peer did not accept the one that `connect`
+    /// asked for.
     Disconnected {
         /// ACL connection handle.
         handle: ConnHandle,

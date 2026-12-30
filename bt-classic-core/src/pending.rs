@@ -617,8 +617,16 @@ impl PendingSdp {
         handle: ConnHandle,
         owner: OwnerId,
     ) -> Result<(), Error> {
+        // A connect, search, or continuation that still waits for the link's
+        // one SDP client belongs to the abandoned search. Drop all three so
+        // they cannot run after this owner gives up or restarts.
+        self.connects.retain(|queued| *queued != (handle, owner));
+        self.searches
+            .retain(|queued| (queued.handle, queued.owner) != (handle, owner));
+        self.continues.retain(|queued| *queued != (handle, owner));
         match stack.sdp_disconnect_for(handle, owner) {
-            Ok(()) | Err(Error::NotFound) => Ok(()),
+            // The client of another owner means that this one has none.
+            Ok(()) | Err(Error::NotFound | Error::NotOwner) => Ok(()),
             Err(Error::WouldBlock) => {
                 if !self
                     .disconnects
@@ -673,6 +681,9 @@ impl PendingSdp {
         owner: OwnerId,
     ) -> Result<(), Error> {
         let _ = now;
+        // Starting a search means this owner already has an open SDP channel on
+        // `handle`, so any deferred connect from a restarted attempt is stale.
+        self.connects.retain(|queued| *queued != (handle, owner));
         match stack.sdp_search_attributes_for(handle, pattern, attributes, max_bytes, owner) {
             Ok(()) => Ok(()),
             Err(Error::WouldBlock) => {
@@ -1412,6 +1423,58 @@ mod tests {
         fake.calls.borrow_mut().clear();
         pending.retry(&mut fake, now).unwrap();
         assert_eq!(&*fake.calls.borrow(), &["sdp_disconnect", "sdp_disconnect"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn sdp_search_and_disconnect_prune_stale_deferred_connects() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let first = OwnerId::new(1);
+        let second = OwnerId::new(2);
+        let pattern = [Uuid::Uuid16(0x1101)];
+        let attributes = [AttributeRange::single(0x0000)];
+        let mut fake = Fake::default();
+        let mut pending = PendingSdp::new();
+
+        // Both owners wait on the link's single SDP client. When `first`
+        // adopts an already-opening channel and issues its search, only
+        // `first`'s stale queued connect is dropped.
+        fake.sdp_defer.set(true);
+        pending.connect_for(&mut fake, now, handle, first).unwrap();
+        pending.connect_for(&mut fake, now, handle, second).unwrap();
+        fake.sdp_defer.set(false);
+        fake.calls.borrow_mut().clear();
+        fake.sdp_owners.borrow_mut().clear();
+        pending
+            .search_attributes_for(&mut fake, now, handle, &pattern, &attributes, 672, first)
+            .unwrap();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(
+            &*fake.calls.borrow(),
+            &["sdp_search_attributes", "sdp_connect"]
+        );
+        assert_eq!(&*fake.sdp_owners.borrow(), &[first, second]);
+        assert!(pending.is_empty());
+
+        // Disconnecting an owner drops its waiting connect, search, and
+        // continuation without disturbing another owner's connect.
+        fake.sdp_defer.set(true);
+        pending.connect_for(&mut fake, now, handle, first).unwrap();
+        pending
+            .search_attributes_for(&mut fake, now, handle, &pattern, &attributes, 672, first)
+            .unwrap();
+        pending
+            .continue_transaction_for(&mut fake, now, handle, first)
+            .unwrap();
+        pending.connect_for(&mut fake, now, handle, second).unwrap();
+        fake.sdp_defer.set(false);
+        fake.calls.borrow_mut().clear();
+        fake.sdp_owners.borrow_mut().clear();
+        pending.disconnect_for(&mut fake, handle, first).unwrap();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.calls.borrow(), &["sdp_disconnect", "sdp_connect"]);
+        assert_eq!(&*fake.sdp_owners.borrow(), &[first, second]);
         assert!(pending.is_empty());
     }
 }

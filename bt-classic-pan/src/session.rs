@@ -1,9 +1,10 @@
 //! The PAN/BNEP facade.
 
 use bt_classic_core::{
-    ChannelDirection, ChannelId, ConnectionResult, CoreEventHandler, DefaultHost, Event, HostOps,
-    L2capAction, L2capEvent, LinkEvent, Listening, OwnerId, Psm, Registrar, SdpEvent,
-    SecurityState, Timeline, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ChannelDirection, ChannelId, ChannelSetup, ConnectionResult, CoreEventHandler, DefaultHost,
+    Event, HostOps, L2capAction, L2capEvent, LinkEvent, Listening, OpenedChannel, OwnerId, Psm,
+    Registrar, SdpEvent, SecurityState, Timeline, sdp::SDP_PSM, sdp::SdpProbe,
+    sdp::SdpProbeOutcome,
 };
 use bt_core::collections::{Deque, Vec};
 use bt_core::{BdAddr, ConnHandle, Error as CoreError, Instant, Status, warn};
@@ -20,15 +21,21 @@ use crate::sdp::{self as pan_sdp, RecordInfo};
 struct Link<const FILTERS: usize> {
     handle: ConnHandle,
     addr: Option<BdAddr>,
+    role: Option<bt_core::Role>,
     state: PanState,
     connect_requested: bool,
     security: SecurityState,
     awaiting_security: bool,
+    setup: ChannelSetup,
     cid: Option<ChannelId>,
     mtu: u16,
     discovery: SdpProbe<RecordInfo>,
+    sdp_sent: bool,
+    sdp_aborted: u8,
+    sdp_closing: Option<ChannelId>,
     info: Option<RecordInfo>,
     peer_role: Option<PanRole>,
+    deferred_setup_role: Option<PanRole>,
     awaiting_setup_response: bool,
     connected_emitted: bool,
     disconnect_after_out: bool,
@@ -42,15 +49,21 @@ impl<const FILTERS: usize> Link<FILTERS> {
         Self {
             handle,
             addr: None,
+            role: None,
             state: PanState::WaitingForLink,
             connect_requested: false,
             security: SecurityState::NONE,
             awaiting_security: false,
+            setup: ChannelSetup::new(),
             cid: None,
             mtu: 0,
             discovery: pan_sdp::discovery().with_max_bytes(_config.sdp_max_bytes),
+            sdp_sent: false,
+            sdp_aborted: 0,
+            sdp_closing: None,
             info: None,
             peer_role: None,
+            deferred_setup_role: None,
             awaiting_setup_response: false,
             connected_emitted: false,
             disconnect_after_out: false,
@@ -69,6 +82,7 @@ impl<const FILTERS: usize> Link<FILTERS> {
         self.disconnect_after_out = false;
         self.deadline = None;
         self.peer_role = None;
+        self.deferred_setup_role = None;
         self.peer_net_type_filters.clear();
         self.peer_multicast_filters.clear();
     }
@@ -115,7 +129,10 @@ pub struct Pan<
     config: PanConfig,
     links: Vec<Link<FILTERS>, LINKS>,
     /// Links that came up while `links` was full.
-    other_links: Vec<(ConnHandle, BdAddr, SecurityState), { DefaultHost::CONNECTION_CAPACITY }>,
+    other_links: Vec<
+        (ConnHandle, BdAddr, Option<bt_core::Role>, SecurityState),
+        { DefaultHost::CONNECTION_CAPACITY },
+    >,
     actions: Deque<QueuedAction, ACTIONS>,
     events: Deque<QueuedEvent<BUFFER>, EVENTS>,
     out: Deque<OutMessage<BUFFER>, OUT>,
@@ -293,7 +310,8 @@ impl<
     /// channel.
     ///
     /// The ACL link must already be established. If the link is not known yet,
-    /// discovery starts when its `Connected` input arrives.
+    /// discovery starts when its `Connected` input arrives. After
+    /// [`Self::disconnect`] it starts once the old channel is closed.
     pub fn connect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
         if !bnep::role_pair_allowed(self.config.peer_role, self.config.role) {
@@ -301,6 +319,15 @@ impl<
         }
         let index = self.link_index_or_insert(handle)?;
         self.links[index].connect_requested = true;
+        if self.links[index].state == PanState::Disconnecting {
+            return Ok(());
+        }
+        if self.links[index].sdp_closing.is_some() {
+            if self.links[index].deadline.is_none() {
+                self.links[index].set_deadline(self.now, self.config.connect_timeout);
+            }
+            return Ok(());
+        }
         if !self.security_satisfied(index) {
             self.require_security(index);
             return Ok(());
@@ -309,12 +336,16 @@ impl<
             || self.links[index].connected_emitted
             || matches!(
                 self.links[index].state,
-                PanState::Discovering
-                    | PanState::Connecting
-                    | PanState::SettingUp
-                    | PanState::Disconnecting
+                PanState::Discovering | PanState::Connecting | PanState::SettingUp
             )
         {
+            if matches!(
+                self.links[index].state,
+                PanState::Connecting | PanState::SettingUp
+            ) && self.links[index].deadline.is_none()
+            {
+                self.links[index].set_deadline(self.now, self.config.connect_timeout);
+            }
             return Ok(());
         }
         if self.links[index].info.is_some() {
@@ -324,14 +355,31 @@ impl<
         self.begin_discovery(index)
     }
 
-    /// Closes the BNEP channel on `handle`.
+    /// Closes the BNEP channel on `handle`, also when it is still opening.
     pub fn disconnect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
         let index = self.link_index(handle).ok_or(Error::NotFound)?;
+        self.links[index].connect_requested = false;
+        self.links[index].deadline = None;
+        self.actions.retain(|action| !action.sdp_pending(handle));
+        if let Some(sdp_cid) = self.links[index].discovery.cid() {
+            self.links[index].sdp_sent = false;
+            self.links[index].discovery.abort(handle);
+            self.drain_sdp_with_cid(index, Some(sdp_cid))?;
+        } else {
+            self.links[index].discovery.reset();
+            if core::mem::take(&mut self.links[index].sdp_sent) {
+                self.links[index].sdp_aborted =
+                    self.links[index].sdp_aborted.saturating_add(1).min(2);
+            }
+        }
+        self.give_up_opening(index)?;
         if let Some(cid) = self.links[index].cid {
             self.links[index].state = PanState::Disconnecting;
-            self.links[index].deadline = None;
             self.push_action(QueuedAction::L2capDisconnect(cid))
+        } else if self.links[index].sdp_closing.is_some() {
+            self.links[index].state = PanState::Disconnecting;
+            Ok(())
         } else {
             self.links[index].state = PanState::Idle;
             Ok(())
@@ -407,9 +455,29 @@ impl<
             self.local_addr = *bd_addr;
             return Ok(());
         }
+        if let Event::Connected {
+            handle, addr, role, ..
+        } = event
+        {
+            return self.on_connected(*handle, *addr, Some(*role));
+        }
+        if let Event::RoleChanged {
+            handle,
+            role,
+            status: Status::SUCCESS,
+            ..
+        } = event
+        {
+            if let Some(index) = self.link_index(*handle) {
+                self.links[index].role = Some(*role);
+            } else if let Some(other) = self.other_links.iter_mut().find(|link| link.0 == *handle) {
+                other.2 = Some(*role);
+            }
+            return Ok(());
+        }
         if let Some(link) = event.link() {
             return match link {
-                LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr),
+                LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr, None),
                 LinkEvent::Disconnected { handle, reason } => self.on_disconnected(handle, reason),
                 LinkEvent::SecurityState { handle, state } => self.on_security(handle, state),
                 LinkEvent::SecurityRequired {
@@ -477,8 +545,10 @@ impl<
                 self.drain_sdp(index)
             }
             SdpEvent::Complete { .. } => {
+                self.links[index].sdp_sent = false;
+                let prev_cid = self.links[index].discovery.cid();
                 let result = self.links[index].discovery.handle_event(event);
-                self.drain_sdp(index)?;
+                self.drain_sdp_with_cid(index, prev_cid)?;
                 match result {
                     Ok(SdpProbeOutcome::Complete { info, .. }) => {
                         self.links[index].info = Some(info);
@@ -487,20 +557,18 @@ impl<
                     Ok(_) => Ok(()),
                     Err(error) => {
                         let error = Error::from(error);
-                        self.links[index].state = PanState::Idle;
-                        self.links[index].deadline = None;
-                        self.emit(QueuedEvent::Error(error));
+                        self.search_failed(index, error);
                         Err(error)
                     }
                 }
             }
             SdpEvent::Error { .. } => {
+                self.links[index].sdp_sent = false;
+                let prev_cid = self.links[index].discovery.cid();
                 if let Err(error) = self.links[index].discovery.handle_event(event) {
-                    self.drain_sdp(index)?;
+                    self.drain_sdp_with_cid(index, prev_cid)?;
                     let error = Error::from(error);
-                    self.links[index].state = PanState::Idle;
-                    self.links[index].deadline = None;
-                    self.emit(QueuedEvent::Error(error));
+                    self.search_failed(index, error);
                     return Err(error);
                 }
                 Ok(())
@@ -519,14 +587,8 @@ impl<
                 continue;
             }
             let handle = self.links[index].handle;
-            let was_connected = self.links[index].connected_emitted;
-            let cid = self.links[index].cid;
-            self.links[index].deadline = None;
-            self.links[index].discovery.reset();
-            if let Some(cid) = cid {
-                let _ = self.push_action(QueuedAction::L2capDisconnect(cid));
-            }
-            self.links[index].reset_connection();
+            let was_connected = core::mem::take(&mut self.links[index].connected_emitted);
+            let _ = self.disconnect(now, handle);
             if was_connected {
                 self.emit(QueuedEvent::Disconnected {
                     handle,
@@ -562,6 +624,20 @@ impl<
         while let Some(action) = self.actions.pop_front() {
             match action {
                 QueuedAction::SdpConnect(handle) => {
+                    let Some(index) = self.link_index(handle) else {
+                        continue;
+                    };
+                    if !self.links[index].discovery.is_active()
+                        || self.links[index].discovery.cid().is_some()
+                    {
+                        continue;
+                    }
+                    if self.links[index].sdp_sent {
+                        self.links[index].sdp_aborted = 1;
+                    } else {
+                        self.links[index].sdp_aborted = self.links[index].sdp_aborted.min(1);
+                    }
+                    self.links[index].sdp_sent = true;
                     return Some(L2capAction::SdpConnect { handle });
                 }
                 QueuedAction::SdpSearch(handle) => {
@@ -585,6 +661,9 @@ impl<
                     psm,
                     params,
                 } => {
+                    if let Some(index) = self.link_index(handle) {
+                        self.links[index].setup.sent(psm);
+                    }
                     return Some(L2capAction::Connect {
                         handle,
                         psm,
@@ -694,8 +773,11 @@ impl<
             return Ok(index);
         }
         let mut link = Link::new(handle, &self.config);
-        if let Some(&(_, addr, security)) = self.other_links.iter().find(|link| link.0 == handle) {
+        if let Some(&(_, addr, role, security)) =
+            self.other_links.iter().find(|link| link.0 == handle)
+        {
             link.addr = Some(addr);
+            link.role = role;
             link.security = security;
         }
         if self.links.push(link).is_err() {
@@ -718,7 +800,12 @@ impl<
         self.links.iter().position(|link| link.cid == Some(cid))
     }
 
-    fn on_connected(&mut self, handle: ConnHandle, addr: BdAddr) -> Result<(), Error> {
+    fn on_connected(
+        &mut self,
+        handle: ConnHandle,
+        addr: BdAddr,
+        role: Option<bt_core::Role>,
+    ) -> Result<(), Error> {
         // Remember the remote address even for an inbound link: a NAP or GN
         // learns the ACL handle before the peer opens BNEP, and compressed
         // headers need the remote BD_ADDR to resolve an omitted source.
@@ -728,12 +815,17 @@ impl<
                 Ok(index) => index,
                 Err(_) => {
                     self.other_links.retain(|link| link.0 != handle);
-                    let _ = self.other_links.push((handle, addr, SecurityState::NONE));
+                    let _ = self
+                        .other_links
+                        .push((handle, addr, role, SecurityState::NONE));
                     return Ok(());
                 }
             },
         };
         self.links[index].addr = Some(addr);
+        if role.is_some() {
+            self.links[index].role = role;
+        }
         if !self.links[index].connect_requested {
             return Ok(());
         }
@@ -767,7 +859,7 @@ impl<
     fn on_security(&mut self, handle: ConnHandle, state: SecurityState) -> Result<(), Error> {
         let Some(index) = self.link_index(handle) else {
             if let Some(link) = self.other_links.iter_mut().find(|link| link.0 == handle) {
-                link.2 = state;
+                link.3 = state;
             }
             return Ok(());
         };
@@ -810,15 +902,24 @@ impl<
                 });
             }
         };
-        if self.links[index].cid.is_some() {
+        let link = &mut self.links[index];
+        if link.state == PanState::Disconnecting
+            || link.cid.is_some()
+            || link.setup.has_accepted(psm)
+            || !link.setup.accept(psm, cid)
+        {
             return self.push_action(QueuedAction::L2capReject {
                 cid,
                 result: ConnectionResult::NoResourcesAvailable,
             });
         }
-        self.links[index].connect_requested = true;
-        self.links[index].state = PanState::Connecting;
-        self.links[index].set_deadline(self.now, self.config.connect_timeout);
+        if !matches!(
+            self.links[index].state,
+            PanState::Discovering | PanState::SettingUp | PanState::Connected
+        ) {
+            self.links[index].state = PanState::Connecting;
+            self.links[index].set_deadline(self.now, self.config.connect_timeout);
+        }
         self.push_action(QueuedAction::L2capAccept {
             cid,
             params: self.config.params,
@@ -840,6 +941,18 @@ impl<
             let Some(index) = self.link_index(handle) else {
                 return Ok(());
             };
+            if !self.links[index].discovery.is_active() {
+                if self.links[index].sdp_aborted > 0 {
+                    self.links[index].sdp_aborted = 0;
+                    self.links[index].sdp_closing = Some(cid);
+                    return self.push_action(QueuedAction::SdpDisconnect(handle));
+                }
+                return Ok(());
+            }
+            self.actions
+                .retain(|action| !matches!(action, QueuedAction::SdpConnect(h) if *h == handle));
+            self.links[index].sdp_aborted = 0;
+            self.links[index].sdp_sent = false;
             self.links[index]
                 .discovery
                 .on_channel_opened(handle, cid, psm, direction);
@@ -852,6 +965,43 @@ impl<
         let Some(index) = self.link_index(handle) else {
             return Ok(());
         };
+        match self.links[index]
+            .setup
+            .on_channel_opened(cid, psm, direction)
+        {
+            OpenedChannel::Wanted => {}
+            OpenedChannel::Unwanted => {
+                return self.push_action(QueuedAction::L2capDisconnect(cid));
+            }
+            OpenedChannel::Unknown => return Ok(()),
+        }
+        if direction == ChannelDirection::Inbound && self.links[index].setup.cancel_queued(psm) {
+            self.actions.retain(|action| !action.connects(handle));
+        }
+        if let Some(existing) = self.links[index].cid {
+            let prefer_central = match self.links[index].role {
+                Some(role) => role == bt_core::Role::Central,
+                None => {
+                    self.local_addr != BdAddr::NULL
+                        && self.links[index]
+                            .addr
+                            .is_some_and(|remote| self.local_addr.octets() > remote.octets())
+                }
+            };
+            let keep_existing = self.links[index].state == PanState::Connected
+                || (prefer_central && direction == ChannelDirection::Inbound)
+                || (!prefer_central && direction == ChannelDirection::Outbound);
+            if keep_existing {
+                self.links[index].setup.close(cid);
+                self.push_action(QueuedAction::L2capDisconnect(cid))?;
+                let _ = self.maybe_complete_deferred_setup(index)?;
+                return Ok(());
+            }
+            self.links[index].deferred_setup_role = None;
+            self.out.retain(|message| message.cid != existing);
+            self.links[index].setup.close(existing);
+            self.push_action(QueuedAction::L2capDisconnect(existing))?;
+        }
         self.links[index].cid = Some(cid);
         self.links[index].mtu = mtu;
         if direction == ChannelDirection::Outbound {
@@ -866,6 +1016,7 @@ impl<
             self.queue_setup_request(index, peer_role)?;
         } else {
             self.links[index].state = PanState::SettingUp;
+            self.links[index].awaiting_setup_response = false;
             self.links[index].set_deadline(self.now, self.config.connect_timeout);
         }
         Ok(())
@@ -879,32 +1030,138 @@ impl<
         direction: ChannelDirection,
         reason: Status,
     ) -> Result<(), Error> {
-        for index in 0..self.links.len() {
-            if self.links[index].handle != handle {
-                continue;
-            }
-            if self.links[index]
-                .discovery
-                .on_channel_closed(handle, cid, psm, direction)
-                .is_err()
+        if psm == SDP_PSM {
+            if direction == ChannelDirection::Outbound
+                && let Some(index) = self.link_index(handle)
             {
-                self.links[index].state = PanState::Idle;
-                self.links[index].deadline = None;
-                self.emit(QueuedEvent::Error(Error::NotFound));
+                if self.links[index].sdp_closing == Some(cid) {
+                    self.links[index].sdp_closing = None;
+                    if self.links[index].state == PanState::Disconnecting {
+                        if self.links[index].cid.is_none() {
+                            self.links[index].state = PanState::Idle;
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    if self.links[index].connect_requested {
+                        return self.connect(self.now, handle);
+                    }
+                    return Ok(());
+                }
+                if self.links[index].discovery.cid().is_none() && self.links[index].sdp_aborted > 0
+                {
+                    self.links[index].sdp_aborted -= 1;
+                    return Ok(());
+                }
+                self.links[index].sdp_sent = false;
+                if self.links[index]
+                    .discovery
+                    .on_channel_closed(handle, cid, psm, direction)
+                    .is_err()
+                {
+                    self.actions.retain(|action| !action.sdp_pending(handle));
+                    self.search_failed(index, Error::NotFound);
+                }
             }
+            return Ok(());
         }
 
-        let Some(index) = self.index_for_cid(cid) else {
+        if psm != bnep::PSM {
+            return Ok(());
+        }
+        let Some(index) = self.link_index(handle) else {
             return Ok(());
         };
-        let handle = self.links[index].handle;
-        let was_connected = self.links[index].connected_emitted;
-        self.links[index].reset_connection();
-        self.links[index].discovery.reset();
-        if was_connected {
+        let link = &mut self.links[index];
+        if link.cid == Some(cid) {
+            link.setup.close(cid);
+        }
+        let refused = link.setup.on_channel_closed(cid, psm, direction);
+        if link.cid != Some(cid) && (!refused || link.cid.is_some()) {
+            return self.on_accepted_channel_closed(index);
+        }
+
+        let disconnecting = link.state == PanState::Disconnecting;
+        let was_connected = link.connected_emitted;
+        if !disconnecting && !was_connected && link.setup.is_opening() {
+            link.cid = None;
+            link.mtu = 0;
+            link.peer_role = None;
+            link.deferred_setup_role = None;
+            link.awaiting_setup_response = false;
+            link.state = PanState::Connecting;
+            self.out.retain(|message| message.cid != cid);
+            return Ok(());
+        }
+        link.reset_connection();
+        let _ = self.give_up_opening(index);
+        let link = &mut self.links[index];
+        if disconnecting && link.sdp_closing.is_some() {
+            link.state = PanState::Disconnecting;
+            if was_connected {
+                self.emit(QueuedEvent::Disconnected { handle, reason });
+            }
+            return Ok(());
+        }
+        let searching = link.discovery.is_active();
+        let requested = link.connect_requested && !searching;
+        // `connect` was called after `disconnect`.
+        let restart = disconnecting && requested;
+        if was_connected || (requested && !restart) {
             self.emit(QueuedEvent::Disconnected { handle, reason });
         }
+        let link = &mut self.links[index];
+        if searching {
+            // The peer ended its own attempt. The one of `connect` goes on.
+            link.state = PanState::Discovering;
+            link.set_deadline(self.now, self.config.connect_timeout);
+            return Ok(());
+        }
+        link.connect_requested = false;
+        if restart {
+            return self.connect(self.now, handle);
+        }
         Ok(())
+    }
+
+    /// Handles the end of an attempt of the peer that did not get as far as an
+    /// open channel. A `connect` that relied on it starts over.
+    fn on_accepted_channel_closed(&mut self, index: usize) -> Result<(), Error> {
+        if self.maybe_complete_deferred_setup(index)? {
+            return Ok(());
+        }
+        let link = &mut self.links[index];
+        if link.state != PanState::Connecting || link.setup.is_opening() {
+            return Ok(());
+        }
+        if link.discovery.is_active() {
+            link.state = PanState::Discovering;
+            return Ok(());
+        }
+        link.state = PanState::Idle;
+        link.deadline = None;
+        if link.connect_requested {
+            let handle = link.handle;
+            return self.connect(self.now, handle);
+        }
+        Ok(())
+    }
+
+    /// Stops waiting for channels that are still opening.
+    fn give_up_opening(&mut self, index: usize) -> Result<(), Error> {
+        let handle = self.links[index].handle;
+        self.actions.retain(|action| !action.connects(handle));
+        while let Some(cid) = self.links[index].setup.give_up() {
+            self.push_action(QueuedAction::L2capDisconnect(cid))?;
+        }
+        Ok(())
+    }
+
+    fn search_failed(&mut self, index: usize, error: Error) {
+        self.links[index].state = PanState::Idle;
+        self.links[index].deadline = None;
+        self.links[index].connect_requested = false;
+        self.emit(QueuedEvent::Error(error));
     }
 
     fn begin_discovery(&mut self, index: usize) -> Result<(), Error> {
@@ -919,12 +1176,22 @@ impl<
     }
 
     fn begin_connect(&mut self, index: usize) -> Result<(), Error> {
+        if self.links[index].cid.is_some()
+            || self.links[index].setup.is_opening()
+            || matches!(
+                self.links[index].state,
+                PanState::SettingUp | PanState::Connected | PanState::Disconnecting
+            )
+        {
+            return Ok(());
+        }
         let handle = self.links[index].handle;
         let Some(info) = self.links[index].info else {
             return Err(Error::NotFound);
         };
         self.links[index].state = PanState::Connecting;
         self.links[index].set_deadline(self.now, self.config.connect_timeout);
+        self.links[index].setup.request(info.psm);
         self.push_action(QueuedAction::L2capConnect {
             handle,
             psm: info.psm,
@@ -933,12 +1200,26 @@ impl<
     }
 
     fn drain_sdp(&mut self, index: usize) -> Result<(), Error> {
+        let prev_cid = self.links[index].discovery.cid();
+        self.drain_sdp_with_cid(index, prev_cid)
+    }
+
+    fn drain_sdp_with_cid(
+        &mut self,
+        index: usize,
+        closing_cid: Option<ChannelId>,
+    ) -> Result<(), Error> {
         while let Some(action) = self.links[index].discovery.pop_action() {
             let queued = match action {
                 L2capAction::SdpConnect { handle } => QueuedAction::SdpConnect(handle),
                 L2capAction::SdpSearch { handle, .. } => QueuedAction::SdpSearch(handle),
                 L2capAction::SdpContinue { handle } => QueuedAction::SdpContinue(handle),
-                L2capAction::SdpDisconnect { handle } => QueuedAction::SdpDisconnect(handle),
+                L2capAction::SdpDisconnect { handle } => {
+                    if closing_cid.is_some() {
+                        self.links[index].sdp_closing = closing_cid;
+                    }
+                    QueuedAction::SdpDisconnect(handle)
+                }
                 _ => continue,
             };
             self.push_action(queued)?;
@@ -952,6 +1233,9 @@ impl<
         let Some(index) = self.index_for_cid(cid) else {
             return Ok(());
         };
+        if self.links[index].state == PanState::Disconnecting {
+            return Ok(());
+        }
         match bnep::parse(packet) {
             Ok(Packet::Control(control)) => self.on_control(index, control),
             Ok(Packet::Ethernet(frame)) => self.on_frame(
@@ -1070,6 +1354,14 @@ impl<
         if self.links[index].connected_emitted {
             return self.queue_setup_response(index, SetupResponse::Success);
         }
+        if self.links[index].setup.is_opening() {
+            self.links[index].deferred_setup_role = Some(source);
+            return Ok(());
+        }
+        self.complete_inbound_setup(index, source)
+    }
+
+    fn complete_inbound_setup(&mut self, index: usize, source: PanRole) -> Result<(), Error> {
         self.links[index].peer_role = Some(source);
         self.links[index].state = PanState::Connected;
         self.links[index].connected_emitted = true;
@@ -1081,6 +1373,18 @@ impl<
             peer_role: source,
         });
         Ok(())
+    }
+
+    fn maybe_complete_deferred_setup(&mut self, index: usize) -> Result<bool, Error> {
+        if !self.links[index].setup.is_opening()
+            && self.links[index].state == PanState::SettingUp
+            && self.links[index].cid.is_some()
+            && let Some(source) = self.links[index].deferred_setup_role.take()
+        {
+            self.complete_inbound_setup(index, source)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn on_setup_response(&mut self, index: usize, code: SetupResponse) -> Result<(), Error> {
@@ -1101,6 +1405,7 @@ impl<
         let handle = self.links[index].handle;
         self.emit(QueuedEvent::SetupFailed { handle, code });
         self.links[index].state = PanState::Disconnecting;
+        self.links[index].connect_requested = false;
         self.links[index].disconnect_after_out = self.links[index].cid.is_some();
         Ok(())
     }
@@ -1152,6 +1457,7 @@ impl<
         }
         self.emit(QueuedEvent::SetupFailed { handle, code });
         self.links[index].state = PanState::Disconnecting;
+        self.links[index].connect_requested = false;
         self.links[index].deadline = None;
         self.links[index].disconnect_after_out = self.links[index].cid.is_some();
         Ok(())
@@ -1402,5 +1708,933 @@ mod tests {
             // Compressed packets leave out the address of the client.
             assert_eq!(pan.links[0].addr, Some(CLIENT_ADDR));
         }
+    }
+
+    #[test]
+    fn duplicate_inbound_bnep_request_is_rejected_and_crossed_panu_keeps_connected() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut nap = DefaultPan::new(PanConfig {
+            role: PanRole::Nap,
+            ..PanConfig::default()
+        })
+        .unwrap();
+        nap.listen(now).unwrap();
+        nap.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: CLIENT_ADDR,
+                role: Role::Peripheral,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+
+        // A second inbound BNEP request while the first is still configuring is rejected.
+        let first = ChannelId::new(0x40).unwrap();
+        let second = ChannelId::new(0x41).unwrap();
+        nap.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid: first,
+                psm: bnep::PSM,
+            },
+        )
+        .unwrap();
+        nap.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid: second,
+                psm: bnep::PSM,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            nap.poll_action(),
+            Some(L2capAction::Accept { cid, .. }) if cid == first
+        ));
+        assert!(matches!(
+            nap.poll_action(),
+            Some(L2capAction::Reject { cid, .. }) if cid == second
+        ));
+
+        // Crossed PANU-to-PANU: peer connects while SDP is running, then SDP completes.
+        let mut panu = DefaultPan::new(PanConfig {
+            role: PanRole::Panu,
+            peer_role: PanRole::Panu,
+            ..PanConfig::default()
+        })
+        .unwrap();
+        panu.listen(now).unwrap();
+        panu.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: CLIENT_ADDR,
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+        panu.connect(now, handle).unwrap();
+        assert!(matches!(
+            panu.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        panu.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: first,
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            panu.poll_action(),
+            Some(L2capAction::SdpSearch { .. })
+        ));
+        panu.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid: second,
+                psm: bnep::PSM,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            panu.poll_action(),
+            Some(L2capAction::Accept { cid, .. }) if cid == second
+        ));
+        panu.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: second,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        )
+        .unwrap();
+        let mut req = [0u8; 8];
+        let len =
+            bnep::encode_setup_connection_request(PanRole::Panu, PanRole::Panu, &mut req).unwrap();
+        panu.handle_core_event(
+            now,
+            &Event::L2capData {
+                handle,
+                cid: second,
+                data: &req[..len],
+            },
+        )
+        .unwrap();
+        assert_eq!(panu.state(handle), Some(PanState::Connected));
+        while panu.poll_action().is_some() {}
+
+        let mut attrs = [0u8; 256];
+        let mut alen = 0;
+        for attr in pan_sdp::PANU_RECORD[0].attributes {
+            attrs[alen] = 0x09;
+            attrs[alen + 1..alen + 3].copy_from_slice(&attr.id.to_be_bytes());
+            alen += 3;
+            alen += attr.value.encode(&mut attrs[alen..]).unwrap();
+        }
+        panu.handle_core_event(
+            now,
+            &Event::SdpServiceRecord {
+                handle,
+                record_handle: pan_sdp::PANU_HANDLE,
+                attributes: bt_classic_core::AttributeList::new(&attrs[..alen]),
+            },
+        )
+        .unwrap();
+        panu.handle_core_event(
+            now,
+            &Event::SdpComplete {
+                handle,
+                total_records: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(panu.state(handle), Some(PanState::Connected));
+        assert_eq!(panu.channel_id(handle), Some(second));
+        let mut saw_connect = false;
+        while let Some(action) = panu.poll_action() {
+            if matches!(action, L2capAction::Connect { .. }) {
+                saw_connect = true;
+            }
+        }
+        assert!(!saw_connect);
+    }
+
+    #[test]
+    fn idle_pan_ignores_foreign_sdp_and_aborted_sdp_refusal_keeps_next_connect() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut pan = DefaultPan::new(PanConfig {
+            role: PanRole::Nap,
+            ..PanConfig::default()
+        })
+        .unwrap();
+        pan.listen(now).unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: CLIENT_ADDR,
+                role: Role::Peripheral,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert!(pan.poll_action().is_none());
+
+        let mut client = DefaultPan::new(PanConfig::default()).unwrap();
+        client
+            .handle_core_event(
+                now,
+                &Event::Connected {
+                    handle,
+                    addr: CLIENT_ADDR,
+                    role: Role::Central,
+                    encryption: EncryptionEnabled::Off,
+                },
+            )
+            .unwrap();
+        client.connect(now, handle).unwrap();
+        assert!(matches!(
+            client.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        client.disconnect(now, handle).unwrap();
+        client.connect(now, handle).unwrap();
+        assert!(matches!(
+            client.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        client
+            .handle_core_event(
+                now,
+                &Event::L2capChannelClosed {
+                    handle,
+                    cid: ChannelId::new(0x41).unwrap(),
+                    psm: SDP_PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+                },
+            )
+            .unwrap();
+        assert_eq!(client.state(handle), Some(PanState::Discovering));
+        assert!(client.poll_event().is_none());
+    }
+
+    #[test]
+    fn bnep_data_is_delivered_while_sdp_channel_is_closing() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let sdp_cid = ChannelId::new(0x40).unwrap();
+        let bnep_cid = ChannelId::new(0x41).unwrap();
+
+        let mut client = DefaultPan::new(PanConfig::default()).unwrap();
+        client
+            .handle_core_event(
+                now,
+                &Event::Connected {
+                    handle,
+                    addr: CLIENT_ADDR,
+                    role: Role::Central,
+                    encryption: EncryptionEnabled::Off,
+                },
+            )
+            .unwrap();
+        client.connect(now, handle).unwrap();
+        assert!(matches!(
+            client.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        client
+            .handle_core_event(
+                now,
+                &Event::L2capChannelOpened {
+                    handle,
+                    cid: sdp_cid,
+                    psm: SDP_PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            client.poll_action(),
+            Some(L2capAction::SdpSearch { .. })
+        ));
+        let mut attrs = [0u8; 256];
+        let mut alen = 0;
+        for attr in pan_sdp::NAP_RECORD[0].attributes {
+            attrs[alen] = 0x09;
+            attrs[alen + 1..alen + 3].copy_from_slice(&attr.id.to_be_bytes());
+            alen += 3;
+            alen += attr.value.encode(&mut attrs[alen..]).unwrap();
+        }
+        client
+            .handle_core_event(
+                now,
+                &Event::SdpServiceRecord {
+                    handle,
+                    record_handle: pan_sdp::NAP_HANDLE,
+                    attributes: bt_classic_core::AttributeList::new(&attrs[..alen]),
+                },
+            )
+            .unwrap();
+        client
+            .handle_core_event(
+                now,
+                &Event::SdpComplete {
+                    handle,
+                    total_records: 1,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            client.poll_action(),
+            Some(L2capAction::SdpDisconnect { .. })
+        ));
+        assert!(matches!(
+            client.poll_action(),
+            Some(L2capAction::Connect { psm, .. }) if psm == bnep::PSM
+        ));
+        // BNEP opens and completes handshake before SDP disconnect finishes.
+        client
+            .handle_core_event(
+                now,
+                &Event::L2capChannelOpened {
+                    handle,
+                    cid: bnep_cid,
+                    psm: bnep::PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+        let _ = client.poll_action();
+        let mut rsp = [0u8; 4];
+        let rlen =
+            bnep::encode_setup_connection_response(SetupResponse::Success, &mut rsp).unwrap();
+        client
+            .handle_core_event(
+                now,
+                &Event::L2capData {
+                    handle,
+                    cid: bnep_cid,
+                    data: &rsp[..rlen],
+                },
+            )
+            .unwrap();
+        assert_eq!(client.state(handle), Some(PanState::Connected));
+        assert!(matches!(
+            client.poll_event(),
+            Some(PanEvent::Connected { .. })
+        ));
+    }
+
+    #[test]
+    fn crossed_panu_defers_setup_until_both_channels_settle_and_tracks_role_change() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let addr_a = BdAddr::new([1; 6]);
+        let addr_b = BdAddr::new([2; 6]);
+        let mut a = DefaultPan::new(PanConfig {
+            role: PanRole::Panu,
+            peer_role: PanRole::Panu,
+            ..PanConfig::default()
+        })
+        .unwrap();
+        let mut b = DefaultPan::new(PanConfig {
+            role: PanRole::Panu,
+            peer_role: PanRole::Panu,
+            ..PanConfig::default()
+        })
+        .unwrap();
+        a.listen(now).unwrap();
+        b.listen(now).unwrap();
+        // Start with swapped roles, then switch via RoleChanged so A becomes Central.
+        a.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: addr_b,
+                role: Role::Peripheral,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+        b.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: addr_a,
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+        a.handle_core_event(
+            now,
+            &Event::RoleChanged {
+                handle,
+                addr: addr_b,
+                role: Role::Central,
+                status: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+        b.handle_core_event(
+            now,
+            &Event::RoleChanged {
+                handle,
+                addr: addr_a,
+                role: Role::Peripheral,
+                status: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+
+        let mut attrs = [0u8; 256];
+        let mut alen = 0;
+        for attr in pan_sdp::PANU_RECORD[0].attributes {
+            attrs[alen] = 0x09;
+            attrs[alen + 1..alen + 3].copy_from_slice(&attr.id.to_be_bytes());
+            alen += 3;
+            alen += attr.value.encode(&mut attrs[alen..]).unwrap();
+        }
+        for pan in [&mut a, &mut b] {
+            pan.connect(now, handle).unwrap();
+            while pan.poll_action().is_some() {}
+            pan.handle_core_event(
+                now,
+                &Event::L2capChannelOpened {
+                    handle,
+                    cid: ChannelId::new(0x40).unwrap(),
+                    psm: SDP_PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+            while pan.poll_action().is_some() {}
+            pan.handle_core_event(
+                now,
+                &Event::SdpServiceRecord {
+                    handle,
+                    record_handle: pan_sdp::PANU_HANDLE,
+                    attributes: bt_classic_core::AttributeList::new(&attrs[..alen]),
+                },
+            )
+            .unwrap();
+            pan.handle_core_event(
+                now,
+                &Event::SdpComplete {
+                    handle,
+                    total_records: 1,
+                },
+            )
+            .unwrap();
+            while pan.poll_action().is_some() {}
+            pan.handle_core_event(
+                now,
+                &Event::L2capChannelClosed {
+                    handle,
+                    cid: ChannelId::new(0x40).unwrap(),
+                    psm: SDP_PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::SUCCESS,
+                },
+            )
+            .unwrap();
+        }
+        let cid_out = ChannelId::new(0x41).unwrap();
+        let cid_in = ChannelId::new(0x42).unwrap();
+        a.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid: cid_in,
+                psm: bnep::PSM,
+            },
+        )
+        .unwrap();
+        b.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid: cid_in,
+                psm: bnep::PSM,
+            },
+        )
+        .unwrap();
+        while a.poll_action().is_some() {}
+        while b.poll_action().is_some() {}
+
+        // Peripheral B's channel (C_B) opens first and sends SetupConnectionRequest.
+        b.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: cid_out,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        a.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: cid_in,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        )
+        .unwrap();
+        let setup_req = match b.poll_action() {
+            Some(L2capAction::Send { cid, data }) if cid == cid_out => data.to_vec(),
+            other => panic!("expected SetupConnectionRequest from B, got {other:?}"),
+        };
+        a.handle_core_event(
+            now,
+            &Event::L2capData {
+                handle,
+                cid: cid_in,
+                data: &setup_req,
+            },
+        )
+        .unwrap();
+        // Central A defers completing C_B while its own outbound C_A is still opening.
+        assert_eq!(a.state(handle), Some(PanState::SettingUp));
+        assert!(a.poll_action().is_none());
+
+        // Now C_A opens on both sides: BOTH sides keep C_A and close C_B.
+        a.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: cid_out,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        b.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: cid_in,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        )
+        .unwrap();
+        assert_eq!(a.channel_id(handle), Some(cid_out));
+        assert_eq!(b.channel_id(handle), Some(cid_in));
+        assert_eq!(
+            a.poll_action(),
+            Some(L2capAction::Disconnect { cid: cid_in })
+        );
+        assert_eq!(
+            b.poll_action(),
+            Some(L2capAction::Disconnect { cid: cid_out })
+        );
+        let setup_req_a = match a.poll_action() {
+            Some(L2capAction::Send { cid, data }) if cid == cid_out => data.to_vec(),
+            other => panic!("expected SetupConnectionRequest from A, got {other:?}"),
+        };
+        b.handle_core_event(
+            now,
+            &Event::L2capData {
+                handle,
+                cid: cid_in,
+                data: &setup_req_a,
+            },
+        )
+        .unwrap();
+        assert_eq!(b.state(handle), Some(PanState::Connected));
+        let setup_rsp_b = match b.poll_action() {
+            Some(L2capAction::Send { cid, data }) if cid == cid_in => data.to_vec(),
+            other => panic!("expected SetupConnectionResponse from B, got {other:?}"),
+        };
+        a.handle_core_event(
+            now,
+            &Event::L2capData {
+                handle,
+                cid: cid_out,
+                data: &setup_rsp_b,
+            },
+        )
+        .unwrap();
+        assert_eq!(a.state(handle), Some(PanState::Connected));
+
+        // If the second opening channel fails instead of opening, the deferred
+        // inbound SetupConnectionRequest completes immediately on the open channel.
+        let mut c = DefaultPan::new(PanConfig {
+            role: PanRole::Panu,
+            peer_role: PanRole::Panu,
+            ..PanConfig::default()
+        })
+        .unwrap();
+        c.listen(now).unwrap();
+        c.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: addr_b,
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+        c.connect(now, handle).unwrap();
+        while c.poll_action().is_some() {}
+        c.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        while c.poll_action().is_some() {}
+        c.handle_core_event(
+            now,
+            &Event::SdpServiceRecord {
+                handle,
+                record_handle: pan_sdp::PANU_HANDLE,
+                attributes: bt_classic_core::AttributeList::new(&attrs[..alen]),
+            },
+        )
+        .unwrap();
+        c.handle_core_event(
+            now,
+            &Event::SdpComplete {
+                handle,
+                total_records: 1,
+            },
+        )
+        .unwrap();
+        while c.poll_action().is_some() {}
+        c.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+        c.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid: cid_in,
+                psm: bnep::PSM,
+            },
+        )
+        .unwrap();
+        while c.poll_action().is_some() {}
+        c.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: cid_in,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        )
+        .unwrap();
+        c.handle_core_event(
+            now,
+            &Event::L2capData {
+                handle,
+                cid: cid_in,
+                data: &setup_req,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.state(handle), Some(PanState::SettingUp));
+        c.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: cid_out,
+                psm: bnep::PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.state(handle), Some(PanState::Connected));
+        assert!(matches!(
+            c.poll_action(),
+            Some(L2capAction::Send { cid, .. }) if cid == cid_in
+        ));
+    }
+
+    #[test]
+    fn early_close_of_duplicate_bnep_channel_keeps_configuring_inbound_channel() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut pan = DefaultPan::new(PanConfig {
+            role: PanRole::Panu,
+            peer_role: PanRole::Panu,
+            ..PanConfig::default()
+        })
+        .unwrap();
+        pan.listen(now).unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: CLIENT_ADDR,
+                role: Role::Peripheral,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+
+        pan.connect(now, handle).unwrap();
+        while pan.poll_action().is_some() {}
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        while pan.poll_action().is_some() {}
+        let mut attrs = [0u8; 256];
+        let mut alen = 0;
+        for attr in pan_sdp::PANU_RECORD[0].attributes {
+            attrs[alen] = 0x09;
+            attrs[alen + 1..alen + 3].copy_from_slice(&attr.id.to_be_bytes());
+            alen += 3;
+            alen += attr.value.encode(&mut attrs[alen..]).unwrap();
+        }
+        pan.handle_core_event(
+            now,
+            &Event::SdpServiceRecord {
+                handle,
+                record_handle: pan_sdp::PANU_HANDLE,
+                attributes: bt_classic_core::AttributeList::new(&attrs[..alen]),
+            },
+        )
+        .unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::SdpComplete {
+                handle,
+                total_records: 1,
+            },
+        )
+        .unwrap();
+        while pan.poll_action().is_some() {}
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+
+        // Remote Central opens C_A (0x42, accepted & configuring) while C_B (0x41) opens first.
+        let cid_out = ChannelId::new(0x41).unwrap();
+        let cid_in = ChannelId::new(0x42).unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid: cid_in,
+                psm: bnep::PSM,
+            },
+        )
+        .unwrap();
+        while pan.poll_action().is_some() {}
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: cid_out,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        while pan.poll_action().is_some() {}
+        assert_eq!(pan.state(handle), Some(PanState::SettingUp));
+
+        // Central drops duplicate C_B before C_A finishes Configure: C_A must survive.
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: cid_out,
+                psm: bnep::PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+            },
+        )
+        .unwrap();
+        assert_eq!(pan.state(handle), Some(PanState::Connecting));
+        assert!(pan.poll_action().is_none());
+        assert!(pan.poll_event().is_none());
+
+        // C_A now finishes opening and completes BNEP setup.
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: cid_in,
+                psm: bnep::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        )
+        .unwrap();
+        let mut req = [0u8; 8];
+        let len =
+            bnep::encode_setup_connection_request(PanRole::Panu, PanRole::Panu, &mut req).unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::L2capData {
+                handle,
+                cid: cid_in,
+                data: &req[..len],
+            },
+        )
+        .unwrap();
+        assert_eq!(pan.state(handle), Some(PanState::Connected));
+        assert_eq!(pan.channel_id(handle), Some(cid_in));
+    }
+
+    #[test]
+    fn multiple_aborted_sdp_connects_close_every_late_channel_without_post_close_disconnect() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut pan = DefaultPan::new(PanConfig::default()).unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: CLIENT_ADDR,
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+
+        // Two aborted SDP connects in flight.
+        pan.connect(now, handle).unwrap();
+        assert!(matches!(
+            pan.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        pan.disconnect(now, handle).unwrap();
+        pan.connect(now, handle).unwrap();
+        assert!(matches!(
+            pan.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        pan.disconnect(now, handle).unwrap();
+
+        // First aborted SDP closes/refuses: must NOT emit SdpDisconnect on already-closed channel.
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+            },
+        )
+        .unwrap();
+        assert!(pan.poll_action().is_none());
+
+        // Second aborted SDP opens later: counter still 1 -> emits SdpDisconnect and closes it.
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x41).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pan.poll_action(),
+            Some(L2capAction::SdpDisconnect { handle })
+        );
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x41).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+
+        // Third (foreign) SDP channel opening later is ignored.
+        pan.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x42).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert!(pan.poll_action().is_none());
     }
 }

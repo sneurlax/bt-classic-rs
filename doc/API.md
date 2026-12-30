@@ -88,9 +88,11 @@ operation against another owner's channel fails with `Error::NotOwner`.
 
 `PendingActions` is the bounded retry bundle for operations that returned
 `WouldBlock` (L2CAP, SCO, and SDP). Every service pass must retry it or the
-deferred operation is dropped. `Driver` packages the retry queue with the
-register/service/time lifecycle for a lightweight multi-profile driver.
-The exact trait bounds and helper signatures are in the
+deferred operation is dropped. `poll_action` hands an action over for good, so a
+hand-written apply loop checks `PendingActions::can_defer` before each poll;
+what it leaves in the facade is still there on the next pass. `Driver` packages
+the retry queue with the register/service/time lifecycle for a lightweight
+multi-profile driver. The exact trait bounds and helper signatures are in the
 [core rustdoc](https://docs.rs/bt-classic-core/latest/bt_classic_core/); the
 rationale is in [Decisions](DECISIONS.md).
 

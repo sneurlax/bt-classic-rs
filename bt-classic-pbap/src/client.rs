@@ -351,7 +351,6 @@ impl<
     /// Issues an `ABORT` request for the active operation.
     pub fn abort(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
-        self.require_connected()?;
         match self.bearer {
             Some(Bearer::L2cap { .. }) => self.l2cap.abort(&mut self.core, now)?,
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.abort(&mut self.core, now)?,

@@ -211,6 +211,8 @@ pub struct ObexSession<
     server_srmp_wait: bool,
     server_continue_pending: bool,
     active: Option<ClientOperation>,
+    /// `ABORT` replaces the active operation's next packet.
+    abort_requested: bool,
     events: Deque<QueuedEvent<BODY>, EVENTS>,
     out: Deque<OutMessage<PACKET>, OUT>,
     current_out: Option<OutMessage<PACKET>>,
@@ -250,6 +252,7 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
             server_srmp_wait: false,
             server_continue_pending: false,
             active: None,
+            abort_requested: false,
             events: Deque::new(),
             out: Deque::new(),
             current_out: None,
@@ -653,13 +656,27 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         Ok(())
     }
 
-    /// Issues an `ABORT` request.
+    /// Issues an `ABORT` request for the active `GET` or `PUT`.
+    ///
+    /// Requests and responses take turns unless single-response mode is active,
+    /// so the request may have to wait for the response that is still due. The
+    /// operation ends with [`ObexEvent::Complete`] either way.
     pub fn abort(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
-        self.require_client_connected()?;
-        if self.active.is_some() {
+        if !matches!(
+            self.active,
+            Some(ClientOperation::Get | ClientOperation::Put { .. })
+        ) {
             return Err(Error::UnexpectedState);
         }
+        if matches!(self.state, ObexState::Receiving) && !self.srm_active() {
+            self.abort_requested = true;
+            return Ok(());
+        }
+        self.begin_abort()
+    }
+
+    fn begin_abort(&mut self) -> Result<(), Error> {
         self.send_abort()?;
         self.begin(ClientOperation::Abort);
         Ok(())
@@ -1051,6 +1068,12 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
             }
         };
 
+        if kind == ClientOperation::Abort && (code.is_continue() || headers.has_body) {
+            // The peer sent this before it saw the `ABORT`.
+            self.arm_deadline();
+            return Ok(());
+        }
+
         if code.is_continue() {
             let previous = self.srm;
             if headers.srm == Some(1) {
@@ -1089,6 +1112,9 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         }
 
         if code.is_continue() {
+            if self.abort_requested {
+                return self.begin_abort();
+            }
             if kind == (ClientOperation::Put { last: false }) {
                 // The next packet is the application's.
                 self.state = ObexState::Connected;
@@ -1298,6 +1324,7 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
     /// Records a request that was queued and starts the wait for its response.
     fn begin(&mut self, operation: ClientOperation) {
         self.active = Some(operation);
+        self.abort_requested = false;
         self.state = ObexState::Receiving;
         self.arm_deadline();
     }
@@ -1702,5 +1729,58 @@ mod tests {
 
         answer(&mut session, packet::response::SUCCESS, false, None);
         session.get(now, b"type", None, None).unwrap();
+    }
+
+    #[test]
+    fn abort_waits_for_its_turn() {
+        let mut session = connected_client();
+        let now = Instant::ZERO;
+        assert!(session.abort(now).is_err());
+
+        session.get(now, b"type", None, None).unwrap();
+        session.poll_packet().unwrap();
+        session.abort(now).unwrap();
+        assert!(session.poll_packet().is_none());
+        assert_eq!(
+            answer(&mut session, packet::response::CONTINUE, false, Some(b"a")),
+            Some(packet::opcode::ABORT)
+        );
+        answer(&mut session, packet::response::SUCCESS, false, None);
+        assert!(session.is_connected());
+
+        // Nothing is left to abort when the pending response was the last one.
+        session.get(now, b"type", None, None).unwrap();
+        session.poll_packet().unwrap();
+        session.abort(now).unwrap();
+        assert_eq!(
+            answer(&mut session, packet::response::SUCCESS, false, Some(b"a")),
+            None
+        );
+        assert!(session.is_connected());
+        session.get(now, b"type", None, None).unwrap();
+    }
+
+    #[test]
+    fn abort_interrupts_single_response_mode() {
+        let mut session = connected_client();
+        let now = Instant::ZERO;
+        session.get(now, b"type", None, None).unwrap();
+        session.poll_packet().unwrap();
+        assert_eq!(
+            answer(&mut session, packet::response::CONTINUE, true, Some(b"a")),
+            None
+        );
+        session.abort(now).unwrap();
+        assert_eq!(session.poll_packet().unwrap()[0], packet::opcode::ABORT);
+        while session.poll_event().is_some() {}
+
+        // The rest of the object may already be on its way.
+        for code in [packet::response::CONTINUE, packet::response::SUCCESS] {
+            assert_eq!(answer(&mut session, code, false, Some(b"b")), None);
+            assert!(session.poll_event().is_none());
+            assert!(!session.is_connected());
+        }
+        answer(&mut session, packet::response::SUCCESS, false, None);
+        assert!(session.is_connected());
     }
 }

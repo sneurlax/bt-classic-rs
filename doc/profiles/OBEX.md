@@ -64,6 +64,9 @@ impl ObexSession<...> {
   and `DISCONNECT` close the channel. OBEX packets carry no request identifier, so
   a response that arrives after its request was given up counts for the next one.
   Disconnect after a timeout if the peer may only have been slow.
+- `abort` ends the active `GET` or `PUT` of a client. Requests and responses take
+  turns outside single-response mode, so the `ABORT` may have to wait for the
+  response that is still due. The operation ends with `ObexEvent::Complete`.
 - Time comes only from the caller. `Instant::reached` makes deadline checks
   wrap-safe.
 

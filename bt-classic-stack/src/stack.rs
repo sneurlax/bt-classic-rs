@@ -836,6 +836,10 @@ impl<
                     hsp.handle_core_event(now, &routed.event, &mut self.mux),
                 );
             }
+            // A profile without a service connection only waited for this event.
+            if sco {
+                self.recompute_active_audio();
+            }
         }
 
         #[cfg(feature = "spp")]
@@ -1502,17 +1506,42 @@ impl<
         feature = "hsp-hs"
     ))]
     fn recompute_active_audio(&mut self) {
-        #[allow(unused_mut)]
-        let mut active = None;
+        if self.active_audio.is_some_and(|slot| self.uses_audio(slot)) {
+            return;
+        }
+        self.active_audio = None;
         #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
-        if self.hfp.as_ref().is_some_and(|hfp| hfp.dlci().is_some()) {
-            active = Some(Slot::Hfp);
+        if self.uses_audio(Slot::Hfp) {
+            self.active_audio = Some(Slot::Hfp);
         }
         #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
-        if active.is_none() && self.hsp.as_ref().is_some_and(|hsp| hsp.dlci().is_some()) {
-            active = Some(Slot::Hsp);
+        if self.active_audio.is_none() && self.uses_audio(Slot::Hsp) {
+            self.active_audio = Some(Slot::Hsp);
         }
-        self.active_audio = active;
+    }
+
+    /// Returns whether a voice profile has a service connection, or still has to
+    /// close an audio link that was being set up when the connection ended.
+    #[cfg(any(
+        feature = "hfp-ag",
+        feature = "hfp-hf",
+        feature = "hsp-ag",
+        feature = "hsp-hs"
+    ))]
+    fn uses_audio(&self, slot: Slot) -> bool {
+        match slot {
+            #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
+            Slot::Hfp => self
+                .hfp
+                .as_ref()
+                .is_some_and(|hfp| hfp.dlci().is_some() || hfp.is_audio_pending()),
+            #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
+            Slot::Hsp => self
+                .hsp
+                .as_ref()
+                .is_some_and(|hsp| hsp.dlci().is_some() || hsp.is_audio_pending()),
+            _ => false,
+        }
     }
 }
 

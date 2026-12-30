@@ -167,6 +167,10 @@ Completion:
 - A successful `Connection Complete` is only accepted when it matches an
   outstanding outbound connect, an inbound link the host already accepted, or
   the tolerated late completion after `cancel_connect`.
+- When both devices page each other, a failure ends only one of the two
+  procedures: `Connection Accept Timeout Exceeded` the inbound one, any other
+  status our own page. An inbound request that was already accepted then reports
+  the outcome alone, so there is no `ConnectionFailed` for the page that lost.
 - An unmatched successful completion is not tracked and emits no `Connected`
   event; the host queues a `Disconnect` for the unexpected link. An inbound
   request the application has not accepted counts as unmatched.

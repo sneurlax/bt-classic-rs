@@ -228,6 +228,50 @@ impl<
         Ok(())
     }
 
+    /// Handles a failed connection while two procedures for `addr` are running,
+    /// because both devices paged each other. Returns `false` if there was only
+    /// one.
+    ///
+    /// The controller completes each procedure on its own, so a failure ends one
+    /// of them and leaves the other alone. Only `Connection Accept Timeout
+    /// Exceeded` belongs to the inbound one; everything else is our own page,
+    /// which typically loses with `Connection Already Exists` or `Page Timeout`
+    /// just before the inbound link comes up.
+    fn end_crossed_page(&mut self, status: Status, addr: BdAddr) -> bool {
+        let Some(undecided) = self
+            .gap
+            .pending_incoming
+            .iter()
+            .find(|pending| pending.addr == addr)
+            .map(|pending| matches!(pending.state, IncomingState::Pending))
+        else {
+            return false;
+        };
+        let paging = self
+            .gap
+            .pending_connects
+            .iter()
+            .any(|pending| pending.addr == addr);
+
+        if status == Status::CONNECTION_ACCEPT_TIMEOUT_EXCEEDED {
+            if paging {
+                let _ = self.gap.take_pending_incoming(addr);
+            }
+            return paging;
+        }
+        if paging {
+            let _ = self.gap.take_pending_connect(addr);
+            // The application still has to answer the inbound request, so the
+            // attempt it started itself is over. An accepted request reports
+            // the outcome when it completes.
+            if undecided {
+                self.push_event(EventMeta::ConnectionFailed { addr, status });
+            }
+            return true;
+        }
+        self.gap.take_cancelled_connect(addr).is_some()
+    }
+
     pub(super) fn handle_connection_complete(
         &mut self,
         status: Status,
@@ -259,6 +303,19 @@ impl<
             }
         }
 
+        if !status.is_success() {
+            warn!(
+                "gap",
+                "connection failed",
+                text("addr"),
+                hex(&addr.octets()),
+                u8("status", status.raw())
+            );
+            if self.end_crossed_page(status, addr) {
+                return Ok(());
+            }
+        }
+
         let pending_incoming = self.gap.take_pending_incoming(addr);
         let pending_connect = self.gap.take_pending_connect(addr);
         // A completion for an explicitly cancelled outbound connect is still
@@ -270,13 +327,6 @@ impl<
         };
 
         if !status.is_success() {
-            warn!(
-                "gap",
-                "connection failed",
-                text("addr"),
-                hex(&addr.octets()),
-                u8("status", status.raw())
-            );
             if pending_incoming.is_some() || pending_connect.is_some() {
                 self.push_event(EventMeta::ConnectionFailed { addr, status });
             }
@@ -1322,6 +1372,77 @@ mod tests {
             Some(bt_core::hci::codes::op::READ_REMOTE_SUPPORTED_FEATURES),
             "a Peripheral link must not queue Write Link Supervision Timeout"
         );
+    }
+
+    /// Both devices page each other. The controller reports that our own page
+    /// lost before it reports the inbound link the application accepted.
+    #[test]
+    fn own_failed_page_keeps_the_accepted_inbound_link() {
+        for cancelled in [false, true] {
+            let mut host = test_host();
+            host.config.scan_enable = ScanEnable::Both;
+            host.connect(Instant::ZERO, peer()).unwrap();
+            host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+                .unwrap();
+            if cancelled {
+                host.cancel_connect(peer()).unwrap();
+            }
+            host.accept_connection(peer(), Role::Peripheral).unwrap();
+            while host.poll_event().is_some() {}
+
+            for (status, handle) in [
+                (
+                    Status::CONNECTION_ALREADY_EXISTS,
+                    ConnHandle::new(0).unwrap(),
+                ),
+                (Status::SUCCESS, handle()),
+            ] {
+                host.handle_connection_complete(
+                    status,
+                    handle,
+                    peer(),
+                    ACL_LINK_TYPE,
+                    EncryptionEnabled::Off,
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                host.poll_event(),
+                Some(Event::Connected {
+                    role: Role::Peripheral,
+                    ..
+                })
+            ));
+        }
+    }
+
+    /// The attempt the application started is over, but the request it has not
+    /// answered yet is not.
+    #[test]
+    fn own_failed_page_keeps_an_undecided_request() {
+        let mut host = test_host();
+        host.config.scan_enable = ScanEnable::Both;
+        host.connect(Instant::ZERO, peer()).unwrap();
+        host.handle_connection_request(peer(), ClassOfDevice::UNSPECIFIED, ACL_LINK_TYPE)
+            .unwrap();
+        while host.poll_event().is_some() {}
+
+        host.handle_connection_complete(
+            Status::PAGE_TIMEOUT,
+            ConnHandle::new(0).unwrap(),
+            peer(),
+            ACL_LINK_TYPE,
+            EncryptionEnabled::Off,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_event(),
+            Some(Event::ConnectionFailed {
+                status: Status::PAGE_TIMEOUT,
+                ..
+            })
+        ));
+        host.accept_connection(peer(), Role::Peripheral).unwrap();
     }
 
     #[test]

@@ -822,6 +822,10 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         self.require_connected()?;
+        if self.active.is_some() {
+            // The session would take this for the next chunk of that object.
+            return Err(Error::UnexpectedState);
+        }
         let mut encoded = [0u8; bt_classic_obex::MAX_APPLICATION_PARAMETERS];
         let parameter_length = parameters.encode(&mut encoded)?;
         let request = PutRequest {

@@ -294,22 +294,24 @@ impl Harness {
                 }
                 ServerEvent::Data { data, end, .. } => {
                     self.server_events.push(ServerApp::Data(data.to_vec(), end));
-                    if end {
-                        match self
-                            .server_events
-                            .iter()
-                            .rev()
-                            .find_map(|event| match event {
-                                ServerApp::Request(request) if request.is_put() => Some(*request),
-                                _ => None,
-                            }) {
-                            Some(request) if request.object_type == Some(ObjectType::Message) => {
-                                self.server_message.extend_from_slice(data);
-                            }
-                            _ => {}
-                        }
-                        self.server.respond_success(self.now).unwrap();
+                    // Only the first packet of a `PUT` names the object.
+                    let object = self
+                        .server_events
+                        .iter()
+                        .rev()
+                        .find_map(|event| match event {
+                            ServerApp::Request(request) if request.is_put() => request.object_type,
+                            _ => None,
+                        });
+                    if object == Some(ObjectType::Message) {
+                        self.server_message.extend_from_slice(data);
                     }
+                    let code = if end {
+                        ResponseCode::Success
+                    } else {
+                        ResponseCode::Continue
+                    };
+                    self.server.respond_error(self.now, code).unwrap();
                 }
                 ServerEvent::Complete { response, .. } => {
                     self.server_events.push(ServerApp::Complete(response));
@@ -578,6 +580,40 @@ fn client_navigates_lists_downloads_uploads_and_registers_notifications() {
             .iter()
             .any(|event| matches!(event, ServerApp::Disconnected(_)))
     );
+}
+
+#[test]
+fn a_message_is_pushed_in_several_chunks() {
+    let mut harness = Harness::new();
+    harness.start();
+    let parameters = ApplicationParameters::new();
+    let mut chunks = MESSAGE.chunks(40);
+
+    let first = chunks.next().unwrap();
+    harness
+        .client
+        .push_message(harness.now, b"44", &parameters, first, false)
+        .unwrap();
+    // The server's `Continue` is due, and the operation is not over yet.
+    assert!(harness.client.put_body(harness.now, b"", false).is_err());
+    harness.settle();
+    assert!(harness.client.update_inbox(harness.now).is_err());
+
+    let mut sent = first.len();
+    for chunk in chunks {
+        sent += chunk.len();
+        harness
+            .client
+            .put_body(harness.now, chunk, sent == MESSAGE.len())
+            .unwrap();
+        harness.settle();
+    }
+    assert_eq!(harness.server_message, MESSAGE);
+    assert!(harness.client_has(ClientApp::Complete(
+        Some(ObjectType::Message),
+        ResponseCode::Success
+    )));
+    harness.client.update_inbox(harness.now).unwrap();
 }
 
 #[test]

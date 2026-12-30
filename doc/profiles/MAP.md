@@ -200,7 +200,7 @@ client.disconnect(now)?;
 PSM; `connect_channel` does the same for a known RFCOMM server channel.
 Borrowed body chunks arrive as `ClientEvent::Data`; the final response arrives
 as `ClientEvent::Complete`. `push_message` can be followed by `put_body` for
-large bodies.
+large bodies, one chunk for each `Continue` response of the server.
 
 `poll_action` returns `MapAction` (`ObexAction`):
 

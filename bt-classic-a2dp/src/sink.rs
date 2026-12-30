@@ -155,8 +155,6 @@ pub struct SinkConfig {
     pub local_capabilities: bt_classic_sbc::Capabilities,
     /// Codec preferences used when the sink initiates setup.
     pub preferences: Preferences,
-    /// Expected RTP payload type.
-    pub payload_type: u8,
     /// Reordering window in RTP timestamp units.
     ///
     /// Packets with a timestamp behind the expected one by more than this
@@ -172,7 +170,6 @@ impl Default for SinkConfig {
             avdtp: SessionConfig::default(),
             local_capabilities: bt_classic_sbc::Capabilities::a2dp_mandatory(),
             preferences: Preferences::default(),
-            payload_type: rtp::DEFAULT_PAYLOAD_TYPE,
             jitter_target: DEFAULT_JITTER_TARGET,
         }
     }
@@ -182,7 +179,7 @@ impl SinkConfig {
     /// Validates the configuration.
     pub fn validate(&self) -> Result<(), Error> {
         self.avdtp.validate()?;
-        if self.payload_type > 0x7f || self.local_capabilities.validate().is_err() {
+        if self.local_capabilities.validate().is_err() {
             return Err(Error::InvalidParameter);
         }
         Ok(())
@@ -1757,11 +1754,6 @@ impl<'a> A2dpSink<'a> {
                 return;
             }
         };
-        if packet.header.payload_type != self.config.payload_type {
-            warn!("rtp", "unexpected payload type", text("packet dropped"));
-            self.stats.malformed = self.stats.malformed.saturating_add(1);
-            return;
-        }
         let payload = match rtp::MediaPayload::parse(packet.payload) {
             Ok(payload) => payload,
             Err(_) => {
@@ -1771,18 +1763,21 @@ impl<'a> A2dpSink<'a> {
             }
         };
 
-        if let Some(ssrc) = self.ssrc {
-            if ssrc != packet.header.ssrc {
-                self.reset_reception();
-                self.ssrc = Some(packet.header.ssrc);
-            }
-        } else {
-            self.ssrc = Some(packet.header.ssrc);
-        }
-
         let Some(codec) = self.codec else {
             return;
         };
+        if self.ssrc != Some(packet.header.ssrc) {
+            if !self.validate_payload(payload.frame_count, payload.data) {
+                warn!("rtp", "payload rejected", text("packet dropped"));
+                self.stats.malformed = self.stats.malformed.saturating_add(1);
+                return;
+            }
+            if self.ssrc.is_some() {
+                self.reset_reception();
+            }
+            self.ssrc = Some(packet.header.ssrc);
+        }
+
         let samples_per_frame = (codec.sbc.pcm_frames() as u32).max(1);
         self.accept_packet(
             &packet.header,
@@ -1792,19 +1787,19 @@ impl<'a> A2dpSink<'a> {
         );
     }
 
-    /// Returns whether `data` is exactly `frame_count` structurally valid SBC
-    /// frames matching the negotiated stream configuration.
+    /// Returns whether `data` is exactly `frame_count` valid SBC frames
+    /// (including header CRC-8) matching the negotiated stream configuration.
     fn validate_payload(&self, frame_count: u8, data: &[u8]) -> bool {
         let Some(codec) = self.codec else {
             return false;
         };
         let mut remaining = data;
         for _ in 0..frame_count {
-            let Ok(config) = Decoder::parse_config(remaining) else {
+            let Ok(config) = Decoder::verify_frame(remaining) else {
                 return false;
             };
             let len = config.frame_len();
-            if len > remaining.len() || !same_stream_config(config, codec.sbc) {
+            if !same_stream_config(config, codec.sbc) {
                 return false;
             }
             remaining = &remaining[len..];
@@ -2499,14 +2494,6 @@ mod tests {
                 "A2DP MTUs below 335 bytes must be rejected"
             );
         }
-        assert!(
-            SinkConfig {
-                payload_type: 0x80,
-                ..SinkConfig::default()
-            }
-            .validate()
-            .is_err()
-        );
     }
 
     #[test]
@@ -2712,6 +2699,50 @@ mod tests {
         sink.receive_media(&packet(2, 128, &frame));
         assert_eq!(sink.stats().received, 2);
         assert_eq!(sink.stats().lost, 0);
+    }
+
+    #[test]
+    fn foreign_ssrc_malformed_or_rtcp_packet_preserves_stream_state() {
+        let frame = frame();
+        let mut sink = ready_sink::<8192>();
+        sink.receive_media(&packet(10, 0, &frame));
+        sink.receive_media(&packet(12, 256, &frame));
+        assert_eq!(sink.buffered_samples(), 256);
+        assert_eq!(sink.stats().reordered, 1);
+
+        // RFC 3550 RTCP Sender Report (PT=200 => marker=1, pt=72) whose byte 12
+        // passes MediaPayload::parse, carrying a different SSRC.
+        let rtcp_sr: [u8; 28] = [
+            0x80, 0xC8, 0x00, 0x06, 0x12, 0x34, 0x56, 0x78, 0xE5, 0xA1, 0x00, 0x01, 0x01, 0xAA,
+            0xBB, 0xCC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        sink.receive_media(&rtcp_sr);
+        assert_eq!(sink.buffered_samples(), 256);
+        assert_eq!(sink.stats().malformed, 1);
+
+        // Foreign-SSRC packet carrying a corrupt SBC CRC must also be dropped
+        // without clearing PCM, reorder buffer, or latching the foreign SSRC.
+        let mut bad_crc = frame.clone();
+        bad_crc[3] ^= 0xff;
+        let mut foreign_bad = packet(11, 128, &bad_crc);
+        foreign_bad[8..12].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        sink.receive_media(&foreign_bad);
+        assert_eq!(sink.buffered_samples(), 256);
+        assert_eq!(sink.stats().malformed, 2);
+
+        // Genuine sequence 11 from the original SSRC fills the gap and releases
+        // both 11 and the still-buffered 12.
+        sink.receive_media(&packet(11, 128, &frame));
+        assert_eq!(sink.stats().received, 3);
+        assert_eq!(sink.stats().lost, 0);
+        assert_eq!(sink.buffered_samples(), 768);
+
+        // A valid SBC packet with a new SSRC resets reception and switches SSRC.
+        let mut new_ssrc = packet(1, 0, &frame);
+        new_ssrc[8..12].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        sink.receive_media(&new_ssrc);
+        assert_eq!(sink.stats().received, 4);
+        assert_eq!(sink.buffered_samples(), 256);
     }
 
     #[test]

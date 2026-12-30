@@ -1,7 +1,7 @@
 //! RTP framing for A2DP media transport.
 //!
-//! A2DP carries SBC frames in the payload of an RTP packet whose payload type
-//! is negotiated out of band (96 by default). Every packet starts with one
+//! A2DP carries SBC frames in the payload of an RTP packet (payload type 96 by
+//! default; AVDTP does not negotiate a payload type). Every packet starts with one
 //! octet holding the `F`/`S`/`L` flags and a 4-bit count of the SBC frames that
 //! follow. The timestamp advances by the number of PCM samples in one SBC
 //! frame, which is `blocks × subbands` (128 only for the common

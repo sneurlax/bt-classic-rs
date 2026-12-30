@@ -118,7 +118,8 @@ Representative types are in the
   `DiscoveryComplete { truncated: true }` when a peer advertises more. A
   session with no local SEP answers Discover with a Reject.
 - RTP framing carries the SBC payload; the sink validates sequence numbers and
-  reports loss/reorder.
+  reports loss/reorder. It accepts every RTP payload type, because AVDTP does
+  not announce one and older PulseAudio and PipeWire releases send 1.
 - A2DP SBC requires the RTP marker bit to be zero in every media packet. The
   media payload header carries `F`/`S`/`L` flags and a 4-bit frame count
   (`1..=15`); `SourceConfig::frames_per_packet` rejects values above 15 and the

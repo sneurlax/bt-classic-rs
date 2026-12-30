@@ -25,6 +25,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             handle: None,
             addr: None,
             dlci: None,
+            requested: None,
             sco_handle: None,
             state: HfpState::Idle,
             connect_requested: false,
@@ -89,6 +90,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
 
     pub(crate) const fn handle(&self) -> Option<ConnHandle> {
         self.handle
+    }
+
+    pub(crate) fn requested_channel(&self) -> Option<ServerChannel> {
+        self.requested
     }
 
     pub(crate) const fn dlci(&self) -> Option<u8> {

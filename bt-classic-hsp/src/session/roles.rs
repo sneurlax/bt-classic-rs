@@ -138,6 +138,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }
@@ -145,6 +146,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.stop_audio()?;
         }
         let result = rfcomm.disconnect(now);
+        self.requested = None;
         self.dlci = None;
         if self.session_active {
             self.session_active = false;

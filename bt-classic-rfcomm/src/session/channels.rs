@@ -23,11 +23,6 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         self.bind_handle(handle)?;
-        if matches!(self.role, Some(RfcommRole::Initiator))
-            && !matches!(self.mux_state, MuxState::Closed)
-        {
-            return Err(Error::UnexpectedState);
-        }
         self.server_channels |= 1u32 << (server_channel.get() - 1);
         Ok(())
     }
@@ -47,6 +42,11 @@ impl<
     /// If the multiplexer is not open yet, the session opens L2CAP to PSM
     /// `0x0003`, starts the multiplexer, and then opens the DLC. Several DLCs
     /// may be queued before the multiplexer becomes ready.
+    ///
+    /// On a multiplexer that the peer started, this returns
+    /// [`Error::UnexpectedState`] until a first channel has opened. The peer is
+    /// about to open one, and it may be for the same profile. Two devices that
+    /// connect to each other would then use one channel each.
     pub fn connect(
         &mut self,
         now: Instant,
@@ -57,10 +57,10 @@ impl<
         self.bind_handle(handle)?;
         if matches!(self.role, Some(RfcommRole::Acceptor))
             && !matches!(self.mux_state, MuxState::Closed)
+            && !self.channel_opened
         {
             return Err(Error::UnexpectedState);
         }
-        self.role = Some(RfcommRole::Initiator);
         match self.mux_state {
             MuxState::Open => self.start_dlc(server_channel.get()),
             MuxState::Closed => {
@@ -70,6 +70,7 @@ impl<
                 self.pending_outbound
                     .push(server_channel.get())
                     .map_err(|_| Error::NoResources)?;
+                self.role = Some(RfcommRole::Initiator);
                 self.mux_state = MuxState::WaitL2cap;
                 self.queue_connect()
             }
@@ -265,7 +266,27 @@ impl<
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
         let Some(cid) = self.cid else {
-            return Err(Error::UnexpectedState);
+            if !matches!(self.mux_state, MuxState::WaitL2cap) {
+                return Err(Error::UnexpectedState);
+            }
+            self.close_all(Status::CONNECTION_TERMINATED_BY_LOCAL_HOST);
+            self.mux_state = MuxState::Closed;
+            self.role = None;
+            // A request that has left can still open a channel, which
+            // `on_l2cap_opened` closes then.
+            let mut abandoned = 1;
+            for _ in 0..self.actions.len() {
+                let Some(action) = self.actions.pop_front() else {
+                    break;
+                };
+                if matches!(action, ActionMeta::Connect { .. }) {
+                    abandoned = 0;
+                } else {
+                    self.queue_action(action)?;
+                }
+            }
+            self.abandoned = self.abandoned.saturating_add(abandoned);
+            return Ok(());
         };
         match self.mux_state {
             MuxState::Open => {

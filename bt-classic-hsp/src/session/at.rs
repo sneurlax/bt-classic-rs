@@ -76,6 +76,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
         self.handle = Some(handle);
         self.dlci = Some(dlci);
+        self.requested = None;
         self.session_active = true;
         self.state = HspState::Connected;
         info!(
@@ -89,9 +90,15 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
 
     pub(super) fn on_rfcomm_closed(&mut self, handle: ConnHandle, dlci: u8, reason: Status) {
         let is_data_dlc = self.dlci == Some(dlci);
-        if !is_data_dlc && dlci != 0 {
+        // The peer refused the DLC, or did not answer: no DLCI is known yet.
+        let refused = self.dlci.is_none()
+            && self.requested.is_some_and(|channel| {
+                dlci == 0 || bt_classic_rfcomm::frame::server_channel(dlci) == channel.get()
+            });
+        if !is_data_dlc && dlci != 0 && !refused {
             return;
         }
+        self.requested = None;
         self.dlci = None;
         self.at.reset();
         self.at_tx.clear();
@@ -105,7 +112,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.emit(HspEvent::AudioDisconnected { handle });
         }
 
-        if self.session_active {
+        if self.session_active || refused {
             info!(
                 "hsp",
                 "slc closed",

@@ -5,7 +5,7 @@
 mod support;
 
 use bt_classic_core::{
-    EncryptionEnabled, Event, HostConfig, SdpConfig, SecurityRequirements, SecurityState,
+    Driver, EncryptionEnabled, Event, HostConfig, SdpConfig, SecurityRequirements, SecurityState,
     ServiceRecord, ServiceSet, sdp_services_from_records,
 };
 use bt_classic_rfcomm::{RfcommConfig, ServerChannel};
@@ -15,7 +15,7 @@ use bt_classic_tests::support::{
     record::{CoreRecord, drain_core},
     spp as shared_spp,
 };
-use bt_core::{Duration, Instant, Role, Status};
+use bt_core::{ConnHandle, Duration, Instant, Role, Status};
 use support::stack::{PEER_A, PEER_B, Pair};
 
 const SERVER_CHANNEL: u8 = 3;
@@ -393,6 +393,71 @@ fn client_discovers_the_server_record_and_exchanges_data() {
 }
 
 #[test]
+fn a_refused_channel_is_reported_and_can_be_retried() {
+    let mut harness = Harness::new(
+        SppConfig::default(),
+        SppConfig::server(channel(SERVER_CHANNEL)),
+    );
+    let run = |harness: &mut Harness| {
+        for _ in 0..200 {
+            harness.step(harness.pair.now.wrapping_add(Duration::from_millis(1)));
+        }
+        harness
+            .client_events
+            .drain(..)
+            .filter(is_disconnected)
+            .count()
+    };
+
+    // Nothing listens on the server yet, so it refuses the L2CAP channel.
+    harness.client.connect(harness.pair.now, PEER_A).unwrap();
+    assert_eq!(run(&mut harness), 1);
+    assert_eq!(harness.client.state(), SppState::Idle);
+
+    // The multiplexer opens this time, but the server channel is a wrong one.
+    harness.server.listen(harness.pair.now).unwrap();
+    harness
+        .client
+        .connect_channel(harness.pair.now, PEER_A, channel(9))
+        .unwrap();
+    assert_eq!(run(&mut harness), 1);
+    assert_eq!(harness.client.state(), SppState::Idle);
+
+    harness.connect(false);
+}
+
+/// The harness defers sends in an unbounded test queue. This test hands over to
+/// the bounded queue of the library, which is what an application runs.
+#[test]
+fn a_long_write_arrives_in_order_through_the_library_driver() {
+    let mut harness = Harness::new(
+        SppConfig::default(),
+        SppConfig::server(channel(SERVER_CHANNEL)),
+    );
+    harness.connect(false);
+    let dlci = harness.client_dlci().unwrap();
+    let payload: Vec<u8> = (0..5000u32).map(|index| (index / 7) as u8).collect();
+    let mut offset = 0;
+    let (mut client, mut server) = (Driver::new(), Driver::new());
+    let owner = bt_classic_core::OwnerId::UNOWNED;
+    for _ in 0..4000 {
+        harness.pair.now = harness.pair.now.wrapping_add(Duration::from_millis(1));
+        let now = harness.pair.now;
+        harness.forward();
+        offset += harness.client.send(&payload[offset..]).unwrap();
+        client
+            .service(&mut harness.client, &mut harness.pair.a, owner, now)
+            .unwrap();
+        server
+            .service(&mut harness.server, &mut harness.pair.b, owner, now)
+            .unwrap();
+        harness.pair.pump();
+    }
+    assert_eq!(offset, payload.len());
+    assert_eq!(harness.received(&harness.server_events, dlci), payload);
+}
+
+#[test]
 fn a_server_with_manual_acceptance_reports_and_accepts_the_channel() {
     let server_config = SppConfig {
         rfcomm: RfcommConfig {
@@ -481,6 +546,50 @@ fn security_gates_discovery_and_connection() {
 }
 
 #[test]
+fn disconnect_ends_a_connect_that_is_still_waiting() {
+    let handle = ConnHandle::new(1).unwrap();
+    let now = Instant::from_micros(0);
+    let connected = Event::Connected {
+        handle,
+        addr: PEER_B,
+        role: Role::Central,
+        encryption: Default::default(),
+    };
+
+    // The link comes up only after the application has given up.
+    let mut client = DefaultSpp::new(SppConfig::default()).unwrap();
+    client.connect(now, PEER_B).unwrap();
+    client.disconnect(now).unwrap();
+    client.handle_core_event(now, &connected).unwrap();
+    assert!(client.poll_action().is_none());
+
+    // The application gives up during the pairing.
+    let mut client = DefaultSpp::new(
+        SppConfig::default().with_security(Some(SecurityRequirements::encrypted())),
+    )
+    .unwrap();
+    client.handle_core_event(now, &connected).unwrap();
+    client.connect(now, PEER_B).unwrap();
+    client.disconnect(now).unwrap();
+    let mut security = SecurityState::NONE;
+    security.authenticated = true;
+    security.encryption = EncryptionEnabled::OnAesCcm;
+    security.key_size = 16;
+    client
+        .handle_core_event(
+            now,
+            &Event::AuthenticationComplete {
+                handle: Some(handle),
+                addr: PEER_B,
+                status: Status::SUCCESS,
+                security,
+            },
+        )
+        .unwrap();
+    assert!(client.poll_action().is_none());
+}
+
+#[test]
 fn direct_channel_connection_skips_sdp() {
     let mut harness = Harness::new(
         SppConfig::default(),
@@ -509,6 +618,41 @@ fn direct_channel_connection_skips_sdp() {
         harness.server_events
     );
     harness.exchange_client_to_server();
+}
+
+/// The L2CAP channel of a connection closes a little after the connection. A client
+/// that has asked for a new one by then does not take that for a refusal.
+#[test]
+fn a_client_can_connect_again_at_once() {
+    for peer_disconnects in [false, true] {
+        let mut harness = Harness::new(
+            SppConfig::default(),
+            SppConfig::server(channel(SERVER_CHANNEL)),
+        );
+        harness.connect(false);
+        harness.client_events.clear();
+        let now = harness.pair.now;
+        if peer_disconnects {
+            harness.server.disconnect(now).unwrap();
+        } else {
+            harness.client.disconnect(now).unwrap();
+        }
+
+        let mut requested = false;
+        for _ in 0..500 {
+            harness.step(harness.pair.now.wrapping_add(Duration::from_millis(1)));
+            if !requested && harness.client_events.iter().any(is_disconnected) {
+                let now = harness.pair.now;
+                requested = harness
+                    .client
+                    .connect_channel(now, PEER_A, channel(SERVER_CHANNEL))
+                    .is_ok();
+            }
+        }
+        assert!(requested && harness.client_connected());
+        let ends = harness.client_events.iter().filter(|e| is_disconnected(e));
+        assert_eq!(ends.count(), 1, "{:?}", harness.client_events);
+    }
 }
 
 #[test]

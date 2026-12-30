@@ -659,6 +659,51 @@ fn security_is_required_before_discovery() {
 }
 
 #[test]
+fn disconnect_ends_a_connect_that_is_still_waiting() {
+    let handle = ConnHandle::new(1).unwrap();
+    let now = Instant::from_micros(0);
+    let connected = Event::Connected {
+        handle,
+        addr: PEER_B,
+        role: Role::Central,
+        encryption: Default::default(),
+    };
+
+    // The link comes up only after the application has given up.
+    let mut headset = DefaultHspHeadset::new(HspConfig::headset(), shared_pcm::pcm_u8()).unwrap();
+    headset.connect(now, PEER_B).unwrap();
+    headset.disconnect(now).unwrap();
+    headset.handle_core_event(now, &connected).unwrap();
+    assert!(headset.poll_action().is_none());
+
+    // The application gives up during the pairing.
+    let config = HspConfig {
+        security: Some(SecurityRequirements::encrypted()),
+        ..HspConfig::headset()
+    };
+    let mut headset = DefaultHspHeadset::new(config, shared_pcm::pcm_u8()).unwrap();
+    headset.handle_core_event(now, &connected).unwrap();
+    headset.connect(now, PEER_B).unwrap();
+    headset.disconnect(now).unwrap();
+    let mut security = SecurityState::NONE;
+    security.authenticated = true;
+    security.encryption = EncryptionEnabled::OnAesCcm;
+    security.key_size = 16;
+    headset
+        .handle_core_event(
+            now,
+            &Event::AuthenticationComplete {
+                handle: Some(handle),
+                addr: PEER_B,
+                status: Status::SUCCESS,
+                security,
+            },
+        )
+        .unwrap();
+    assert!(headset.poll_action().is_none());
+}
+
+#[test]
 fn hsp_records_are_valid_for_the_stack() {
     use bt_classic_core::{sdp::BLUETOOTH_PROFILE_DESCRIPTOR_LIST, sdp::Value};
     use bt_classic_hsp::sdp::{HSP_PROFILE, HSP_VERSION, REMOTE_AUDIO_VOLUME_CONTROL};

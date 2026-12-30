@@ -151,9 +151,21 @@ impl<
 
     /// Returns the next queued action.
     pub fn poll_action(&mut self) -> Option<L2capAction<'_>> {
+        if let Some((cid, len)) = self.take_credit_grant() {
+            return Some(L2capAction::Send {
+                cid,
+                data: &self.credit_frame[..len],
+            });
+        }
         let action = self.actions.pop_front()?;
         if matches!(action, ActionMeta::Send { .. }) {
             self.pending_sends = self.pending_sends.saturating_sub(1);
+            if self.pending_sends == 0 {
+                // The buffer is free again, and admission control has to see
+                // that before the next frame is queued. The returned slice
+                // stays valid until then.
+                self.action_data_len = 0;
+            }
         }
         Some(match action {
             ActionMeta::Connect {
@@ -178,7 +190,7 @@ impl<
     /// Returns whether an action is queued.
     #[must_use]
     pub fn has_action(&self) -> bool {
-        !self.actions.is_empty()
+        !self.actions.is_empty() || (self.cid.is_some() && self.credit_grant_due().is_some())
     }
 
     /// Returns the next application event.
@@ -273,14 +285,33 @@ impl<
             L2capEvent::Closed {
                 handle,
                 cid,
+                psm,
+                direction,
                 reason,
-                ..
             } => {
                 if self.handle.is_some() && self.handle != Some(handle) {
                     return Ok(());
                 }
                 if self.cid != Some(cid) {
-                    return Ok(());
+                    // A new attempt may be waiting for its channel already. The
+                    // end of an earlier channel says nothing about it.
+                    if self.closing == Some(cid) {
+                        self.closing = None;
+                        return Ok(());
+                    }
+                    // The session learns its channel identifier when the channel
+                    // opens, so it knows a refused request by the PSM. Requests
+                    // are answered in order.
+                    if psm != frame::PSM || !matches!(direction, ChannelDirection::Outbound) {
+                        return Ok(());
+                    }
+                    if self.abandoned > 0 {
+                        self.abandoned -= 1;
+                        return Ok(());
+                    }
+                    if !matches!(self.mux_state, MuxState::WaitL2cap) {
+                        return Ok(());
+                    }
                 }
                 self.close_all(reason);
                 self.reset_link(false);

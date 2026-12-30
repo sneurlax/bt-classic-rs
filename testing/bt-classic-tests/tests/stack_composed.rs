@@ -53,6 +53,9 @@ struct FakeStack {
     psm_owners: [Option<(u16, OwnerId)>; 8],
     registered: usize,
     channel_owner: Option<OwnerId>,
+    /// No channel accepts an SDU while this is set.
+    busy: bool,
+    sent: Vec<Vec<u8>>,
     sends: usize,
     connects: usize,
     accepts: usize,
@@ -72,6 +75,8 @@ impl FakeStack {
             registered: 0,
             // An inbound channel starts unowned so an owner may claim it.
             channel_owner: Some(OwnerId::UNOWNED),
+            busy: false,
+            sent: Vec::new(),
             sends: 0,
             connects: 0,
             accepts: 0,
@@ -216,7 +221,11 @@ impl HostOps for FakeStack {
         Ok(())
     }
 
-    fn l2cap_send(&mut self, _cid: ChannelId, _data: &[u8]) -> Result<(), Error> {
+    fn l2cap_send(&mut self, _cid: ChannelId, data: &[u8]) -> Result<(), Error> {
+        if self.busy {
+            return Err(Error::WouldBlock);
+        }
+        self.sent.push(data.to_vec());
         self.sends += 1;
         Ok(())
     }
@@ -641,6 +650,109 @@ fn rfcomm_routes_each_inbound_dlc_to_the_owning_profile() {
     assert!(fixture.stack.spp().unwrap().is_connected());
     // HFP still owns only its own DLC.
     assert_eq!(fixture.stack.hfp().unwrap().dlci(), Some(6));
+}
+
+#[test]
+fn a_busy_channel_loses_no_rfcomm_frame() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    open_dlc(&mut fixture, SPP_CHANNEL << 1);
+    fixture.fake.sent.clear();
+
+    // More frames than the retry queue holds become ready while L2CAP is busy.
+    fixture.fake.busy = true;
+    let payload: Vec<u8> = (0..1000u16).map(|index| (index / 7) as u8).collect();
+    let accepted = fixture.stack.spp().unwrap().send(&payload).unwrap();
+    assert!(accepted >= 5 * 127, "accepted {accepted}");
+    for _ in 0..3 {
+        fixture.stack.service(now, &mut fixture.fake).unwrap();
+    }
+    fixture.fake.busy = false;
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    let mut received = Vec::new();
+    for sdu in &fixture.fake.sent {
+        received.extend_from_slice(frame::parse(sdu).unwrap().0.info);
+    }
+    assert_eq!(received, payload[..accepted]);
+}
+
+#[test]
+fn a_profile_connects_on_the_multiplexer_that_the_peer_started() {
+    const PEER_CHANNEL: u8 = 9;
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    open_dlc(&mut fixture, HFP_CHANNEL << 1);
+    fixture.fake.sent.clear();
+
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, bt_core::BdAddr::NULL, channel(PEER_CHANNEL))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    let (frame, _) = frame::parse(&fixture.fake.sent[0]).unwrap();
+    let command = mcc::Mcc::parse(frame.info).unwrap();
+    let pn = Pn::parse(command.value).unwrap();
+    // Direction bit 1: the multiplexer responder opens this channel.
+    assert_eq!(pn.dlci, (PEER_CHANNEL << 1) | 1);
+}
+
+#[test]
+fn a_refused_connection_reaches_the_profile_that_asked() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, bt_core::BdAddr::NULL, channel(9))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 1);
+
+    let reason = Status::REJECTED_DUE_TO_SECURITY_REASONS;
+    let refused = bt_classic_core::Event::L2capChannelClosed {
+        handle: handle(),
+        cid: cid(),
+        psm: bt_classic_rfcomm::PSM,
+        direction: ChannelDirection::Outbound,
+        reason,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(refused, Some(RFCOMM_OWNER)))
+        .unwrap();
+
+    let mut spp = fixture.stack.spp().unwrap();
+    assert_eq!(spp.state(), bt_classic_spp::SppState::Listening);
+    assert!(
+        std::iter::from_fn(|| spp.poll_event().map(|event| matches!(
+            event,
+            bt_classic_spp::SppEvent::Disconnected { reason: got, .. } if got == reason
+        )))
+        .any(|reported| reported)
+    );
+    assert!(
+        !std::iter::from_fn(|| fixture.stack.hfp().and_then(|hfp| hfp.poll_event()))
+            .any(|event| matches!(event, bt_classic_hfp::HfpEvent::Disconnected { .. }))
+    );
 }
 
 #[test]

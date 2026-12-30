@@ -76,9 +76,6 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
                 return;
             }
             RfcommEvent::Data { dlci, .. } if self.engine.dlci() != Some(*dlci) => return,
-            RfcommEvent::Closed { dlci, .. } if *dlci != 0 && self.engine.dlci() != Some(*dlci) => {
-                return;
-            }
             _ => {}
         }
         self.engine.handle_rfcomm_event(now, *event);
@@ -181,6 +178,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
     /// Returns the open RFCOMM DLCI.
     pub fn dlci(&self) -> Option<u8> {
         self.engine.dlci()
+    }
+
+    /// Returns the peer server channel of the outgoing DLC being opened.
+    #[must_use]
+    pub fn requested_channel(&self) -> Option<ServerChannel> {
+        self.engine.requested_channel()
     }
 
     /// Returns whether the Service Level Connection is open.

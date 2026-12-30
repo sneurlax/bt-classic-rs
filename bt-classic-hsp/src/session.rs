@@ -73,6 +73,7 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     handle: Option<ConnHandle>,
     addr: Option<BdAddr>,
     dlci: Option<u8>,
+    requested: Option<u8>,
     sco_handle: Option<ConnHandle>,
     state: HspState,
     connect_requested: bool,

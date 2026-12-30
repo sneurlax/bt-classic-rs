@@ -754,6 +754,51 @@ fn a_profile_connects_on_the_multiplexer_that_the_peer_started() {
 }
 
 #[test]
+fn a_refused_connection_reaches_the_profile_that_asked() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, bt_core::BdAddr::NULL, channel(9))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 1);
+
+    let reason = Status::REJECTED_DUE_TO_SECURITY_REASONS;
+    let refused = bt_classic_core::Event::L2capChannelClosed {
+        handle: handle(),
+        cid: cid(),
+        psm: bt_classic_rfcomm::PSM,
+        direction: ChannelDirection::Outbound,
+        reason,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(refused, Some(RFCOMM_OWNER)))
+        .unwrap();
+
+    let mut spp = fixture.stack.spp().unwrap();
+    assert_eq!(spp.state(), bt_classic_spp::SppState::Listening);
+    assert!(
+        std::iter::from_fn(|| spp.poll_event().map(|event| matches!(
+            event,
+            bt_classic_spp::SppEvent::Disconnected { reason: got, .. } if got == reason
+        )))
+        .any(|reported| reported)
+    );
+    assert!(
+        !std::iter::from_fn(|| fixture.stack.hfp().and_then(|hfp| hfp.poll_event()))
+            .any(|event| matches!(event, bt_classic_hfp::HfpEvent::Disconnected { .. }))
+    );
+}
+
+#[test]
 fn hfp_and_hsp_share_one_rfcomm_session() {
     let mut fixture = fixture();
     let now = bt_core::Instant::ZERO;

@@ -250,10 +250,10 @@ pub fn service_sco_commands(
                         || packet_type == ScoParams::ESCO_PACKET_MASK,
                     "unexpected packet type 0x{packet_type:04x}"
                 );
-                let link_type = if voice_setting == VoiceSetting::TRANSPARENT.raw() {
-                    enhanced_link_type
-                } else {
+                let link_type = if packet_type == ScoParams::SCO_PACKET_HV3 {
                     ScoLinkType::Sco
+                } else {
+                    enhanced_link_type
                 };
                 controller.command_status(stack, now, command.opcode, status);
                 if status.is_success() {

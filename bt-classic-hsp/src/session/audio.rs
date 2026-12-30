@@ -16,6 +16,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return Ok(());
         }
         self.sco_pending = true;
+        self.sco_fallback = self.config.sco.cvsd_fallback();
         self.push_control(ControlAction::Setup {
             handle,
             params: self.config.sco,
@@ -66,15 +67,25 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             // A peer may request eSCO for narrowband CVSD. Basic SCO parameters
             // select only SCO packet types, so the accept must carry an eSCO
             // block (Vol 4 Part E §7.1.46).
+            // The initiator chooses the latency and the retransmissions.
             params = ScoParams::cvsd_esco(EscoParams::cvsd(
                 8_000,
                 60,
-                params.max_latency,
-                params.retransmission_effort,
+                0xffff,
+                RetransmissionEffort::DontCare,
             ));
+        }
+        if link_type == ScoLinkType::Sco && params.link_type == ScoLinkType::Esco {
+            // eSCO parameters select no SCO packet type.
+            params = ScoParams {
+                voice_setting: params.voice_setting,
+                ..ScoParams::cvsd()
+            };
         }
         params.link_type = link_type;
         self.sco_pending = true;
+        // The initiator is the one who tries again.
+        self.sco_fallback = None;
         self.push_control(ControlAction::Accept { handle, params })
     }
 
@@ -112,12 +123,30 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return;
         }
-        self.sco_pending = false;
-        if core::mem::take(&mut self.sco_cancelled) {
+        let pending = core::mem::take(&mut self.sco_pending);
+        if core::mem::take(&mut self.sco_cancelled) || pending && self.try_fallback(status) {
             return;
         }
         warn!("hsp", "audio setup failed", u8("status", status.raw()));
         self.emit(HspEvent::Error(Error::Status(status)));
+    }
+
+    /// Asks for the next kind of link after a setup of this side has failed.
+    fn try_fallback(&mut self, status: Status) -> bool {
+        let (Some(handle), Some(params)) = (self.handle, self.sco_fallback) else {
+            return false;
+        };
+        warn!(
+            "hsp",
+            "audio setup failed, trying the next settings",
+            u8("status", status.raw()),
+            u16("packet_type", params.packet_type)
+        );
+        self.sco_fallback = params.cvsd_fallback();
+        self.sco_pending = self
+            .push_control(ControlAction::Setup { handle, params })
+            .is_ok();
+        self.sco_pending
     }
 
     pub(super) fn on_sco_disconnected(&mut self, handle: ConnHandle, _reason: Status) {

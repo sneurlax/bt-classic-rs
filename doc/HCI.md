@@ -532,8 +532,9 @@ SCO/eSCO support belongs to the core. Profiles use it as follows:
   received packet-status octet; host-to-controller packets do not.
 - **Bose QC35 II refuses legacy SCO:** `Setup Synchronous Connection` with the
   HV3 packet type is rejected with `Connection Failed to be Established`
-  (`0x3E`), so `audio_source --cvsd` never opens a link with that headset and
-  cannot be used to bisect the wideband path against it. The same headset
+  (`0x3E`). Builds that asked for HV3 only never opened a link with
+  `audio_source --cvsd`, so it could not be used to bisect the wideband path
+  against that headset. CVSD over eSCO has not been tried with it. The headset
   accepts a transparent eSCO link through the legacy command (packet-type mask
   `0x0380`; older builds sent the reserved voice setting `0x0303`, the current
   encoding is `0x0063`).

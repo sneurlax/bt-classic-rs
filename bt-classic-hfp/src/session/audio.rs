@@ -10,15 +10,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.sco_handle.is_some() || self.sco_pending {
             return Ok(());
         }
-        let Some(handle) = self.handle else {
+        if self.handle.is_none() {
             return Err(Error::UnexpectedState);
-        };
+        }
         if self.resume_audio_setup() {
             return Ok(());
         }
-        // Each call gets its own single legacy fallback, so a call that failed
-        // after the fallback does not disarm it for the next one.
-        self.sco_setup_fallback = false;
         self.sco_pending = true;
         if self.codec_negotiation_supported() {
             let codec = self.select_codec();
@@ -33,11 +30,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 }
             }
         } else {
-            self.select_codec_state(AudioCodec::Cvsd);
-            self.push_control(ControlAction::Setup {
-                handle,
-                params: self.sco_params(AudioCodec::Cvsd),
-            })
+            self.open_codec_audio(AudioCodec::Cvsd)
         }
     }
 
@@ -48,9 +41,6 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.sco_handle.is_some() || self.sco_pending {
             return Ok(());
         }
-        let Some(handle) = self.handle else {
-            return Err(Error::UnexpectedState);
-        };
         if self.codec_negotiation_supported() {
             // The gateway may refuse the request, or accept it and still open
             // nothing, so its reply ends the wait. The `+BCS` or synchronous
@@ -64,13 +54,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.resume_audio_setup() {
             return Ok(());
         }
-        self.select_codec_state(AudioCodec::Cvsd);
-        self.push_control(ControlAction::Setup {
-            handle,
-            params: self.sco_params(AudioCodec::Cvsd),
-        })?;
-        self.sco_pending = true;
-        Ok(())
+        self.open_codec_audio(AudioCodec::Cvsd)
     }
 
     pub(super) fn on_ag_ok(&mut self) {
@@ -100,26 +84,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.ag_await = AgAwait::None;
         match AudioCodec::from_id(id) {
             Some(codec) if codec == expected => {
-                self.select_codec_state(codec);
                 let _ = self.send_line(b"OK");
-                self.sco_pending = true;
-                if let Some(handle) = self.handle {
-                    let params = self.sco_params(codec);
-                    // The codec alone does not say which HCI command goes out:
-                    // mSBC uses `Enhanced Setup Synchronous Connection` with
-                    // explicit codec parameters, CVSD the legacy command, and
-                    // the two fail differently on a controller.
-                    info!(
-                        "hfp",
-                        "synchronous link setup",
-                        u8("codec", codec.id()),
-                        bool("enhanced", params.esco.is_some()),
-                        u16("packet_type", params.packet_type)
-                    );
-                    if let Err(error) = self.push_control(ControlAction::Setup { handle, params }) {
-                        self.sco_pending = false;
-                        self.emit(HfpEvent::Error(error));
-                    }
+                if let Err(error) = self.open_codec_audio(codec) {
+                    self.emit(HfpEvent::Error(error));
                 }
             }
             _ => {
@@ -139,14 +106,25 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
     }
 
+    /// Asks for the synchronous link that carries `codec`.
     pub(super) fn open_codec_audio(&mut self, codec: AudioCodec) -> Result<(), Error> {
         self.select_codec_state(codec);
-        self.sco_pending = true;
         let Some(handle) = self.handle else {
             self.sco_pending = false;
             return Err(Error::UnexpectedState);
         };
         let params = self.sco_params(codec);
+        // Each link gets its own fallbacks, so a call that used them up does not
+        // disarm them for the next one.
+        self.sco_setup_fallback = false;
+        self.sco_fallback = match codec {
+            AudioCodec::Cvsd => params.cvsd_fallback(),
+            AudioCodec::Msbc => None,
+        };
+        // The codec alone does not say which HCI command goes out: mSBC uses
+        // `Enhanced Setup Synchronous Connection` with explicit codec
+        // parameters, CVSD the legacy command, and the two fail differently on a
+        // controller.
         info!(
             "hfp",
             "synchronous link setup",
@@ -154,7 +132,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             bool("enhanced", params.esco.is_some()),
             u16("packet_type", params.packet_type)
         );
-        self.push_control(ControlAction::Setup { handle, params })
+        let result = self.push_control(ControlAction::Setup { handle, params });
+        self.sco_pending = result.is_ok();
+        result
     }
 
     pub(super) fn on_ag_error(&mut self) {
@@ -162,13 +142,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.ag_await = AgAwait::None;
         if matches!(await_state, AgAwait::Bcs(_)) {
             warn!("hfp", "codec offer rejected", text("falling back to CVSD"));
-            self.select_codec_state(AudioCodec::Cvsd);
-            self.sco_pending = true;
-            if let Some(handle) = self.handle {
-                let _ = self.push_control(ControlAction::Setup {
-                    handle,
-                    params: self.sco_params(AudioCodec::Cvsd),
-                });
+            if let Err(error) = self.open_codec_audio(AudioCodec::Cvsd) {
+                self.emit(HfpEvent::Error(error));
             }
         }
     }
@@ -249,16 +224,26 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             // example by always using `Enhanced Setup Synchronous Connection`).
             // Basic SCO parameters select only SCO packet types, so the accept
             // must carry an eSCO block (Vol 4 Part E §7.1.46).
+            // The initiator chooses the latency and the retransmissions.
             params = ScoParams::cvsd_esco(EscoParams::cvsd(
                 8_000,
                 60,
-                params.max_latency,
-                params.retransmission_effort,
+                0xffff,
+                RetransmissionEffort::DontCare,
             ));
+        }
+        if link_type == ScoLinkType::Sco && params.link_type == ScoLinkType::Esco {
+            // eSCO parameters select no SCO packet type.
+            params = ScoParams {
+                voice_setting: params.voice_setting,
+                ..ScoParams::cvsd()
+            };
         }
         params.link_type = link_type;
         self.sco_pending = true;
         self.sco_cancelled = false;
+        // The initiator is the one who tries again.
+        self.sco_fallback = None;
         self.push_control(ControlAction::Accept { handle, params })
     }
 
@@ -318,7 +303,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
         if self.sco_pending
             && (self.try_basic_setup_after_enhanced(status)
-                || self.try_narrowband_after_failure(status))
+                || self.try_narrowband_after_failure(status)
+                || self.try_cvsd_fallback(status))
         {
             return;
         }
@@ -344,8 +330,16 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         let Some(handle) = self.handle else {
             return false;
         };
-        let Some(esco) = self.sco_params(self.selected_codec).esco else {
+        let params = self.sco_params(self.selected_codec);
+        let Some(esco) = params.esco else {
             return false;
+        };
+        let params = match self.selected_codec {
+            AudioCodec::Msbc => ScoParams::transparent_basic(esco),
+            AudioCodec::Cvsd => ScoParams {
+                esco: None,
+                ..params
+            },
         };
         self.sco_setup_fallback = true;
         warn!(
@@ -353,10 +347,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             "enhanced setup rejected",
             text("falling back to the legacy command")
         );
-        match self.push_control(ControlAction::Setup {
-            handle,
-            params: ScoParams::transparent_basic(esco),
-        }) {
+        match self.push_control(ControlAction::Setup { handle, params }) {
             Ok(()) => {
                 self.sco_pending = true;
                 true
@@ -388,6 +379,24 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.ag_await = AgAwait::Bcs(AudioCodec::Cvsd);
         self.sco_pending = true;
         true
+    }
+
+    /// Asks for the next kind of link after a CVSD setup of this side has failed.
+    fn try_cvsd_fallback(&mut self, status: Status) -> bool {
+        let (Some(handle), Some(params)) = (self.handle, self.sco_fallback) else {
+            return false;
+        };
+        warn!(
+            "hfp",
+            "audio setup failed, trying the next settings",
+            u8("status", status.raw()),
+            u16("packet_type", params.packet_type)
+        );
+        self.sco_fallback = params.cvsd_fallback();
+        self.sco_pending = self
+            .push_control(ControlAction::Setup { handle, params })
+            .is_ok();
+        self.sco_pending
     }
 
     pub(super) fn on_sco_disconnected(&mut self, handle: ConnHandle, _reason: Status) {

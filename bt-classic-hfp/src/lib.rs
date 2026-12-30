@@ -292,7 +292,10 @@ impl Default for HfpFeatureConfig {
 pub struct HfpConfig {
     /// RFCOMM multiplexer, frame, credit, and timer configuration.
     pub rfcomm: RfcommConfig,
-    /// SCO parameters used for a CVSD audio link.
+    /// SCO/eSCO parameters used for a CVSD audio link.
+    ///
+    /// The default asks for eSCO. When that fails, the facade goes on with
+    /// [`ScoParams::cvsd_fallback`].
     pub sco_cvsd: ScoParams,
     /// SCO/eSCO parameters used for an mSBC audio link.
     pub sco_msbc: ScoParams,
@@ -323,7 +326,7 @@ impl Default for HfpConfig {
                 max_frame_size: HFP_RFCOMM_FRAME_SIZE,
                 ..RfcommConfig::default()
             },
-            sco_cvsd: ScoParams::cvsd(),
+            sco_cvsd: ScoParams::cvsd_basic_esco(),
             // The kernel's T2 transparent block through `Enhanced Setup
             // Synchronous Connection`, which is the command BlueZ uses when
             // the controller advertises it. Controllers that reject the

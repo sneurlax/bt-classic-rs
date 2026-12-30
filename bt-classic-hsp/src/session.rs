@@ -3,8 +3,9 @@
 use bt_core::{debug, info, warn};
 
 use bt_classic_core::{
-    ChannelDirection, EscoParams, Event, L2capEvent, LinkEvent, PacketStatusFlag, ScoLinkType,
-    ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ChannelDirection, EscoParams, Event, L2capEvent, LinkEvent, PacketStatusFlag,
+    RetransmissionEffort, ScoLinkType, ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe,
+    sdp::SdpProbeOutcome,
 };
 use bt_classic_rfcomm::{MAX_DATA_EVENT, RfcommEvent, RfcommSession, ServerChannel};
 use bt_core::collections::Deque;
@@ -97,6 +98,8 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     /// The audio was stopped while its link was still being set up. The link is
     /// closed if it comes up, unless the audio is started again first.
     sco_cancelled: bool,
+    /// What to ask for next if the requested link fails.
+    sco_fallback: Option<ScoParams>,
     control: Deque<ControlAction, CONTROL_ACTIONS>,
     events: Deque<HspEvent, EVENTS>,
     events_dropped: u32,

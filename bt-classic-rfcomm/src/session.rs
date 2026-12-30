@@ -395,6 +395,8 @@ pub struct RfcommSession<
     local_frame_size: u16,
     server_channels: u32,
     flow_off: bool,
+    /// Whether any channel has been open on this multiplexer.
+    channel_opened: bool,
     dlcs: Vec<Dlc<TX_CAPACITY>, MAX_DLCS>,
     pending_outbound: Vec<u8, MAX_DLCS>,
     tx_cursor: usize,
@@ -1191,5 +1193,12 @@ mod tests {
 
         b.send(11, b"hello").unwrap();
         assert_eq!(settle(&mut b, &mut a).1, 5);
+
+        // That also holds after the first channel has closed.
+        b.close(11).unwrap();
+        a.close(6).unwrap();
+        settle(&mut a, &mut b);
+        b.connect(Instant::ZERO, handle(1), server(5)).unwrap();
+        assert_eq!(settle(&mut b, &mut a).0, [11]);
     }
 }

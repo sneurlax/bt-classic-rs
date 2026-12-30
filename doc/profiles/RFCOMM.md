@@ -41,7 +41,7 @@ in [`bt-classic-spp`](SPP.md).
   The credit octet and information field are never part of the FCS.
 - **RFCOMM channels in both directions:** one multiplexer serves both devices,
   whoever started it. A device starts one to open a channel, so the other side
-  can `connect` on it once that first channel is open.
+  can `connect` on it once that first channel has opened.
 - **RFCOMM DLCI direction:** the multiplexer initiator uses direction bit `0`
   and the responder uses `1`. UIH C/R equals the initiator flag; UA/DM use the
   response C/R. This matches BlueZ and Zephyr; do not derive it from BTstack's

@@ -174,6 +174,7 @@ impl<
 
     pub(super) fn open_dlc(&mut self, index: usize) -> Result<(), Error> {
         self.dlcs[index].state = DlcState::Open;
+        self.channel_opened = true;
         self.dlcs[index].deadline = None;
         self.dlcs[index].retries = 0;
         let dlci = self.dlcs[index].dlci;

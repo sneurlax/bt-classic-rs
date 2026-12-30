@@ -25,6 +25,7 @@ impl<
             local_frame_size: config.max_frame_size,
             server_channels: 0,
             flow_off: false,
+            channel_opened: false,
             dlcs: Vec::new(),
             pending_outbound: Vec::new(),
             tx_cursor: 0,

@@ -251,6 +251,27 @@ pub trait Backend {
     }
 }
 
+/// Runs the body of a live test on a thread with a large stack.
+///
+/// The harnesses keep the host, the profiles, and their buffers on the stack,
+/// and the unoptimized build copies them on the way. The largest test needs
+/// nearly all of the 2 MiB that the test runner gives its threads, so a few more
+/// octets in a profile type would abort the whole suite.
+pub(crate) fn with_large_stack(test: fn()) {
+    let name = std::thread::current()
+        .name()
+        .unwrap_or("live test")
+        .to_owned();
+    let thread = std::thread::Builder::new()
+        .name(name)
+        .stack_size(8 * 1024 * 1024)
+        .spawn(test)
+        .expect("spawn the test thread");
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Generates the live tests a backend supports.
 ///
 /// Tests for unsupported features are intentionally omitted rather than
@@ -265,7 +286,9 @@ macro_rules! suite_tests {
             #[test]
             #[ignore = $ignore]
             fn $name() {
-                $crate::support::interop_suite::$func::<$backend>();
+                $crate::support::interop_suite::with_large_stack(|| {
+                    $crate::support::interop_suite::$func::<$backend>();
+                });
             }
         )*
     };
@@ -286,7 +309,7 @@ macro_rules! peer_tests {
             #[test]
             #[ignore = $ignore]
             fn $name() {
-                $body
+                $crate::support::interop_suite::with_large_stack(|| $body);
             }
         )*
     };

@@ -1063,6 +1063,10 @@ macro_rules! impl_hfp_facade {
             fn poll_action(&mut self) -> Option<HfpAction<'_>> {
                 <Self as HfpFacade>::poll_action(self)
             }
+
+            fn action_refused(&mut self, error: CoreError) -> Result<(), CoreError> {
+                self.engine.action_refused(error)
+            }
         }
 
         impl<'a, const SCO_PACKET: usize, const EVENTS: usize> bt_classic_core::CoreEventHandler

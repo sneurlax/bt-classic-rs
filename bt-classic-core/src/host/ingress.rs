@@ -765,7 +765,9 @@ impl<
                     });
                 } else {
                     // The application never decided before the accept
-                    // timeout; reject with a permitted Host Reject code.
+                    // timeout; reject with a permitted Host Reject code and
+                    // report the failure so profiles do not wait for a
+                    // completion event that will not arrive.
                     let _ = self.enqueue_command(
                         CommandContext::ScoReject { addr: pending.addr },
                         Command::RejectSynchronousConnectionRequest {
@@ -773,6 +775,10 @@ impl<
                             reason: HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
                         },
                     );
+                    self.push_event(EventMeta::ScoConnectionFailed {
+                        addr: pending.addr,
+                        status: Status::CONNECTION_ACCEPT_TIMEOUT_EXCEEDED,
+                    });
                 }
             } else {
                 index += 1;

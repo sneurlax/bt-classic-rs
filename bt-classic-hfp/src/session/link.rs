@@ -186,6 +186,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.tx_underrun_reported = false;
         self.rx_underrun_reported = false;
         self.sco_pending = false;
+        self.sco_submitted = ScoSubmitted::None;
+        self.sco_cancelled = false;
+        self.sco_reused = false;
         self.sco_setup_fallback = false;
         self.sco_setups_unanswered = 0;
         self.control.clear();

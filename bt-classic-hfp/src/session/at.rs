@@ -125,7 +125,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.dlci = None;
         self.slc_established = false;
         self.hf_pending = HfPending::None;
-        self.ag_await = AgAwait::None;
+        self.cancel_audio_setup();
         self.at.reset();
         self.at_tx.clear();
         self.tx_pcm.clear();

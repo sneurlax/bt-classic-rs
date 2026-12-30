@@ -224,6 +224,13 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
 - **HFP incoming eSCO:** when accepting an incoming eSCO request, use the codec
   selected by the `+BCS`/`AT+BCS` exchange. Re-deriving it from the peer's
   advertised codec list falls back to CVSD after a successful mSBC negotiation.
+- **Outcome of an audio setup:** a facade ignores further audio requests until
+  the synchronous setup completes, so every way it can end has to reach the
+  facade. A setup the stack refuses, for example SCO packet types on an AES-CCM
+  link, has no completion event: `ActionSource::action_refused` reports it as
+  `HfpEvent::Error` or `HspEvent::Error`. HCI cannot cancel a setup, so a link
+  that comes up after the call has ended is closed, or used if audio was
+  requested again.
 - **HFP PCM format:** `write_pcm`/`read_pcm` use 8-bit samples and are intended
   for CVSD. mSBC is 16 kHz and needs `write_pcm_i16`/`read_pcm_i16`; the ring
   stores signed 16-bit samples for both codecs. A CVSD packet of 60 octets has 30

@@ -83,8 +83,10 @@ Profiles with extra operations (HFP/HSP SCO) wrap it in their own enum, which
 implements `ProfileAction`. `L2capAction::apply`/`apply_for` and the
 `ProfileAction` equivalents apply an action to any `HostOps` implementation,
 and `drive`/`drive_for` apply a facade's queued actions and retry deferred
-operations in one call. The ownerless forms act as `OwnerId::UNOWNED`; an
-operation against another owner's channel fails with `Error::NotOwner`.
+operations in one call. An action the stack refuses goes to
+`ActionSource::action_refused`, which returns the error unless the facade handles
+it. The ownerless forms act as `OwnerId::UNOWNED`; an operation against another
+owner's channel fails with `Error::NotOwner`.
 
 `PendingActions` is the bounded retry bundle for operations that returned
 `WouldBlock` (L2CAP, SCO, and SDP). Every service pass must retry it or the

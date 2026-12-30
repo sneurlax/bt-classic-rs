@@ -13,6 +13,13 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         let Some(handle) = self.handle else {
             return Err(Error::UnexpectedState);
         };
+        if core::mem::take(&mut self.sco_cancelled) {
+            // The link requested before the audio was stopped is still coming
+            // up. It carries this audio; a second setup would only wait for it.
+            self.sco_pending = true;
+            self.sco_reused = true;
+            return Ok(());
+        }
         // Each call gets its own single legacy fallback, so a call that failed
         // after the fallback does not disarm it for the next one.
         self.sco_setup_fallback = false;
@@ -45,12 +52,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.sco_handle.is_some() || self.sco_pending {
             return Ok(());
         }
-        self.sco_pending = true;
-        if self.codec_negotiation_supported()
-            && let Err(error) = self.send_command(b"AT+BCC", HfPending::User)
-        {
-            self.sco_pending = false;
-            return Err(error);
+        if self.codec_negotiation_supported() {
+            // The gateway may refuse the request, or accept it and still open
+            // nothing, so its reply ends the wait. The `+BCS` or synchronous
+            // request that follows starts the audio.
+            self.send_command(b"AT+BCC", HfPending::Bcc)?;
+            self.sco_pending = true;
         }
         Ok(())
     }
@@ -155,9 +162,21 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
     }
 
-    pub(super) fn stop_audio(&mut self) -> Result<(), Error> {
+    /// Gives up audio that is not up yet.
+    ///
+    /// HCI cannot cancel a synchronous setup, so a link that still completes is
+    /// closed by [`Self::on_sco_connected`].
+    pub(super) fn cancel_audio_setup(&mut self) {
+        let offered = matches!(self.ag_await, AgAwait::Bcs(_));
         self.ag_await = AgAwait::None;
+        self.sco_cancelled |= self.sco_pending && !offered;
+        self.sco_pending = false;
+        self.sco_reused = false;
+    }
+
+    pub(super) fn stop_audio(&mut self) -> Result<(), Error> {
         if let Some(handle) = self.sco_handle.take() {
+            self.ag_await = AgAwait::None;
             self.next_audio = None;
             self.sco_pending = false;
             self.push_control(ControlAction::Disconnect { handle })?;
@@ -165,7 +184,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 self.emit(HfpEvent::AudioDisconnected { handle: acl });
             }
         } else {
-            self.sco_pending = false;
+            self.cancel_audio_setup();
         }
         Ok(())
     }
@@ -219,11 +238,26 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             ));
         }
         params.link_type = link_type;
+        let mut removed_setups = 0u8;
+        for _ in 0..self.control.len() {
+            if let Some(action) = self.control.pop_front() {
+                if matches!(action, ControlAction::Setup { .. }) {
+                    removed_setups = removed_setups.saturating_add(1);
+                } else {
+                    let _ = self.control.push_back(action);
+                }
+            }
+        }
+        self.sco_setups_unanswered = self.sco_setups_unanswered.saturating_sub(removed_setups);
+        self.push_control(ControlAction::Accept { handle, params })?;
         self.sco_pending = true;
+        self.sco_cancelled = false;
+        self.sco_reused = false;
+        self.sco_setups_unanswered = 0;
         // The initiator owns any retry and fallback for an accepted link.
         self.sco_setup_fallback = true;
         self.ag_await = AgAwait::None;
-        self.push_control(ControlAction::Accept { handle, params })
+        Ok(())
     }
 
     pub(super) fn on_sco_connected(
@@ -240,6 +274,14 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return;
         }
         self.sco_setups_unanswered = self.sco_setups_unanswered.saturating_sub(1);
+        self.sco_reused = false;
+        if core::mem::take(&mut self.sco_cancelled) {
+            info!("hfp", "audio no longer wanted", u16("handle", handle.raw()));
+            if let Err(error) = self.push_control(ControlAction::Disconnect { handle }) {
+                self.emit(HfpEvent::Error(error));
+            }
+            return;
+        }
         if link_type == ScoLinkType::Sco && self.selected_codec == AudioCodec::Msbc {
             // An SCO link cannot carry mSBC. Fall back to narrowband speech.
             warn!("hfp", "codec fallback", text("SCO link cannot carry mSBC"));
@@ -271,12 +313,25 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return;
         }
         self.sco_setups_unanswered = self.sco_setups_unanswered.saturating_sub(1);
+        // The audio is no longer wanted, so its failure needs no fallback.
+        if core::mem::take(&mut self.sco_cancelled) {
+            self.sco_reused = false;
+            return;
+        }
         // A call that ended and started again has a setup of its own, or still
         // negotiates the codec. The failure then belongs to the earlier call.
         if self.sco_setups_unanswered > 0 || self.ag_await != AgAwait::None {
             return;
         }
-        // The call may have ended while the link was being set up.
+        if core::mem::take(&mut self.sco_reused) && self.sco_pending {
+            // The reused setup belonged to the earlier call; start a fresh one
+            // for the current call instead of downgrading its codec.
+            self.sco_pending = false;
+            if let Err(error) = self.start_audio(self.now) {
+                self.emit(HfpEvent::Error(error));
+            }
+            return;
+        }
         if self.sco_pending
             && (self.try_basic_setup_after_enhanced(status)
                 || self.try_narrowband_after_failure(status))

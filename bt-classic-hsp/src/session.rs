@@ -94,6 +94,13 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     sco_pending: bool,
     /// Octets of one PCM sample on the requested link.
     sco_sample_octets: usize,
+    /// The last polled action asked for a synchronous link.
+    sco_submitted: bool,
+    /// The audio was stopped while its link was still being set up. The link is
+    /// closed if it comes up, unless the audio is started again first.
+    sco_cancelled: bool,
+    /// The current audio call reused a link setup that was cancelled earlier.
+    sco_reused: bool,
     control: Deque<ControlAction, CONTROL_ACTIONS>,
     events: Deque<HspEvent, EVENTS>,
     events_dropped: u32,

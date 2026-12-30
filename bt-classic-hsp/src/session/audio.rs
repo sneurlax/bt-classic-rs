@@ -11,23 +11,35 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return Err(Error::UnexpectedState);
         };
         if self.sco_handle.is_some() || self.sco_pending {
+            // This includes a link that was cancelled but is still coming up.
+            if core::mem::take(&mut self.sco_cancelled) {
+                self.sco_reused = true;
+            }
             return Ok(());
         }
-        self.sco_pending = true;
         self.push_control(ControlAction::Setup {
             handle,
             params: self.config.sco,
-        })
+        })?;
+        self.sco_pending = true;
+        self.sco_reused = false;
+        Ok(())
     }
 
     pub(super) fn stop_audio(&mut self) -> Result<(), Error> {
         if let Some(handle) = self.sco_handle.take() {
             self.next_audio = None;
             self.sco_pending = false;
+            self.sco_reused = false;
             self.push_control(ControlAction::Disconnect { handle })?;
             if let Some(acl) = self.handle {
                 self.emit(HspEvent::AudioDisconnected { handle: acl });
             }
+        } else {
+            // HCI cannot cancel a synchronous setup. Close the link if it still
+            // comes up.
+            self.sco_cancelled = self.sco_pending;
+            self.sco_reused = false;
         }
         Ok(())
     }
@@ -68,8 +80,18 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             ));
         }
         params.link_type = link_type;
+        for _ in 0..self.control.len() {
+            if let Some(action) = self.control.pop_front()
+                && !matches!(action, ControlAction::Setup { .. })
+            {
+                let _ = self.control.push_back(action);
+            }
+        }
+        self.push_control(ControlAction::Accept { handle, params })?;
         self.sco_pending = true;
-        self.push_control(ControlAction::Accept { handle, params })
+        self.sco_cancelled = false;
+        self.sco_reused = false;
+        Ok(())
     }
 
     pub(super) fn on_sco_connected(
@@ -85,8 +107,16 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return;
         }
-        self.sco_handle = Some(handle);
         self.sco_pending = false;
+        self.sco_reused = false;
+        if core::mem::take(&mut self.sco_cancelled) {
+            info!("hsp", "audio no longer wanted", u16("handle", handle.raw()));
+            if let Err(error) = self.push_control(ControlAction::Disconnect { handle }) {
+                self.emit(HspEvent::Error(error));
+            }
+            return;
+        }
+        self.sco_handle = Some(handle);
         self.next_audio = Some(self.now);
         self.tx_underrun_reported = false;
         self.rx_underrun_reported = false;
@@ -99,7 +129,19 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return;
         }
-        self.sco_pending = false;
+        let pending = core::mem::take(&mut self.sco_pending);
+        if core::mem::take(&mut self.sco_cancelled) {
+            self.sco_reused = false;
+            return;
+        }
+        if core::mem::take(&mut self.sco_reused) && pending {
+            // The reused setup belonged to the earlier call; start a fresh one
+            // for the current call instead of failing or downgrading it.
+            if let Err(error) = self.start_audio() {
+                self.emit(HspEvent::Error(error));
+            }
+            return;
+        }
         warn!("hsp", "audio setup failed", u8("status", status.raw()));
         self.emit(HspEvent::Error(Error::Status(status)));
     }
@@ -111,6 +153,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.sco_handle = None;
         self.next_audio = None;
         self.sco_pending = false;
+        self.sco_reused = false;
         if self.state == HspState::Audio {
             self.state = HspState::Connected;
         }

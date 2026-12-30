@@ -580,7 +580,9 @@ impl<
         self.now = now;
         self.transport
             .handle_core_event(&mut self.core, now, event)?;
-        if matches!(event.link(), Some(LinkEvent::Disconnected { .. })) {
+        if let Some(LinkEvent::Disconnected { handle, .. }) = event.link()
+            && self.handle == Some(handle)
+        {
             self.discovery.reset();
             self.handle = None;
         }

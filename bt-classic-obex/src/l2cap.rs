@@ -476,6 +476,9 @@ impl<
                     handle,
                     requirements,
                 } => {
+                    if self.handle.is_some() && self.handle != Some(handle) {
+                        return Ok(());
+                    }
                     self.awaiting_security = true;
                     core.raise_security_required(u32::from(handle.raw()), requirements);
                     Ok(())
@@ -642,8 +645,12 @@ impl<
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
-        core.disconnected(self.now, DisconnectReason::from(reason));
-        self.reset_link(core);
+        // The other bearer may carry the shared session over another link.
+        if self.cid.is_some() {
+            core.disconnected(self.now, DisconnectReason::from(reason));
+            core.set_bearer_max_packet(0);
+        }
+        self.reset_link();
         Ok(())
     }
 
@@ -839,7 +846,7 @@ impl<
         }
     }
 
-    fn reset_link(&mut self, core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>) {
+    fn reset_link(&mut self) {
         self.handle = None;
         self.addr = None;
         self.cid = None;
@@ -849,7 +856,6 @@ impl<
         self.connect_requested = false;
         self.connect_psm = None;
         self.actions.clear();
-        core.set_bearer_max_packet(0);
         self.state = if self.listening {
             ObexState::WaitingForLink
         } else {

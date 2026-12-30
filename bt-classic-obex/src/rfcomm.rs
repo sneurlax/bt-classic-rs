@@ -464,8 +464,13 @@ impl<
                     if self.handle.is_some() && self.handle != Some(handle) {
                         return Ok(());
                     }
-                    core.disconnected(now, DisconnectReason::from(reason));
-                    self.reset_link(core);
+                    // The other bearer may carry the shared session over
+                    // another link.
+                    if self.dlci.is_some() {
+                        core.disconnected(now, DisconnectReason::from(reason));
+                        core.set_bearer_max_packet(0);
+                    }
+                    self.reset_link();
                     Ok(())
                 }
                 LinkEvent::SecurityState { handle, state } => self.on_security(handle, state),
@@ -568,7 +573,8 @@ impl<
                     return Ok(());
                 }
                 core.disconnected(now, DisconnectReason::from(*reason));
-                self.reset_session(core);
+                core.set_bearer_max_packet(0);
+                self.reset_session();
                 Ok(())
             }
             RfcommEvent::Credit { .. } => Ok(()),
@@ -898,11 +904,10 @@ impl<
         }
     }
 
-    fn reset_session(&mut self, core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>) {
+    fn reset_session(&mut self) {
         self.dlci = None;
         self.rx_len = 0;
         self.send_pending = false;
-        core.set_bearer_max_packet(0);
         self.actions.clear();
         self.state = if self.role == ObexRole::Server && self.listening {
             ObexState::Listening
@@ -911,14 +916,14 @@ impl<
         };
     }
 
-    fn reset_link(&mut self, core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>) {
+    fn reset_link(&mut self) {
         self.handle = None;
         self.addr = None;
         self.security = SecurityState::NONE;
         self.awaiting_security = false;
         self.connect_requested = false;
         self.connect_channel = None;
-        self.reset_session(core);
+        self.reset_session();
         self.state = if self.listening {
             ObexState::WaitingForLink
         } else {

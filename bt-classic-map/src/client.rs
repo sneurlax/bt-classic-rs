@@ -511,7 +511,7 @@ impl<
                     self.handle = Some(handle);
                 }
             }
-            Some(LinkEvent::Disconnected { .. }) => {
+            Some(LinkEvent::Disconnected { handle, .. }) if self.handle == Some(handle) => {
                 self.discovery.reset();
                 self.handle = None;
                 self.folder = None;
@@ -520,7 +520,7 @@ impl<
                 self.bearer = None;
                 self.state = ClientState::Idle;
             }
-            Some(LinkEvent::SecurityRequired { .. }) => {
+            Some(LinkEvent::SecurityRequired { handle, .. }) if self.handle == Some(handle) => {
                 self.state = ClientState::WaitingForSecurity;
             }
             _ => {}

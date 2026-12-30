@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn failed_discovery_releases_the_sdp_channel() {
-        use bt_classic_core::L2capAction;
+        use bt_classic_core::{ChannelDirection, ChannelId, L2capAction, sdp::SDP_PSM};
 
         let handle = ConnHandle::new(0x0001).unwrap();
         let mut discovery = mas_discovery(512, BearerPreference::PreferL2cap);
@@ -524,6 +524,9 @@ mod tests {
             discovery.pop_action(),
             Some(L2capAction::SdpConnect { handle })
         );
+        let cid = ChannelId::new(0x40).unwrap();
+        discovery.on_channel_opened(handle, cid, SDP_PSM, ChannelDirection::Outbound);
+        let _ = discovery.pop_action();
         discovery.abort(handle);
         assert_eq!(
             discovery.pop_action(),

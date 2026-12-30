@@ -539,11 +539,11 @@ does not poll a second outbound packet until that one is delivered.
   `ProfileAction::apply_for`, `drive_for`, or `Actions::drive_for`. These reject
   a send or disconnect against a channel owned by another facade with
   `Error::NotOwner`. SDP actions stamp the SDP client and its L2CAP channel
-  with the action owner; search, continue, and disconnect fail with
-  `Error::NotOwner` when acting on another owner's transaction. The ownerless
-  `apply`/`drive` path uses `OwnerId::UNOWNED`; it works on unowned channels
-  and transactions and is rejected on owned ones. A connect assigns the new
-  channel to the action owner, and accept or reject may claim a channel that
+  with the action owner; search and continue fail with `Error::NotOwner` when
+  acting on another owner's transaction, and a disconnect leaves it alone. The
+  ownerless `apply`/`drive` path uses `OwnerId::UNOWNED`; it works on unowned
+  channels and transactions and is rejected on owned ones. A connect assigns the
+  new channel to the action owner, and accept or reject may claim a channel that
   has not been assigned yet.
 - **`bt-hci` adapter:** `ControllerToHostPacket::Sync` exposes no raw header
   accessor, and both `SyncPacket::handle()` and

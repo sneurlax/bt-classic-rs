@@ -805,15 +805,15 @@ pub struct ScoInfo {
     pub transmission_interval: u8,
     /// Retransmission window in slots (eSCO only).
     pub retransmission_window: u8,
-    /// Receive packet length in octets.
+    /// Octets of one received eSCO payload on the air.
     ///
-    /// Zero for SCO links (Vol 4 Part E §7.7.35); the profile owns SCO packet
-    /// sizing because the selected HV1/HV2/HV3 packet type is not reported.
+    /// Zero for SCO links (Vol 4 Part E §7.7.35). It does not bound an HCI
+    /// packet; the profile owns the packet sizing.
     pub rx_packet_length: u16,
-    /// Transmit packet length in octets.
+    /// Octets of one transmitted eSCO payload on the air.
     ///
-    /// Zero for SCO links (Vol 4 Part E §7.7.35); the profile owns SCO packet
-    /// sizing because the selected HV1/HV2/HV3 packet type is not reported.
+    /// Zero for SCO links (Vol 4 Part E §7.7.35). It does not bound an HCI
+    /// packet; the profile owns the packet sizing.
     pub tx_packet_length: u16,
     /// Air mode reported by the controller.
     pub air_mode: u8,

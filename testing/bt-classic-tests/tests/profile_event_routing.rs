@@ -483,6 +483,13 @@ macro_rules! for_each_obex_client {
     }};
 }
 
+/// The next action of a client, as text because the action types differ.
+macro_rules! next_action {
+    ($client:ident) => {
+        format!("{:?}", $client.poll_action())
+    };
+}
+
 fn link_up(raw: u16) -> Event<'static> {
     Event::Connected {
         handle: ConnHandle::new(raw).unwrap(),
@@ -689,22 +696,44 @@ fn obex_clients_stop_connecting_on_disconnect() {
         client.connect(now, handle).unwrap();
         while client.poll_action().is_some() {}
         client.disconnect(now).unwrap();
-        // The search is given up, so another one can start.
+        // The search is given up, so another one can start, also on the next
+        // link with the same handle.
         client.connect(now, handle).unwrap();
         client.disconnect(now).unwrap();
         while client.poll_action().is_some() {}
+        client.handle_core_event(now, &link_down(2)).unwrap();
+        client.handle_core_event(now, &link_up(2)).unwrap();
+        client.connect(now, handle).unwrap();
+        assert!(next_action!(client).contains("Connect"));
+        client.disconnect(now).unwrap();
+        while client.poll_action().is_some() {}
 
-        client
-            .connect_direct(now, handle, bt_classic_obex::PSM)
-            .unwrap();
+        // A request that has not left is taken back.
+        let psm = bt_classic_obex::PSM;
+        client.connect_direct(now, handle, psm).unwrap();
+        client.disconnect(now).unwrap();
+        assert!(client.poll_action().is_none());
+
+        client.connect_direct(now, handle, psm).unwrap();
         while client.poll_action().is_some() {}
         client.disconnect(now).unwrap();
         client
             .handle_core_event(now, &obex_channel_opened())
             .unwrap();
-        let action = format!("{:?}", client.poll_action());
-        assert!(action.contains("Disconnect"), "{action}");
+        assert!(next_action!(client).contains("Disconnect {"));
         assert!(client.poll_action().is_none(), "`CONNECT` was sent");
+
+        // The end of that channel says nothing about a new attempt.
+        client.connect_direct(now, handle, psm).unwrap();
+        assert!(next_action!(client).contains("Connect {"));
+        client
+            .handle_core_event(now, &obex_channel_closed())
+            .unwrap();
+        assert!(client.poll_event().is_none());
+        client
+            .handle_core_event(now, &obex_channel_opened())
+            .unwrap();
+        assert!(next_action!(client).contains("Send {"));
     });
 
     let channel = ServerChannel::new(5).unwrap();
@@ -712,12 +741,104 @@ fn obex_clients_stop_connecting_on_disconnect() {
     for_each_rfcomm_obex_client!(|client| {
         client.handle_core_event(now, &link_up(2)).unwrap();
         client.connect_channel(now, handle, channel).unwrap();
+        client.disconnect(now).unwrap();
+        assert!(client.poll_action().is_none());
+
+        client.connect_channel(now, handle, channel).unwrap();
         while client.poll_action().is_some() {}
         client.disconnect(now).unwrap();
         client.handle_rfcomm_event(now, &opened).unwrap();
-        let action = format!("{:?}", client.poll_action());
-        assert!(action.contains("Disconnect"), "{action}");
+        assert!(next_action!(client).contains("Disconnect {"));
         assert!(client.poll_action().is_none(), "`CONNECT` was sent");
+    });
+}
+
+/// The host may refuse the request for a channel. The driver returns the error to
+/// the application, which gives up and tries again later.
+#[test]
+fn obex_clients_can_connect_again_after_a_request_that_failed_locally() {
+    let now = Instant::from_micros(0);
+    let handle = ConnHandle::new(2).unwrap();
+    let psm = bt_classic_obex::PSM;
+    for_each_obex_client!(|client| {
+        client.handle_core_event(now, &link_up(2)).unwrap();
+        for _ in 0..20 {
+            client.connect_direct(now, handle, psm).unwrap();
+            assert!(next_action!(client).contains("Connect {"));
+            client.disconnect(now).unwrap();
+        }
+        client.connect_direct(now, handle, psm).unwrap();
+        while client.poll_action().is_some() {}
+        // The peer refuses this one, which the application still has to hear.
+        client
+            .handle_core_event(now, &obex_channel_closed())
+            .unwrap();
+        let report = format!("{:?}", client.poll_event());
+        assert!(report.contains("Disconnected"), "{report}");
+    });
+
+    let channel = ServerChannel::new(5).unwrap();
+    for_each_rfcomm_obex_client!(|client| {
+        client.handle_core_event(now, &link_up(2)).unwrap();
+        for _ in 0..20 {
+            client.connect_channel(now, handle, channel).unwrap();
+            assert!(next_action!(client).contains("Connect {"));
+            client.disconnect(now).unwrap();
+        }
+    });
+}
+
+/// The user cancels, and the client connects elsewhere before the peer has
+/// accepted the first channel.
+#[test]
+fn obex_clients_close_a_late_channel_next_to_the_new_one() {
+    let now = Instant::from_micros(0);
+    let first = ConnHandle::new(2).unwrap();
+    let second = ConnHandle::new(3).unwrap();
+    let psm = bt_classic_obex::PSM;
+    for_each_obex_client!(|client| {
+        client.connect_direct(now, first, psm).unwrap();
+        while client.poll_action().is_some() {}
+        client.disconnect(now).unwrap();
+        client.connect_direct(now, second, psm).unwrap();
+        while client.poll_action().is_some() {}
+        client
+            .handle_core_event(now, &obex_channel_opened())
+            .unwrap();
+        assert!(next_action!(client).contains("Disconnect {"));
+    });
+
+    // The new attempt uses the other bearer.
+    let channel = ServerChannel::new(5).unwrap();
+    let opened = RfcommEvent::ChannelOpened {
+        handle: first,
+        dlci: 10,
+    };
+    for_each_rfcomm_obex_client!(|client| {
+        client.connect_direct(now, first, psm).unwrap();
+        while client.poll_action().is_some() {}
+        client.disconnect(now).unwrap();
+        client.connect_channel(now, first, channel).unwrap();
+        while client.poll_action().is_some() {}
+        client
+            .handle_core_event(now, &obex_channel_opened())
+            .unwrap();
+        assert!(next_action!(client).contains("Disconnect {"));
+        client.handle_rfcomm_event(now, &opened).unwrap();
+        assert!(next_action!(client).contains("Send {"));
+    });
+    for_each_rfcomm_obex_client!(|client| {
+        client.connect_channel(now, first, channel).unwrap();
+        while client.poll_action().is_some() {}
+        client.disconnect(now).unwrap();
+        client.connect_direct(now, first, psm).unwrap();
+        while client.poll_action().is_some() {}
+        client.handle_rfcomm_event(now, &opened).unwrap();
+        assert!(next_action!(client).contains("Disconnect {"));
+        client
+            .handle_core_event(now, &obex_channel_opened())
+            .unwrap();
+        assert!(next_action!(client).contains("Send {"));
     });
 }
 

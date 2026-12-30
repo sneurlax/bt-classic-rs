@@ -69,9 +69,11 @@ impl ObexSession<...> {
   `CONNECT` is answered, or a lost link. A search for the service that fails
   reports `Error` instead, also when it fails because the link is lost. The next
   connection can be started before the event is read.
-- `disconnect` also ends a connection that is still being set up. A search for the
-  service is given up at once and reports nothing. A channel that the peer still
-  accepts afterwards is closed again without a `CONNECT`.
+- `disconnect` also ends a connection that is still being set up. The client is
+  idle at once and reports nothing. A channel that the peer still accepts
+  afterwards is closed again without a `CONNECT`. Call it as well when the driver
+  returns an error for the request, because the client then still waits for an
+  answer.
 - `abort` ends the active `GET` or `PUT` of a client. Requests and responses take
   turns outside single-response mode, so the `ABORT` may have to wait for the
   response that is still due. The operation ends with `ObexEvent::Complete`.

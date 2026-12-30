@@ -112,6 +112,9 @@ pub struct ObexRfcommTransport<
     awaiting_security: bool,
     connect_requested: bool,
     connect_channel: Option<ServerChannel>,
+    /// The channel of a request that `disconnect` gave up on. The peer may still
+    /// accept it.
+    given_up: Option<ServerChannel>,
     listening: bool,
     actions: Deque<QueuedAction, ACTIONS>,
     rx: [u8; PACKET],
@@ -153,6 +156,7 @@ impl<
             awaiting_security: false,
             connect_requested: false,
             connect_channel: None,
+            given_up: None,
             listening: false,
             actions: Deque::new(),
             rx: [0; PACKET],
@@ -251,6 +255,10 @@ impl<
         ) {
             return Err(Error::UnexpectedState);
         }
+        if self.handle != Some(handle) {
+            // Another link has another multiplexer.
+            self.given_up = None;
+        }
         self.handle = Some(handle);
         self.connect_requested = true;
         self.connect_channel = Some(server_channel);
@@ -312,10 +320,10 @@ impl<
         self.now = now;
         self.connect_requested = false;
         if self.dlci.is_none() {
-            self.state = if self.is_opening() {
-                // The peer may still accept the DLC. It is closed then.
-                ObexState::Disconnecting
-            } else if self.role == ObexRole::Server && self.listening {
+            if self.is_opening() && !self.withdraw_connect() {
+                self.given_up = self.connect_channel;
+            }
+            self.state = if self.role == ObexRole::Server && self.listening {
                 ObexState::Listening
             } else {
                 ObexState::Idle
@@ -544,6 +552,17 @@ impl<
                 if self.handle.is_some() && self.handle != Some(*handle) {
                     return Ok(());
                 }
+                if self.role == ObexRole::Client && !(self.is_opening() && self.owns_dlci(*dlci)) {
+                    let channel = bt_classic_rfcomm::frame::server_channel(*dlci);
+                    if self
+                        .given_up
+                        .is_some_and(|given_up| given_up.get() == channel)
+                        && self.dlci != Some(*dlci)
+                    {
+                        return self.push_action(QueuedAction::Disconnect { dlci: *dlci });
+                    }
+                    return Ok(());
+                }
                 if !self.owns_dlci(*dlci) {
                     return Ok(());
                 }
@@ -553,12 +572,10 @@ impl<
                     }
                     return Ok(());
                 }
+                // An earlier request may have opened it.
+                self.withdraw_connect();
                 self.handle = Some(*handle);
                 self.dlci = Some(*dlci);
-                if self.role == ObexRole::Client && self.state == ObexState::Disconnecting {
-                    // `disconnect` came first.
-                    return self.push_action(QueuedAction::Disconnect { dlci: *dlci });
-                }
                 self.rx_len = 0;
                 self.send_pending = false;
                 core.set_bearer_max_packet(0);
@@ -580,6 +597,10 @@ impl<
                 dlci,
                 reason,
             } => {
+                if self.connect_is_queued() {
+                    // This is the end of an earlier connection.
+                    return Ok(());
+                }
                 let refused = self.is_opening() && self.owns_dlci(*dlci);
                 if *dlci != 0 && self.dlci != Some(*dlci) && !refused {
                     return Ok(());
@@ -623,37 +644,39 @@ impl<
         core.next_deadline()
     }
 
+    /// Returns the next action that opens, answers, or closes a DLC.
+    ///
+    /// These need no session. A facade that carries its session on another bearer
+    /// polls them here, because a DLC that it gave up on can still open.
+    pub fn poll_channel_action(&mut self) -> Option<ObexAction<'static>> {
+        Some(ObexAction::Rfcomm(match self.actions.pop_front()? {
+            QueuedAction::Listen {
+                handle,
+                server_channel,
+            } => RfcommObexAction::Listen {
+                handle,
+                server_channel,
+            },
+            QueuedAction::Connect {
+                handle,
+                server_channel,
+            } => RfcommObexAction::Connect {
+                handle,
+                server_channel,
+            },
+            QueuedAction::Accept { dlci } => RfcommObexAction::Accept { dlci },
+            QueuedAction::Reject { dlci } => RfcommObexAction::Reject { dlci },
+            QueuedAction::Disconnect { dlci } => RfcommObexAction::Disconnect { dlci },
+        }))
+    }
+
     /// Returns the next RFCOMM action.
     pub fn poll_action<'a>(
         &'a mut self,
         core: &'a mut ObexSession<PACKET, BODY, EVENTS, OUT>,
     ) -> Option<ObexAction<'a>> {
-        if let Some(action) = self.actions.pop_front() {
-            return Some(match action {
-                QueuedAction::Listen {
-                    handle,
-                    server_channel,
-                } => ObexAction::Rfcomm(RfcommObexAction::Listen {
-                    handle,
-                    server_channel,
-                }),
-                QueuedAction::Connect {
-                    handle,
-                    server_channel,
-                } => ObexAction::Rfcomm(RfcommObexAction::Connect {
-                    handle,
-                    server_channel,
-                }),
-                QueuedAction::Accept { dlci } => {
-                    ObexAction::Rfcomm(RfcommObexAction::Accept { dlci })
-                }
-                QueuedAction::Reject { dlci } => {
-                    ObexAction::Rfcomm(RfcommObexAction::Reject { dlci })
-                }
-                QueuedAction::Disconnect { dlci } => {
-                    ObexAction::Rfcomm(RfcommObexAction::Disconnect { dlci })
-                }
-            });
+        if let Some(action) = self.poll_channel_action() {
+            return Some(action);
         }
 
         let dlci = self.dlci?;
@@ -680,11 +703,29 @@ impl<
         self.dlci.is_none() && !self.is_opening() && !self.connect_requested
     }
 
-    /// Returns whether a client's request for a DLC has no answer yet.
+    /// Returns whether a client waits for its DLC.
     fn is_opening(&self) -> bool {
-        self.role == ObexRole::Client
-            && self.dlci.is_none()
-            && matches!(self.state, ObexState::Connecting | ObexState::Disconnecting)
+        self.role == ObexRole::Client && self.dlci.is_none() && self.state == ObexState::Connecting
+    }
+
+    /// Returns whether the request for the DLC has not left yet.
+    fn connect_is_queued(&self) -> bool {
+        (&self.actions)
+            .into_iter()
+            .any(|action| matches!(action, QueuedAction::Connect { .. }))
+    }
+
+    /// Takes back the request for the DLC. Returns whether it was in time.
+    fn withdraw_connect(&mut self) -> bool {
+        let queued = self.actions.len();
+        for _ in 0..queued {
+            if let Some(action) = self.actions.pop_front()
+                && !matches!(action, QueuedAction::Connect { .. })
+            {
+                let _ = self.actions.push_back(action);
+            }
+        }
+        self.actions.len() < queued
     }
 
     /// Returns whether `dlci` carries the server channel this transport uses.
@@ -747,11 +788,6 @@ impl<
     #[must_use]
     pub fn has_action(&self, core: &ObexSession<PACKET, BODY, EVENTS, OUT>) -> bool {
         !self.actions.is_empty() || self.send_pending || core.current_packet().is_some()
-    }
-
-    /// Returns whether a channel action is queued that needs no session.
-    pub(crate) fn has_queued_action(&self) -> bool {
-        !self.actions.is_empty()
     }
 
     /// Returns whether an application event is queued.
@@ -991,6 +1027,7 @@ impl<
         self.awaiting_security = false;
         self.connect_requested = false;
         self.connect_channel = None;
+        self.given_up = None;
         self.reset_session();
         self.state = if self.listening {
             ObexState::WaitingForLink

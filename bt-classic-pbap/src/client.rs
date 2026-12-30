@@ -440,7 +440,10 @@ impl<
         event: &RfcommEvent<'_>,
     ) -> Result<(), Error> {
         self.now = now;
-        if matches!(self.bearer, Some(Bearer::L2cap { .. })) {
+        if matches!(self.bearer, Some(Bearer::L2cap { .. }))
+            && !matches!(event, RfcommEvent::ChannelOpened { .. })
+        {
+            // Only a DLC that the client gave up on concerns it now.
             return Ok(());
         }
         self.rfcomm
@@ -475,6 +478,13 @@ impl<
             return Some(ObexAction::L2cap(action));
         }
 
+        // The bearer that is not in use may have to close a late channel.
+        if let Some(action) = self.l2cap.poll_channel_action() {
+            return Some(ObexAction::L2cap(action));
+        }
+        if let Some(action) = self.rfcomm.poll_channel_action() {
+            return Some(action);
+        }
         match self.bearer {
             Some(Bearer::L2cap { .. }) => self
                 .l2cap

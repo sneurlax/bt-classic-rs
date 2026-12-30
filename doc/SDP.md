@@ -275,6 +275,12 @@ with the profile's owner preserves core owner routing, the one-client-per-link
 queue in `PendingSdp`, and deferred/retry ordering. `SdpProbe` implements
 `ActionSource`, so a standalone probe can be driven directly by `drive_for`.
 
+`abort` stops a discovery at any point, and `start` may follow at once. If the
+SDP channel is still opening, the probe closes it when it opens, so keep feeding
+events after an abort. A discovery that starts on the same link before then uses
+that channel. Call `reset` when the link goes down, as the profiles do; the next
+link may have the same handle.
+
 Role and feature validation stays in the profile decoder: returning
 `Ok(None)` or `DiscoveryError::NotFound` rejects a record (for example the
 wrong HSP/HFP role), while other parse failures determine the final

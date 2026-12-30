@@ -8,13 +8,15 @@
 
 mod support;
 
+use std::collections::VecDeque;
+
 use bt_classic_core::{
     AttributeList, AttributeRange, HostConfig, OwnerId, PendingActions, SdpConfig, ServiceRecord,
     ServiceSet, drive_for, sdp::DiscoveryError, sdp::RecordView, sdp::SdpProbe,
     sdp::SdpProbeDescriptor, sdp::SdpProbeOutcome, sdp_services_from_records,
 };
 use bt_classic_spp::ServerChannel;
-use bt_core::{Duration, well_known};
+use bt_core::{ConnHandle, Duration, PbFlag, well_known};
 use support::stack::Pair;
 
 static RECORD: ServiceRecord = bt_classic_spp::spp_record!(5);
@@ -160,6 +162,114 @@ fn concurrent_core_probes_queue_one_client_per_link_without_crosstalk() {
         assert!(pair.a.sdp_owner(handle).is_none() || pair.a.sdp_owner(handle) == Some(*owner));
     }
     assert_eq!(pair.a.sdp_owner(handle), None);
+}
+
+#[test]
+fn a_probe_can_stop_while_it_waits_for_another_transaction() {
+    let mut pair = server_pair();
+    let handle = pair.handle;
+    let now = pair.now;
+    const OWNER_A: OwnerId = OwnerId::new(1);
+    const OWNER_B: OwnerId = OwnerId::new(2);
+
+    let mut first = SdpProbe::new(DESCRIPTOR);
+    let mut second = SdpProbe::new(DESCRIPTOR);
+    let mut pending = PendingActions::new();
+    first.start(handle).unwrap();
+    second.start(handle).unwrap();
+    drive_for(&mut first, OWNER_A, &mut pair.a, now, &mut pending).unwrap();
+    drive_for(&mut second, OWNER_B, &mut pair.a, now, &mut pending).unwrap();
+    assert!(!pending.is_empty(), "the second connect must be deferred");
+
+    second.abort(handle);
+    let mut result = None;
+    for _ in 0..16 {
+        drive_for(&mut second, OWNER_B, &mut pair.a, now, &mut pending).unwrap();
+        drive_for(&mut first, OWNER_A, &mut pair.a, now, &mut pending).unwrap();
+        pair.pump();
+        while let Some(routed) = pair.a.poll_routed_event() {
+            if routed.is_for(OWNER_B) {
+                let outcome = second.handle_event(&routed.event);
+                assert!(matches!(outcome, Ok(SdpProbeOutcome::Ignored)));
+            }
+            if routed.is_for(OWNER_A)
+                && let Ok(SdpProbeOutcome::Complete { info, .. }) =
+                    first.handle_event(&routed.event)
+            {
+                result = Some(info);
+            }
+        }
+    }
+    assert!(result.is_some(), "the first probe must finish");
+    assert_eq!(pair.a.sdp_owner(handle), None);
+}
+
+/// A packet on its way, with whether it comes from the client.
+type InFlight = (bool, (ConnHandle, PbFlag, Vec<u8>));
+
+/// Delivers one packet, hands out the events, and applies the actions.
+///
+/// Returns whether anything is left to deliver.
+fn step(
+    pair: &mut Pair,
+    air: &mut VecDeque<InFlight>,
+    probe: &mut SdpProbe<RecordInfo>,
+    pending: &mut PendingActions,
+    result: &mut Option<Result<RecordInfo, DiscoveryError>>,
+) -> bool {
+    if let Some((from_a, packet)) = air.pop_front() {
+        pair.deliver(from_a, packet);
+    }
+    while let Some(routed) = pair.a.poll_routed_event() {
+        match probe.handle_event(&routed.event) {
+            Ok(SdpProbeOutcome::Complete { info, .. }) => *result = Some(Ok(info)),
+            Ok(SdpProbeOutcome::Record { .. } | SdpProbeOutcome::Ignored) => {}
+            Err(error) => *result = Some(Err(error)),
+        }
+    }
+    drive_for(probe, OwnerId::new(1), &mut pair.a, pair.now, pending).unwrap();
+    for from_a in [true, false] {
+        while let Some(packet) = pair.poll_pdu(from_a) {
+            air.push_back((from_a, packet));
+        }
+    }
+    !air.is_empty()
+}
+
+#[test]
+fn a_probe_can_restart_at_any_point_of_a_discovery() {
+    let mut restarts = 0;
+    for (packets, pause) in (0..12).flat_map(|packets| (0..6).map(move |pause| (packets, pause))) {
+        let mut pair = server_pair();
+        let handle = pair.handle;
+        let mut air = VecDeque::new();
+        let mut probe = SdpProbe::new(DESCRIPTOR);
+        let mut pending = PendingActions::new();
+        let mut result = None;
+
+        probe.start(handle).unwrap();
+        for _ in 0..packets {
+            step(&mut pair, &mut air, &mut probe, &mut pending, &mut result);
+        }
+        if !probe.is_active() {
+            continue;
+        }
+        probe.abort(handle);
+        for _ in 0..pause {
+            step(&mut pair, &mut air, &mut probe, &mut pending, &mut result);
+        }
+        probe.start(handle).unwrap();
+        while step(&mut pair, &mut air, &mut probe, &mut pending, &mut result) {}
+
+        assert_eq!(
+            result.map(|result| result.map(|info| info.channel.get())),
+            Some(Ok(5)),
+            "restarted {pause} passes after a stop at packet {packets}"
+        );
+        assert_eq!(pair.a.sdp_owner(handle), None);
+        restarts += 1;
+    }
+    assert!(restarts > 24, "the discovery ended too early to be stopped");
 }
 
 #[test]

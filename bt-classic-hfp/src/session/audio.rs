@@ -53,10 +53,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         };
         if self.codec_negotiation_supported() {
             // The gateway may refuse the request, or accept it and still open
-            // nothing, so its reply ends the wait. The `+BCS` or synchronous
-            // request that follows starts the audio.
-            self.send_command(b"AT+BCC", HfPending::Bcc)?;
-            self.sco_pending = true;
+            // nothing, and this side does not hear of a link that fails there.
+            // So nothing is pending here until its synchronous request arrives.
+            if self.hf_pending != HfPending::Bcc {
+                self.send_command(b"AT+BCC", HfPending::Bcc)?;
+            }
             return Ok(());
         }
         // Without codec negotiation there is no AT command to ask with, and the
@@ -176,7 +177,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     /// Takes back a link that was given up but is still coming up.
     ///
     /// It carries the new audio. A second setup would only wait for it.
-    fn resume_audio_setup(&mut self) -> bool {
+    pub(super) fn resume_audio_setup(&mut self) -> bool {
         let resumed = core::mem::take(&mut self.sco_cancelled);
         self.sco_pending |= resumed;
         self.sco_reused |= resumed;

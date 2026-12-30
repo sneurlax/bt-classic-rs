@@ -234,7 +234,6 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 if let Some(codec) = codec {
                     debug!("hfp", "codec confirmed", u8("codec", id));
                     self.select_codec_state(codec);
-                    self.sco_pending = true;
                     let _ = self.send_u8_command(b"AT+BCS=", id, HfPending::User);
                 } else {
                     // The Audio Gateway suggested a codec we do not support
@@ -253,7 +252,6 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             }
             // Commands an Audio Gateway may send to a Hands-Free unit.
             AtCommand::Bcc => {
-                self.sco_pending = true;
                 let _ = self.send_line(b"OK");
             }
             AtCommand::Bac(mask) => {
@@ -353,7 +351,22 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 let _ = self.apply_call_state(CallState::Dialing);
             }
             AtCommand::Bcc => {
-                if self.codec_negotiation_supported() {
+                if !self.codec_negotiation_supported() {
+                    warn!(
+                        "hfp",
+                        "codec negotiation unsupported",
+                        text("rejecting AT+BCC")
+                    );
+                    let _ = self.send_line(b"ERROR");
+                } else if self.sco_handle.is_some() {
+                    warn!("hfp", "audio already active", text("rejecting AT+BCC"));
+                    let _ = self.send_line(b"ERROR");
+                } else if self.sco_pending || self.resume_audio_setup() {
+                    // A codec offer or synchronous setup is already in flight
+                    // for this call; accept the request without queueing a
+                    // duplicate setup behind it.
+                    let _ = self.send_line(b"OK");
+                } else {
                     let _ = self.send_line(b"OK");
                     self.sco_pending = true;
                     let codec = self.select_codec();
@@ -364,13 +377,6 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                     } else {
                         self.ag_await = AgAwait::Bcs(codec);
                     }
-                } else {
-                    warn!(
-                        "hfp",
-                        "codec negotiation unsupported",
-                        text("rejecting AT+BCC")
-                    );
-                    let _ = self.send_line(b"ERROR");
                 }
             }
             AtCommand::Bac(mask) => {

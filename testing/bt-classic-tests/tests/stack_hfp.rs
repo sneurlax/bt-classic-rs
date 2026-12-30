@@ -2310,3 +2310,136 @@ fn narrowband_hands_free_opens_the_audio_itself() {
     assert!(harness.hands_free.is_audio_active());
     assert_eq!(harness.hands_free.codec(), AudioCodec::Cvsd);
 }
+/// The hands-free unit does not hear of everything that goes wrong at the gateway,
+/// so it can ask for audio again at any time.
+fn assert_asks_for_audio_again(harness: &mut Harness) {
+    assert!(!harness.hands_free.is_audio_active());
+    harness.at_trace.clear();
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    harness.drive();
+    let request = harness.at_position(AtOrigin::HandsFree, b"AT+BCC");
+    assert!(request.is_some());
+}
+
+/// The gateway hangs up between its codec offer and the answer.
+#[test]
+fn hands_free_asks_again_after_a_hang_up() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    harness.hands_free.start_audio(now).unwrap();
+    for _ in 0..64 {
+        harness.apply_actions();
+        let offer = harness.at_position(AtOrigin::AudioGateway, b"+BCS: 2");
+        if offer.is_some() {
+            break;
+        }
+        harness.pair.pump();
+        harness.forward();
+    }
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}
+
+/// Every synchronous link fails in the controller of the gateway.
+#[test]
+fn hands_free_asks_again_after_a_failed_link() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    for opcode in [
+        op::ENHANCED_SETUP_SYNCHRONOUS_CONNECTION,
+        op::SETUP_SYNCHRONOUS_CONNECTION,
+    ] {
+        let status = Status::UNSUPPORTED_FEATURE.raw();
+        harness.pair.ca.set_status(opcode, status);
+    }
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}
+
+/// The gateway refuses, and another command was sent before its answer.
+#[test]
+fn hands_free_asks_again_after_a_refusal() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    harness.hands_free.start_audio(now).unwrap();
+    harness.hands_free.set_speaker_gain(now, 9).unwrap();
+    while harness.hands_free.poll_action().is_some() {}
+    harness.inject_at_from_agent(b"\r\nERROR\r\n\r\nOK\r\n");
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}
+
+#[test]
+fn repeated_hands_free_audio_request_while_setup_waits_does_not_block_hang_up() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let mut pending = PendingActions::new();
+
+    // Hands-Free asks for audio; the gateway sends `+BCS: 2`, receives
+    // `AT+BCS=2`, and submits the synchronous setup while the controller has
+    // not answered yet.
+    harness.hands_free.start_audio(now).unwrap();
+    harness.drive_with(&mut pending, false);
+    assert!(pending.is_empty());
+
+    // Hands-Free asks again before the synchronous request arrives. The
+    // gateway must answer `OK` without queuing a second setup behind the first.
+    harness.at_trace.clear();
+    harness.hands_free.start_audio(now).unwrap();
+    harness.drive_with(&mut pending, false);
+    assert!(pending.is_empty(), "{pending:?}");
+    assert_eq!(
+        harness.at_position(AtOrigin::AudioGateway, b"+BCS: 2"),
+        None
+    );
+    assert!(harness.at_position(AtOrigin::AudioGateway, b"OK").is_some());
+
+    // Complete the pending setup, then hang up cleanly.
+    harness.drive_with(&mut pending, true);
+    assert!(harness.agent.is_audio_active());
+    assert!(harness.hands_free.is_audio_active());
+
+    harness.agent.hang_up(now).unwrap();
+    harness.drive_with(&mut pending, true);
+    assert!(pending.is_empty(), "{pending:?}");
+    assert_eq!(harness.pair.a.sco_connections().count(), 0);
+}
+
+#[test]
+fn bcc_while_audio_is_active_answers_error_and_keeps_audio() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let mut pending = PendingActions::new();
+
+    harness.agent.start_audio(now).unwrap();
+    harness.drive_with(&mut pending, true);
+    assert!(harness.agent.is_audio_active());
+    assert!(harness.agent.next_deadline().is_some());
+
+    harness.at_trace.clear();
+    harness.inject_at_from_hands_free(b"AT+BCC\r");
+    harness.drive_with(&mut pending, true);
+    assert!(pending.is_empty(), "{pending:?}");
+    assert!(
+        harness
+            .at_position(AtOrigin::AudioGateway, b"ERROR")
+            .is_some()
+    );
+    assert_eq!(
+        harness.at_position(AtOrigin::AudioGateway, b"+BCS: 2"),
+        None
+    );
+    assert!(harness.agent.is_audio_active());
+    assert!(harness.agent.next_deadline().is_some());
+
+    harness.agent.hang_up(now).unwrap();
+    harness.drive_with(&mut pending, true);
+    assert!(pending.is_empty(), "{pending:?}");
+    assert_eq!(harness.pair.a.sco_connections().count(), 0);
+}

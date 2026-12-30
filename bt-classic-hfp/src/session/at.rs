@@ -234,7 +234,6 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 if let Some(codec) = codec {
                     debug!("hfp", "codec confirmed", u8("codec", id));
                     self.select_codec_state(codec);
-                    self.sco_pending = true;
                     let _ = self.send_u8_command(b"AT+BCS=", id, HfPending::User);
                 } else {
                     // The Audio Gateway suggested a codec we do not support
@@ -253,7 +252,6 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             }
             // Commands an Audio Gateway may send to a Hands-Free unit.
             AtCommand::Bcc => {
-                self.sco_pending = true;
                 let _ = self.send_line(b"OK");
             }
             AtCommand::Bac(mask) => {

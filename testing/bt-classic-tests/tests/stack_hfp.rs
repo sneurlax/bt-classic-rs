@@ -1928,3 +1928,66 @@ fn a_controller_that_takes_no_audio_does_not_end_the_call() {
     assert!(pending.sco.dropped_sends() > 50, "{pending:?}");
     assert!(sent[1] > 60, "{sent:?} packets");
 }
+
+/// The hands-free unit does not hear of everything that goes wrong at the gateway,
+/// so it can ask for audio again at any time.
+fn assert_asks_for_audio_again(harness: &mut Harness) {
+    assert!(!harness.hands_free.is_audio_active());
+    harness.at_trace.clear();
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    harness.drive();
+    let request = harness.at_position(AtOrigin::HandsFree, b"AT+BCC");
+    assert!(request.is_some());
+}
+
+/// The gateway hangs up between its codec offer and the answer.
+#[test]
+fn hands_free_asks_again_after_a_hang_up() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    harness.hands_free.start_audio(now).unwrap();
+    for _ in 0..64 {
+        harness.apply_actions();
+        let offer = harness.at_position(AtOrigin::AudioGateway, b"+BCS: 2");
+        if offer.is_some() {
+            break;
+        }
+        harness.pair.pump();
+        harness.forward();
+    }
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}
+
+/// Every synchronous link fails in the controller of the gateway.
+#[test]
+fn hands_free_asks_again_after_a_failed_link() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    for opcode in [
+        op::ENHANCED_SETUP_SYNCHRONOUS_CONNECTION,
+        op::SETUP_SYNCHRONOUS_CONNECTION,
+    ] {
+        let status = Status::UNSUPPORTED_FEATURE.raw();
+        harness.pair.ca.set_status(opcode, status);
+    }
+    harness.hands_free.start_audio(harness.pair.now).unwrap();
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}
+
+/// The gateway refuses, and another command was sent before its answer.
+#[test]
+fn hands_free_asks_again_after_a_refusal() {
+    let mut harness = Harness::wideband();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    harness.hands_free.start_audio(now).unwrap();
+    harness.hands_free.set_speaker_gain(now, 9).unwrap();
+    while harness.hands_free.poll_action().is_some() {}
+    harness.inject_at_from_agent(b"\r\nERROR\r\n\r\nOK\r\n");
+    harness.drive();
+    assert_asks_for_audio_again(&mut harness);
+}

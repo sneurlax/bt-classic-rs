@@ -3,8 +3,8 @@
 use bt_core::error::Error;
 use bt_core::wire::Writer;
 
+use super::element::{Element, ElementHeader, ElementType, MAX_ELEMENTS, Value, header_state};
 use super::error::SdpError;
-use super::{element::Element, element::ElementType, element::MAX_ELEMENTS, element::Value};
 use bt_core::Uuid;
 
 /// SDP error response PDU.
@@ -896,11 +896,15 @@ fn decode_pair_element(input: &[u8]) -> Result<Option<(Element<'_>, usize)>, Sdp
     }
     match Element::decode(input) {
         Ok((element, used)) => Ok(Some((element, used))),
-        Err(_) => match super::element::header(input) {
-            Some((_, header_len, data_len))
-                if header_len
-                    .checked_add(data_len)
-                    .is_none_or(|total| total > input.len()) =>
+        Err(_) => match header_state(input) {
+            ElementHeader::Incomplete => Ok(None),
+            ElementHeader::Complete {
+                header_len,
+                data_len,
+                ..
+            } if header_len
+                .checked_add(data_len)
+                .is_none_or(|total| total > input.len()) =>
             {
                 Ok(None)
             }
@@ -1471,6 +1475,22 @@ mod tests {
         // truncated element rather than panicking.
         let bytes = [0x27, 0xff, 0xff, 0xff, 0xff];
         assert_eq!(decode_pair_element(&bytes), Ok(None));
+    }
+
+    #[test]
+    fn a_pair_element_can_end_at_every_octet() {
+        // Some servers cut a response wherever the size limit falls, so also
+        // inside the length octets of an element.
+        let mut wide = std::vec![0x26, 0x01, 0x00];
+        wide.resize(3 + 0x100, b'x');
+        for element in [&[0x09, 0x00, 0x04][..], &[0x25, 0x02, b'h', b'i'], &wide] {
+            for cut in 0..element.len() {
+                assert_eq!(decode_pair_element(&element[..cut]), Ok(None), "{cut}");
+            }
+            assert!(decode_pair_element(element).unwrap().is_some());
+        }
+        // A descriptor that no element can have is still an error.
+        assert_eq!(decode_pair_element(&[0x1b]), Err(SdpError::Malformed));
     }
 
     #[test]

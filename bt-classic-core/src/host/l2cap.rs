@@ -160,7 +160,8 @@ impl<
     /// peer: it sends the final Connection Response refusal required after a
     /// `Pending` response and removes the channel (Vol 3 Part A §4.3, §6.1.3).
     /// An outbound `WaitConnectRsp` channel is closed locally because the peer
-    /// has no established channel yet (§6.1.2).
+    /// has no established channel yet (§6.1.2). A channel that is closing already
+    /// is left alone.
     pub fn l2cap_disconnect(&mut self, cid: ChannelId) -> Result<(), Error> {
         self.require_ready()?;
         let effects = self.l2cap.disconnect(cid, self.now)?;

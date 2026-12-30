@@ -149,6 +149,7 @@ stateDiagram-v2
     `WaitConnectRsp` is closed locally: the peer has not answered our
     Connection Request, so its DCID is unknown and a Disconnection Request
     cannot be addressed (§6.1.2).
+  - `WaitDisconnect` stays as it is, and the repeated call returns `Ok`.
 
 - Configuration directions are independent; both sides may send Configure
   Requests simultaneously.

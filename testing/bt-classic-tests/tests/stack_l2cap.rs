@@ -337,6 +337,26 @@ fn channel_disconnect_is_clean() {
     assert_eq!(pair.a.outstanding_acl_packets_for(pair.handle), Some(0));
 }
 
+/// A second disconnect changes nothing while the channel closes. The requests of
+/// an impatient user must not pile up in the retry queue until the peer answers.
+#[test]
+fn disconnecting_a_closing_channel_again_has_no_effect() {
+    let mut pair = open_pair(1024, true);
+    let mut pending = PendingActions::default();
+    for _ in 0..8 {
+        L2capAction::Disconnect { cid: pair.cid_a }
+            .apply(&mut pair.a, pair.now, &mut pending)
+            .unwrap();
+    }
+
+    let request = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(request[4], 0x06, "expected a Disconnection Request");
+    let mut buffer = [0u8; 1024];
+    assert!(pair.a.poll_acl(&mut buffer).is_none());
+    let info = pair.a.l2cap_channel(pair.cid_a).expect("still closing");
+    assert_eq!(info.state, ChannelState::WaitDisconnect);
+}
+
 #[test]
 fn unknown_psm_is_rejected() {
     let now = Instant::from_micros(0);

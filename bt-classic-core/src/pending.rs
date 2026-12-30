@@ -617,8 +617,13 @@ impl PendingSdp {
         handle: ConnHandle,
         owner: OwnerId,
     ) -> Result<(), Error> {
+        // A connect that still waits for the link's one SDP client has nothing
+        // to close. Left in the queue, it would open a channel for a search
+        // that was given up, and nobody would close that channel.
+        self.connects.retain(|queued| *queued != (handle, owner));
         match stack.sdp_disconnect_for(handle, owner) {
-            Ok(()) | Err(Error::NotFound) => Ok(()),
+            // The client of another owner means that this one has none.
+            Ok(()) | Err(Error::NotFound | Error::NotOwner) => Ok(()),
             Err(Error::WouldBlock) => {
                 if !self
                     .disconnects
@@ -1313,6 +1318,26 @@ mod tests {
             &[first, second],
             "same-owner connects are deduplicated while another owner stays queued"
         );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn an_sdp_disconnect_drops_the_waiting_connect_of_its_owner() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let first = OwnerId::new(1);
+        let second = OwnerId::new(2);
+        let mut fake = Fake::default();
+        fake.sdp_defer.set(true);
+        let mut pending = PendingSdp::new();
+        pending.connect_for(&mut fake, now, handle, first).unwrap();
+        pending.connect_for(&mut fake, now, handle, second).unwrap();
+
+        fake.sdp_defer.set(false);
+        pending.disconnect_for(&mut fake, handle, first).unwrap();
+        fake.sdp_owners.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.sdp_owners.borrow(), &[second]);
         assert!(pending.is_empty());
     }
 

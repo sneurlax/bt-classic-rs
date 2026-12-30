@@ -95,11 +95,11 @@ impl<
                 self.role = Some(RfcommRole::Initiator);
             }
             // `disconnect` gave up on this channel while it was being opened.
-            _ if self.abandoned
+            _ if self.abandoned > 0
                 && matches!(direction, ChannelDirection::Outbound)
                 && self.handle == Some(handle) =>
             {
-                self.abandoned = false;
+                self.abandoned -= 1;
                 return self.queue_disconnect(cid);
             }
             _ => return Ok(()),

@@ -292,15 +292,26 @@ impl<
                 if self.handle.is_some() && self.handle != Some(handle) {
                     return Ok(());
                 }
-                // The session learns its channel identifier when the channel
-                // opens, so it knows a refused request by the PSM.
-                let outbound = psm == frame::PSM && matches!(direction, ChannelDirection::Outbound);
-                let refused = outbound && matches!(self.mux_state, MuxState::WaitL2cap);
-                if self.cid != Some(cid) && !refused {
-                    if outbound {
-                        self.abandoned = false;
+                if self.cid != Some(cid) {
+                    // A new attempt may be waiting for its channel already. The
+                    // end of an earlier channel says nothing about it.
+                    if self.closing == Some(cid) {
+                        self.closing = None;
+                        return Ok(());
                     }
-                    return Ok(());
+                    // The session learns its channel identifier when the channel
+                    // opens, so it knows a refused request by the PSM. Requests
+                    // are answered in order.
+                    if psm != frame::PSM || !matches!(direction, ChannelDirection::Outbound) {
+                        return Ok(());
+                    }
+                    if self.abandoned > 0 {
+                        self.abandoned -= 1;
+                        return Ok(());
+                    }
+                    if !matches!(self.mux_state, MuxState::WaitL2cap) {
+                        return Ok(());
+                    }
                 }
                 self.close_all(reason);
                 self.reset_link(false);

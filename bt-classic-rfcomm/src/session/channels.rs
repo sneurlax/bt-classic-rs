@@ -267,11 +267,23 @@ impl<
             if !matches!(self.mux_state, MuxState::WaitL2cap) {
                 return Err(Error::UnexpectedState);
             }
-            // The request may be on its way already. If the channel opens after
-            // all, `on_l2cap_opened` closes it.
             self.close_all(Status::CONNECTION_TERMINATED_BY_LOCAL_HOST);
-            self.reset_link(false);
-            self.abandoned = true;
+            self.mux_state = MuxState::Closed;
+            self.role = None;
+            // A request that has left can still open a channel, which
+            // `on_l2cap_opened` closes then.
+            let mut abandoned = 1;
+            for _ in 0..self.actions.len() {
+                let Some(action) = self.actions.pop_front() else {
+                    break;
+                };
+                if matches!(action, ActionMeta::Connect { .. }) {
+                    abandoned = 0;
+                } else {
+                    self.queue_action(action)?;
+                }
+            }
+            self.abandoned = self.abandoned.saturating_add(abandoned);
             return Ok(());
         };
         match self.mux_state {

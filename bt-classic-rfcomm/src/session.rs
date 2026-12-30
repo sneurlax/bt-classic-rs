@@ -394,8 +394,11 @@ pub struct RfcommSession<
     peer_l2cap_mtu: u16,
     local_frame_size: u16,
     server_channels: u32,
-    /// `disconnect` gave up on an L2CAP channel that may still open.
-    abandoned: bool,
+    /// Requests for an L2CAP channel that `disconnect` gave up on and that have
+    /// no answer yet.
+    abandoned: u8,
+    /// The L2CAP channel that the session has given up and is closing.
+    closing: Option<ChannelId>,
     flow_off: bool,
     /// Whether any channel has been open on this multiplexer.
     channel_opened: bool,
@@ -1275,5 +1278,110 @@ mod tests {
         ));
         assert!(a.poll_action().is_none());
         assert!(a.connect(Instant::ZERO, handle(1), server(3)).is_ok());
+    }
+
+    fn l2cap_opened(cid: u16) -> Event<'static> {
+        Event::L2capChannelOpened {
+            handle: handle(1),
+            cid: channel(cid),
+            psm: frame::PSM,
+            mtu: 672,
+            direction: ChannelDirection::Outbound,
+        }
+    }
+
+    fn l2cap_closed(cid: u16) -> Event<'static> {
+        Event::L2capChannelClosed {
+            handle: handle(1),
+            cid: channel(cid),
+            psm: frame::PSM,
+            direction: ChannelDirection::Outbound,
+            reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+        }
+    }
+
+    #[test]
+    fn a_new_attempt_survives_the_end_of_an_earlier_one() {
+        // One time the first attempt has its channel when it is cancelled, the
+        // other time the peer refuses it afterwards.
+        for opened in [true, false] {
+            let (mut a, _) = sessions(config());
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            while a.poll_action().is_some() {}
+            if opened {
+                a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+                    .unwrap();
+            }
+            a.disconnect(Instant::ZERO).unwrap();
+            assert_eq!(closed(&mut a), [0, 6]);
+
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            while a.poll_action().is_some() {}
+            a.handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+                .unwrap();
+            assert_eq!(closed(&mut a), []);
+            a.handle_core_event(Instant::ZERO, &l2cap_opened(0x41))
+                .unwrap();
+            assert!(matches!(a.poll_action(), Some(L2capAction::Send { .. })));
+
+            // The peer can still refuse the new attempt.
+            a.disconnect(Instant::ZERO).unwrap();
+            a.handle_core_event(Instant::ZERO, &l2cap_closed(0x41))
+                .unwrap();
+            closed(&mut a);
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            while a.poll_action().is_some() {}
+            a.handle_core_event(Instant::ZERO, &l2cap_closed(0x42))
+                .unwrap();
+            assert_eq!(closed(&mut a), [0, 6]);
+        }
+    }
+
+    #[test]
+    fn one_channel_is_left_after_several_cancelled_attempts() {
+        let (mut a, _) = sessions(config());
+        for _ in 0..2 {
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            while a.poll_action().is_some() {}
+            a.disconnect(Instant::ZERO).unwrap();
+        }
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        while a.poll_action().is_some() {}
+        // The peer answers all three requests.
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+            .unwrap();
+        assert!(matches!(a.poll_action(), Some(L2capAction::Send { .. })));
+        for cid in [0x41, 0x42] {
+            a.handle_core_event(Instant::ZERO, &l2cap_opened(cid))
+                .unwrap();
+            assert!(matches!(
+                a.poll_action(),
+                Some(L2capAction::Disconnect { cid: closed }) if closed == channel(cid)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_cancel_before_the_request_left_takes_only_the_request_back() {
+        let (mut a, _) = sessions(config());
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        while a.poll_action().is_some() {}
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+            .unwrap();
+        a.disconnect(Instant::ZERO).unwrap();
+
+        // The first channel still has to be closed.
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.disconnect(Instant::ZERO).unwrap();
+        assert!(matches!(
+            a.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == channel(0x40)
+        ));
+        assert!(a.poll_action().is_none());
+
+        // Nothing was asked for, so this channel belongs to another session.
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x41))
+            .unwrap();
+        assert!(a.poll_action().is_none());
     }
 }

@@ -576,6 +576,41 @@ fn direct_channel_connection_skips_sdp() {
     harness.exchange_client_to_server();
 }
 
+/// The L2CAP channel of a connection closes a little after the connection. A client
+/// that has asked for a new one by then does not take that for a refusal.
+#[test]
+fn a_client_can_connect_again_at_once() {
+    for peer_disconnects in [false, true] {
+        let mut harness = Harness::new(
+            SppConfig::default(),
+            SppConfig::server(channel(SERVER_CHANNEL)),
+        );
+        harness.connect(false);
+        harness.client_events.clear();
+        let now = harness.pair.now;
+        if peer_disconnects {
+            harness.server.disconnect(now).unwrap();
+        } else {
+            harness.client.disconnect(now).unwrap();
+        }
+
+        let mut requested = false;
+        for _ in 0..500 {
+            harness.step(harness.pair.now.wrapping_add(Duration::from_millis(1)));
+            if !requested && harness.client_events.iter().any(is_disconnected) {
+                let now = harness.pair.now;
+                requested = harness
+                    .client
+                    .connect_channel(now, PEER_A, channel(SERVER_CHANNEL))
+                    .is_ok();
+            }
+        }
+        assert!(requested && harness.client_connected());
+        let ends = harness.client_events.iter().filter(|e| is_disconnected(e));
+        assert_eq!(ends.count(), 1, "{:?}", harness.client_events);
+    }
+}
+
 #[test]
 fn link_loss_closes_the_serial_port() {
     let mut harness = Harness::new(

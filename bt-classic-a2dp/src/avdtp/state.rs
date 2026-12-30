@@ -566,6 +566,9 @@ pub struct Session {
     stream: Option<ActiveStream>,
     pending_outbound: Deque<PendingChannel, MAX_PENDING_CHANNELS>,
     pending_inbound: Vec<PendingInbound, MAX_PENDING_CHANNELS>,
+    /// Channels that `disconnect` closes. A new connection may start before
+    /// they are gone, and their end is no failure of its channels.
+    closing: Vec<ChannelId, 2>,
     pending_transaction: Option<PendingTransaction>,
     rx_fragment: RxFragment,
     tx_queue: Deque<PendingSignal, MAX_PENDING_SIGNALS>,
@@ -851,6 +854,46 @@ mod tests {
         assert!(matches!(
             session.poll_event(),
             Some(Event::SignalingClosed { handle: closed, .. }) if closed == handle
+        ));
+    }
+
+    #[test]
+    fn the_end_of_an_old_channel_does_not_fail_a_new_connection() {
+        let mut session = Session::new(SessionConfig::default()).unwrap();
+        let handle = ConnHandle::new(1).unwrap();
+        let cid = ChannelId::new(0x40).unwrap();
+        let closed = CoreEvent::L2capChannelClosed {
+            handle,
+            cid,
+            psm: AVDTP_PSM,
+            direction: bt_classic_core::ChannelDirection::Outbound,
+            reason: Status::SUCCESS,
+        };
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelOpened {
+                    handle,
+                    cid,
+                    psm: AVDTP_PSM,
+                    mtu: 672,
+                    direction: bt_classic_core::ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+        session.disconnect().unwrap();
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        while session.poll_event().is_some() {}
+
+        session.handle_core_event(Instant::ZERO, &closed).unwrap();
+        assert!(session.poll_event().is_none());
+
+        // The controller may use the channel ID again.
+        session.handle_core_event(Instant::ZERO, &closed).unwrap();
+        assert!(matches!(
+            session.poll_event(),
+            Some(Event::SignalingClosed { .. })
         ));
     }
 }

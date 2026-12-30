@@ -87,6 +87,10 @@ impl Session {
         direction: bt_classic_core::ChannelDirection,
         reason: Status,
     ) -> Result<(), Error> {
+        if let Some(index) = self.closing.iter().position(|closing| *closing == cid) {
+            let _ = self.closing.swap_remove(index);
+            return Ok(());
+        }
         if psm != AVDTP_PSM || self.handle != Some(handle) {
             return Ok(());
         }
@@ -208,6 +212,7 @@ impl Session {
         self.pending_transaction = None;
         self.pending_outbound.clear();
         self.pending_inbound.clear();
+        self.closing.clear();
         self.rx_fragment.reset();
         self.tx_queue.clear();
         self.tx_in_flight = false;

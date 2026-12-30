@@ -1561,6 +1561,31 @@ fn source_connect_direct_skips_sdp_discovery() {
 }
 
 #[test]
+fn connect_direct_right_after_disconnect_starts_a_new_stream() {
+    for by_sink in [false, true] {
+        let mut harness = Harness::new();
+        harness.setup_with(by_sink);
+        let (now, handle) = (harness.pair.now, harness.pair.handle);
+
+        // The old channels are still closing when the new connection starts.
+        if by_sink {
+            harness.sink.disconnect(now).unwrap();
+            harness
+                .sink
+                .connect_direct(now, handle, support::stack::PEER_A)
+                .unwrap();
+        } else {
+            harness.source.disconnect(now).unwrap();
+            harness
+                .source
+                .connect_direct(now, handle, support::stack::PEER_B)
+                .unwrap();
+        }
+        harness.wait_for_streaming();
+    }
+}
+
+#[test]
 fn sink_connect_direct_skips_sdp_discovery() {
     let mut harness = Harness::new();
     let handle = harness.pair.handle;

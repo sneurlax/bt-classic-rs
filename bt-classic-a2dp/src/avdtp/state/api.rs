@@ -18,6 +18,7 @@ impl Session {
             media_peer_mtu: None,
             stream: None,
             pending_outbound: Deque::new(),
+            closing: Vec::new(),
             pending_inbound: Vec::new(),
             pending_transaction: None,
             rx_fragment: RxFragment::new(),
@@ -303,10 +304,8 @@ impl Session {
         self.actions.clear();
         self.action_data_len = 0;
         self.pending_sends = 0;
-        if let Some(cid) = media {
-            self.queue_disconnect(cid)?;
-        }
-        if let Some(cid) = signaling {
+        for cid in [media, signaling].into_iter().flatten() {
+            let _ = self.closing.push(cid);
             self.queue_disconnect(cid)?;
         }
         self.signaling_connecting = false;

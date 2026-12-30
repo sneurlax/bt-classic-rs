@@ -48,6 +48,12 @@ depends on the profile crate.
   `disconnect()` cancels pending setup flags and clears the tracked handle and
   address. Media or signaling channel loss clears the stream state and returns
   the facade to its resting state; an ACL disconnect emits `Disconnected` once.
+- The first peer that opens AVDTP signaling is the one a facade serves. It
+  replaces a tracked link without signaling, such as the link of a phone that
+  only makes calls. Other peers are refused until the signaling channel closes,
+  and while a `connect(addr)` is under way. Each peer has to meet the security
+  requirements with its own link, and a peer that does not is refused without
+  keeping others out.
 - Delay Reporting is negotiated as an AVDTP service category. The SNK is always
   the INT and the SRC is always the ACP for Delay Reporting (A2DP §5.1.1.2); a
   source can stop offering it with `SourceConfig::delay_reporting`.

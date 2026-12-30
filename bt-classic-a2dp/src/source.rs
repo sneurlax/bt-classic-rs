@@ -5,8 +5,8 @@ use bt_core::{debug, info, warn};
 
 use bt_classic_core::pcm::PcmRing;
 use bt_classic_core::{
-    CoreEventHandler, Event, HostOps, L2capAction, L2capEvent, LinkEvent, OwnerId, Psm, Registrar,
-    Timeline, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ConnectionResult, CoreEventHandler, Event, HostOps, L2capAction, L2capEvent, LinkEvent,
+    OwnerId, Psm, Registrar, Timeline, sdp::SdpProbe, sdp::SdpProbeOutcome,
 };
 use bt_classic_sbc::{Encoder, Preferences};
 use bt_core::collections::Deque;
@@ -754,6 +754,17 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             }
         }
 
+        if let Some(L2capEvent::Request { handle, cid, psm }) = event.l2cap()
+            && psm == avdtp::AVDTP_PSM
+            && self.handle != Some(handle)
+            && (self.connect_requested || self.discovery.is_active())
+        {
+            // The session is kept for the peer `connect` named.
+            return self
+                .avdtp
+                .queue_reject(cid, ConnectionResult::NoResourcesAvailable);
+        }
+
         if let Some(l2cap) = event.l2cap() {
             let adopted = match l2cap {
                 L2capEvent::Request { handle, psm, .. }
@@ -764,13 +775,12 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 }
                 _ => None,
             };
-            if let Some(handle) = adopted
-                && self.handle.is_none()
-                && !self.connect_requested
-            {
-                self.handle = Some(handle);
+            if let Some(handle) = adopted {
                 if let Some(state) = self.peers.security(handle) {
                     self.avdtp.set_link_security(handle, state);
+                }
+                if self.handle.is_none() && !self.connect_requested {
+                    self.handle = Some(handle);
                 }
             }
         }
@@ -790,9 +800,24 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
         }
 
         let result = self.avdtp.handle_core_event(now, event);
+        self.follow_session();
         self.drain_avdtp();
         result?;
         Ok(())
+    }
+
+    /// Tracks the link the AVDTP session serves.
+    ///
+    /// The session serves the first peer that opens signaling, and another
+    /// device may have been linked before that one.
+    fn follow_session(&mut self) {
+        if let Some(handle) = self.avdtp.handle()
+            && self.handle != Some(handle)
+        {
+            self.handle = Some(handle);
+            self.addr = self.peers.addr(handle);
+            self.remote_record = None;
+        }
     }
 
     fn is_sdp_input(&self, event: &Event<'_>) -> bool {
@@ -2076,6 +2101,21 @@ mod tests {
         assert!(source.poll_action().is_none());
     }
 
+    fn encrypted(handle: ConnHandle) -> Event<'static> {
+        let encryption = bt_classic_core::EncryptionEnabled::OnAesCcm;
+        Event::EncryptionChanged {
+            handle,
+            status: bt_core::Status::SUCCESS,
+            encryption,
+            key_size: Some(16),
+            security: SecurityState {
+                encryption,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        }
+    }
+
     /// The core reports the encryption of a link once. It still counts when either
     /// side connects again.
     #[test]
@@ -2089,19 +2129,7 @@ mod tests {
         });
         let handle = ConnHandle::new(1).unwrap();
         let peer = BdAddr::new([1; 6]);
-        let encryption = bt_classic_core::EncryptionEnabled::OnAesCcm;
-        let encrypted = Event::EncryptionChanged {
-            handle,
-            status: bt_core::Status::SUCCESS,
-            encryption,
-            key_size: Some(16),
-            security: SecurityState {
-                encryption,
-                key_size: 16,
-                ..SecurityState::NONE
-            },
-        };
-        for event in [connected(handle, peer), encrypted] {
+        for event in [connected(handle, peer), encrypted(handle)] {
             source.handle_core_event(Instant::ZERO, &event).unwrap();
         }
 
@@ -2115,16 +2143,128 @@ mod tests {
             while source.poll_action().is_some() {}
         }
 
-        let request = Event::L2capChannelRequest {
-            handle,
-            cid: bt_classic_core::ChannelId::new(0x40).unwrap(),
-            psm: AVDTP_PSM,
-        };
-        source.handle_core_event(Instant::ZERO, &request).unwrap();
+        source
+            .handle_core_event(Instant::ZERO, &opens_signaling(handle))
+            .unwrap();
         assert!(matches!(
             source.poll_action(),
             Some(L2capAction::Accept { .. })
         ));
+    }
+
+    fn opens_signaling(handle: ConnHandle) -> Event<'static> {
+        Event::L2capChannelRequest {
+            handle,
+            cid: bt_classic_core::ChannelId::new(0x40).unwrap(),
+            psm: AVDTP_PSM,
+        }
+    }
+
+    #[test]
+    fn the_peer_that_opens_signaling_replaces_an_idle_link() {
+        let mut source = source_with::<8, 672>(SourceConfig::default());
+        let idle = (ConnHandle::new(1).unwrap(), BdAddr::new([1; 6]));
+        let headset = (ConnHandle::new(2).unwrap(), BdAddr::new([2; 6]));
+        for (handle, addr) in [idle, headset] {
+            source
+                .handle_core_event(Instant::ZERO, &connected(handle, addr))
+                .unwrap();
+        }
+        while source.poll_event().is_some() {}
+
+        source
+            .handle_core_event(Instant::ZERO, &opens_signaling(headset.0))
+            .unwrap();
+        assert!(matches!(
+            source.poll_action(),
+            Some(L2capAction::Accept { .. })
+        ));
+        assert_eq!(
+            (source.handle, source.addr),
+            (Some(headset.0), Some(headset.1))
+        );
+
+        for (handle, addr) in [idle, headset] {
+            source
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::Disconnected {
+                        handle,
+                        addr,
+                        reason: bt_core::Status::SUCCESS,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            source.poll_event(),
+            Some(A2dpEvent::Disconnected { handle, .. }) if handle == headset.0
+        ));
+        assert!(source.poll_event().is_none());
+    }
+
+    #[test]
+    fn other_peers_are_refused_while_a_connect_is_under_way() {
+        let mut source = source_with::<8, 672>(SourceConfig::default());
+        let wanted = (ConnHandle::new(1).unwrap(), BdAddr::new([1; 6]));
+        let other = (ConnHandle::new(2).unwrap(), BdAddr::new([2; 6]));
+        source.connect(Instant::ZERO, wanted.1).unwrap();
+        for (handle, addr) in [other, wanted] {
+            source
+                .handle_core_event(Instant::ZERO, &connected(handle, addr))
+                .unwrap();
+            while source.poll_action().is_some() {}
+            source
+                .handle_core_event(Instant::ZERO, &opens_signaling(other.0))
+                .unwrap();
+            assert!(matches!(
+                source.poll_action(),
+                Some(L2capAction::Reject { .. })
+            ));
+        }
+        assert_eq!(source.state(), SourceState::Discovering);
+        assert_eq!(source.handle, Some(wanted.0));
+    }
+
+    #[test]
+    fn every_peer_has_to_meet_the_security_requirements_itself() {
+        let mut source = source_with::<8, 672>(SourceConfig {
+            avdtp: SessionConfig {
+                security: SecurityRequirements::encrypted(),
+                ..SessionConfig::default()
+            },
+            ..SourceConfig::default()
+        });
+        // The tracked link has no signaling. The second peer pairs, the third
+        // one does not.
+        let handle = |raw| ConnHandle::new(raw).unwrap();
+        for raw in 1..=3 {
+            source
+                .handle_core_event(
+                    Instant::ZERO,
+                    &connected(handle(raw), BdAddr::new([raw as u8; 6])),
+                )
+                .unwrap();
+        }
+        source
+            .handle_core_event(Instant::ZERO, &encrypted(handle(2)))
+            .unwrap();
+        while source.poll_action().is_some() {}
+
+        for (raw, accepted) in [(3, false), (1, false), (2, true)] {
+            source
+                .handle_core_event(Instant::ZERO, &opens_signaling(handle(raw)))
+                .unwrap();
+            let mut answer = None;
+            while let Some(action) = source.poll_action() {
+                match action {
+                    L2capAction::Accept { .. } => answer = Some(true),
+                    L2capAction::Reject { .. } => answer = Some(false),
+                    _ => {}
+                }
+            }
+            assert_eq!(answer, Some(accepted), "peer {raw}");
+        }
     }
 
     #[test]

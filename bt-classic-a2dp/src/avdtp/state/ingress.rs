@@ -13,14 +13,10 @@ impl Session {
             // Another profile owns this PSM; its facade decides.
             return Ok(());
         }
-        if let Some(current) = self.handle {
-            if current != handle {
-                return self.queue_reject(cid, ConnectionResult::NoResourcesAvailable);
-            }
-        } else {
-            self.handle = Some(handle);
+        if self.handle.is_some_and(|current| current != handle) {
+            return self.queue_reject(cid, ConnectionResult::NoResourcesAvailable);
         }
-        if !self.security_ok() {
+        if !self.security_ok_for(handle) {
             warn!(
                 "avdtp",
                 "channel rejected",
@@ -32,6 +28,9 @@ impl Session {
             });
             return self.queue_reject(cid, ConnectionResult::SecurityBlock);
         }
+        // A refused peer does not bind the session, so it cannot keep the
+        // others out.
+        self.handle = Some(handle);
 
         let role = if self.signaling.is_none() && !self.signaling_connecting {
             ChannelRole::Signaling

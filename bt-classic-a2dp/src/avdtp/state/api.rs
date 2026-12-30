@@ -97,6 +97,11 @@ impl Session {
         self.remote_seps.iter().find(|sep| sep.seid == seid)
     }
 
+    /// Returns the ACL link the session serves.
+    pub(crate) const fn handle(&self) -> Option<ConnHandle> {
+        self.handle
+    }
+
     /// Returns the signaling channel, once configured.
     pub const fn signaling_cid(&self) -> Option<ChannelId> {
         self.signaling

@@ -738,6 +738,93 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_peer_leaves_the_session_to_the_next_one() {
+        use bt_classic_core::EncryptionEnabled;
+
+        let mut session = Session::new(SessionConfig {
+            security: SecurityRequirements::encrypted(),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+        let handle = ConnHandle::new(1).unwrap();
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::EncryptionChanged {
+                    handle,
+                    status: Status::SUCCESS,
+                    encryption: EncryptionEnabled::OnAesCcm,
+                    key_size: Some(16),
+                    security: SecurityState {
+                        encryption: EncryptionEnabled::OnAesCcm,
+                        key_size: 16,
+                        ..SecurityState::NONE
+                    },
+                },
+            )
+            .unwrap();
+
+        for (handle, raw) in [(ConnHandle::new(2).unwrap(), 0x40), (handle, 0x41)] {
+            session
+                .handle_core_event(
+                    Instant::ZERO,
+                    &CoreEvent::L2capChannelRequest {
+                        handle,
+                        cid: ChannelId::new(raw).unwrap(),
+                        psm: AVDTP_PSM,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Reject {
+                result: ConnectionResult::SecurityBlock,
+                ..
+            })
+        ));
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Accept { cid, .. }) if cid.raw() == 0x41
+        ));
+    }
+
+    #[test]
+    fn a_peer_that_refuses_signaling_leaves_the_session_to_the_next_one() {
+        let mut session = Session::new(SessionConfig::default()).unwrap();
+        let busy = ConnHandle::new(1).unwrap();
+        assert_eq!(session.connect_signaling(Instant::ZERO, busy), Ok(true));
+        while session.poll_action().is_some() {}
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelClosed {
+                    handle: busy,
+                    cid: ChannelId::new(0x40).unwrap(),
+                    psm: AVDTP_PSM,
+                    direction: bt_classic_core::ChannelDirection::Outbound,
+                    reason: Status::MEMORY_CAPACITY_EXCEEDED,
+                },
+            )
+            .unwrap();
+
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelRequest {
+                    handle: ConnHandle::new(2).unwrap(),
+                    cid: ChannelId::new(0x41).unwrap(),
+                    psm: AVDTP_PSM,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Accept { .. })
+        ));
+    }
+
+    #[test]
     fn security_state_is_filtered_by_handle_and_reset() {
         use bt_classic_core::EncryptionEnabled;
 

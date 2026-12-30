@@ -13,7 +13,7 @@ use bt_classic_tests::support::{
     pending::PendingL2cap,
     record::drain_core,
 };
-use bt_core::{Duration, Role, Status};
+use bt_core::{BdAddr, ConnHandle, Duration, Role, Status};
 use support::stack::Pair;
 
 struct Harness {
@@ -1550,6 +1550,74 @@ fn source_reconnects_after_a_disconnect_on_the_same_link() {
         .connect(harness.pair.now, support::stack::PEER_B)
         .unwrap();
     harness.wait_for_streaming();
+}
+
+/// The idle link of a device that uses no audio, for example a keyboard.
+fn idle_link() -> (ConnHandle, BdAddr) {
+    (ConnHandle::new(0x0002).unwrap(), BdAddr::new([0x77; 6]))
+}
+
+fn connected((handle, addr): (ConnHandle, BdAddr)) -> Event<'static> {
+    Event::Connected {
+        handle,
+        addr,
+        role: Role::Central,
+        encryption: Default::default(),
+    }
+}
+
+fn disconnected((handle, addr): (ConnHandle, BdAddr)) -> Event<'static> {
+    Event::Disconnected {
+        handle,
+        addr,
+        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+    }
+}
+
+#[test]
+fn sink_plays_beside_an_idle_link_that_came_first() {
+    let mut harness = Harness::new();
+    let now = harness.pair.now;
+    let source = (harness.pair.handle, support::stack::PEER_A);
+    for event in [
+        disconnected(source),
+        connected(idle_link()),
+        connected(source),
+    ] {
+        harness.sink.handle_core_event(now, &event).unwrap();
+    }
+
+    harness.source.connect(now, support::stack::PEER_B).unwrap();
+    harness.wait_for_streaming();
+    stream_pcm_and_validate(&mut harness);
+
+    harness
+        .sink
+        .handle_core_event(harness.pair.now, &disconnected(idle_link()))
+        .unwrap();
+    assert_eq!(harness.sink.state(), bt_classic_a2dp::SinkState::Streaming);
+}
+
+#[test]
+fn source_streams_on_when_an_idle_link_that_came_first_ends() {
+    let mut harness = Harness::new();
+    let now = harness.pair.now;
+    let sink = (harness.pair.handle, support::stack::PEER_B);
+    for event in [disconnected(sink), connected(idle_link()), connected(sink)] {
+        harness.source.handle_core_event(now, &event).unwrap();
+    }
+
+    harness.sink.connect(now, support::stack::PEER_A).unwrap();
+    harness.wait_for_streaming();
+    assert!(harness.source_events.iter().any(
+        |event| matches!(event, A2dpEvent::Streaming { handle } if *handle == harness.pair.handle)
+    ));
+
+    harness
+        .source
+        .handle_core_event(harness.pair.now, &disconnected(idle_link()))
+        .unwrap();
+    stream_pcm_and_validate(&mut harness);
 }
 
 #[test]

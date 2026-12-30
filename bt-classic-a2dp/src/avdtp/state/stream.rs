@@ -141,6 +141,7 @@ impl Session {
             match pending.role {
                 ChannelRole::Signaling => {
                     self.signaling_connecting = false;
+                    self.handle = None;
                     self.emit(Event::SignalingClosed { handle, reason });
                     Ok(())
                 }

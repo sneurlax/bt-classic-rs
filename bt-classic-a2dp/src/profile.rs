@@ -88,6 +88,14 @@ impl Peers {
             .map(|peer| peer.handle)
     }
 
+    /// Returns the peer behind the link `handle`.
+    pub(crate) fn addr(&self, handle: ConnHandle) -> Option<BdAddr> {
+        self.0
+            .iter()
+            .find(|peer| peer.handle == handle)
+            .map(|peer| peer.addr)
+    }
+
     /// Returns the security of the link `handle`, if it is known.
     pub(crate) fn security(&self, handle: ConnHandle) -> Option<SecurityState> {
         self.0

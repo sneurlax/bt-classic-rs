@@ -124,7 +124,7 @@ impl Session {
         self.push_action(ActionMeta::Accept { cid, params })
     }
 
-    pub(super) fn queue_reject(
+    pub(crate) fn queue_reject(
         &mut self,
         cid: ChannelId,
         result: ConnectionResult,

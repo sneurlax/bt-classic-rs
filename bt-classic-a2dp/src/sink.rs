@@ -18,7 +18,7 @@ use crate::avdtp::{
 };
 use crate::error::Error;
 use crate::profile::{
-    A2dpEvent, CodecConfig, Deferred, MAX_EVENTS, MAX_SBC_CAPABILITIES_LEN,
+    A2dpEvent, CodecConfig, Deferred, MAX_EVENTS, MAX_SBC_CAPABILITIES_LEN, Peers,
     encode_reconfigure_sbc_capabilities, encode_sbc_capabilities,
 };
 use crate::rtp;
@@ -239,6 +239,7 @@ pub struct A2dpSink<'a> {
     now: Instant,
     handle: Option<ConnHandle>,
     addr: Option<BdAddr>,
+    peers: Peers,
     connect_requested: bool,
     initiated: bool,
     awaiting_security: bool,
@@ -337,6 +338,7 @@ impl<'a> A2dpSink<'a> {
             now: Instant::ZERO,
             handle: None,
             addr: None,
+            peers: Peers::new(),
             connect_requested: false,
             initiated: false,
             awaiting_security: false,
@@ -566,35 +568,28 @@ impl<'a> A2dpSink<'a> {
     /// Connects to a peer that provides an Audio Source service.
     ///
     /// SDP discovery starts when the ACL connection handle for `addr` is known
-    /// (through [`bt_classic_core::Event::Connected`]). A tracked ACL handle
+    /// (through [`bt_classic_core::Event::Connected`]). A link that is already
+    /// up is used at once, also after [`Self::disconnect`]. A tracked ACL handle
     /// for a different peer is never used for this request.
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         if !matches!(self.state, SinkState::Idle) {
             return Err(Error::UnexpectedState);
         }
         self.now = now;
-        match self.handle {
-            Some(handle) if self.addr == Some(addr) => {
-                self.addr = Some(addr);
-                self.connect_requested = false;
-                self.begin_discovery(handle, true);
-                Ok(())
-            }
-            Some(_) => {
+        if self.handle.is_none() || self.addr != Some(addr) {
+            if self.handle.is_some() {
+                // The tracked ACL belongs to a different peer.
                 let _ = self.avdtp.disconnect();
-                self.handle = None;
-                self.addr = Some(addr);
-                self.connect_requested = true;
-                self.state = SinkState::WaitingForLink;
-                Ok(())
             }
-            None => {
-                self.addr = Some(addr);
-                self.connect_requested = true;
-                self.state = SinkState::WaitingForLink;
-                Ok(())
-            }
+            self.handle = self.peers.handle(addr);
+            self.addr = Some(addr);
         }
+        self.connect_requested = self.handle.is_none();
+        match self.handle {
+            Some(handle) => self.begin_discovery(handle, true),
+            None => self.state = SinkState::WaitingForLink,
+        }
+        Ok(())
     }
 
     /// Skips SDP discovery and connects to an already-known ACL `handle`.
@@ -914,6 +909,7 @@ impl<'a> A2dpSink<'a> {
     pub fn handle_core_event(&mut self, now: Instant, event: &Event<'_>) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.peers.update(link);
             match link {
                 LinkEvent::Connected { handle, addr } => {
                     if let Some(current) = self.handle
@@ -990,6 +986,9 @@ impl<'a> A2dpSink<'a> {
                 && !self.connect_requested
             {
                 self.handle = Some(handle);
+                if let Some(state) = self.peers.security(handle) {
+                    self.avdtp.set_link_security(handle, state);
+                }
             }
         }
 
@@ -1101,6 +1100,9 @@ impl<'a> A2dpSink<'a> {
                 self.state = SinkState::Connecting;
             }
             return Ok(());
+        }
+        if let Some(state) = self.peers.security(handle) {
+            self.avdtp.set_link_security(handle, state);
         }
         match self.avdtp.connect_signaling(self.now, handle) {
             Ok(initiated) => {
@@ -3424,6 +3426,103 @@ mod tests {
                 "a listening sink must not initiate discovery: {action:?}"
             );
         }
+    }
+
+    fn connected(handle: ConnHandle, addr: BdAddr) -> Event<'static> {
+        Event::Connected {
+            handle,
+            addr,
+            role: bt_core::Role::Peripheral,
+            encryption: Default::default(),
+        }
+    }
+
+    #[test]
+    fn connect_uses_a_link_that_is_already_up() {
+        let mut sink = sink_with::<16>(SinkConfig::default());
+        let first = (ConnHandle::new(1).unwrap(), BdAddr::new([1; 6]));
+        let second = (ConnHandle::new(2).unwrap(), BdAddr::new([2; 6]));
+        for (handle, addr) in [first, second] {
+            sink.handle_core_event(Instant::ZERO, &connected(handle, addr))
+                .unwrap();
+        }
+
+        for (handle, addr) in [second, first, first] {
+            sink.connect(Instant::ZERO, addr).unwrap();
+            assert_eq!(sink.state(), SinkState::Discovering);
+            assert!(matches!(
+                sink.poll_action(),
+                Some(L2capAction::SdpConnect { handle: used }) if used == handle
+            ));
+            sink.disconnect(Instant::ZERO).unwrap();
+            while sink.poll_action().is_some() {}
+        }
+
+        let (handle, addr) = first;
+        sink.handle_core_event(
+            Instant::ZERO,
+            &Event::Disconnected {
+                handle,
+                addr,
+                reason: bt_core::Status::SUCCESS,
+            },
+        )
+        .unwrap();
+        sink.connect(Instant::ZERO, addr).unwrap();
+        assert_eq!(sink.state(), SinkState::WaitingForLink);
+        assert!(sink.poll_action().is_none());
+    }
+
+    /// The core reports the encryption of a link once. It still counts when either
+    /// side connects again.
+    #[test]
+    fn a_secured_link_is_still_secured_after_a_disconnect() {
+        let mut sink = sink_with::<16>(SinkConfig {
+            avdtp: SessionConfig {
+                security: SecurityRequirements::encrypted(),
+                ..SessionConfig::default()
+            },
+            ..SinkConfig::default()
+        });
+        let handle = ConnHandle::new(1).unwrap();
+        let peer = BdAddr::new([1; 6]);
+        let encryption = bt_classic_core::EncryptionEnabled::OnAesCcm;
+        let encrypted = Event::EncryptionChanged {
+            handle,
+            status: bt_core::Status::SUCCESS,
+            encryption,
+            key_size: Some(16),
+            security: SecurityState {
+                encryption,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        };
+        for event in [connected(handle, peer), encrypted] {
+            sink.handle_core_event(Instant::ZERO, &event).unwrap();
+        }
+
+        for _ in 0..2 {
+            sink.connect_direct(Instant::ZERO, handle, peer).unwrap();
+            assert!(matches!(
+                sink.poll_action(),
+                Some(L2capAction::Connect { psm: AVDTP_PSM, .. })
+            ));
+            sink.disconnect(Instant::ZERO).unwrap();
+            while sink.poll_action().is_some() {}
+        }
+
+        sink.listen(Instant::ZERO).unwrap();
+        let request = Event::L2capChannelRequest {
+            handle,
+            cid: bt_classic_core::ChannelId::new(0x40).unwrap(),
+            psm: AVDTP_PSM,
+        };
+        sink.handle_core_event(Instant::ZERO, &request).unwrap();
+        assert!(matches!(
+            sink.poll_action(),
+            Some(L2capAction::Accept { .. })
+        ));
     }
 
     #[test]

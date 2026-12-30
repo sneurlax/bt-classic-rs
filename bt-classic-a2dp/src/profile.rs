@@ -4,8 +4,11 @@
 //! [`Event`] values and emit [`L2capAction`] values that
 //! the application applies to the core `Host`.
 
-use bt_classic_core::{ChannelId, L2capAction, OwnerId, SecurityRequirements};
-use bt_core::{ConnHandle, Instant, Status};
+use bt_classic_core::{
+    ChannelId, L2capAction, LinkEvent, OwnerId, SecurityRequirements, SecurityState,
+};
+use bt_core::collections::Vec;
+use bt_core::{BdAddr, ConnHandle, Instant, Status, warn};
 
 use crate::avdtp::signal::{self, category};
 use crate::avdtp::{CapabilityRejection, ProtocolError};
@@ -23,6 +26,75 @@ pub(crate) struct Deferred<A: Copy> {
     pub(crate) action: A,
     pub(crate) retry_at: Instant,
     pub(crate) deadline: Instant,
+}
+
+/// Maximum number of linked peers a facade remembers. A piconet has at most
+/// seven active peripherals.
+const MAX_PEERS: usize = 8;
+
+struct Peer {
+    handle: ConnHandle,
+    addr: BdAddr,
+    security: SecurityState,
+}
+
+/// The peers with an ACL link, and how secure each link is.
+///
+/// The core reports both only when they change. A link can be up and encrypted
+/// long before a facade uses it, and it stays that way after a disconnect.
+pub(crate) struct Peers(Vec<Peer, MAX_PEERS>);
+
+impl Peers {
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Follows the links that come and go.
+    pub(crate) fn update(&mut self, link: LinkEvent) {
+        match link {
+            LinkEvent::Connected { handle, addr } => {
+                self.0
+                    .retain(|peer| peer.handle != handle && peer.addr != addr);
+                let peer = Peer {
+                    handle,
+                    addr,
+                    security: SecurityState::NONE,
+                };
+                if self.0.push(peer).is_err() {
+                    warn!(
+                        "a2dp",
+                        "too many links to remember",
+                        u16("handle", handle.raw())
+                    );
+                }
+            }
+            LinkEvent::Disconnected { handle, .. } => {
+                self.0.retain(|peer| peer.handle != handle);
+            }
+            LinkEvent::SecurityState { handle, state } => {
+                if let Some(peer) = self.0.iter_mut().find(|peer| peer.handle == handle) {
+                    peer.security = state;
+                }
+            }
+            LinkEvent::SecurityRequired { .. } => {}
+        }
+    }
+
+    /// Returns the handle of the link to `addr`.
+    pub(crate) fn handle(&self, addr: BdAddr) -> Option<ConnHandle> {
+        self.0
+            .iter()
+            .find(|peer| peer.addr == addr)
+            .map(|peer| peer.handle)
+    }
+
+    /// Returns the security of the link `handle`, if it is known.
+    pub(crate) fn security(&self, handle: ConnHandle) -> Option<SecurityState> {
+        self.0
+            .iter()
+            .find(|peer| peer.handle == handle)
+            .map(|peer| peer.security)
+    }
 }
 
 /// The audio codec used by a stream.

@@ -16,7 +16,7 @@ use crate::START_RETRY;
 use crate::avdtp::{self, MediaType, SepType, Session, SessionConfig, StreamState};
 use crate::error::Error;
 use crate::profile::{
-    A2dpEvent, CodecConfig, Deferred, MAX_EVENTS, MAX_SBC_CAPABILITIES_LEN, MediaTx,
+    A2dpEvent, CodecConfig, Deferred, MAX_EVENTS, MAX_SBC_CAPABILITIES_LEN, MediaTx, Peers,
     encode_reconfigure_sbc_capabilities, encode_sbc_capabilities,
 };
 use crate::rtp;
@@ -191,6 +191,7 @@ pub struct A2dpSource<'a, const MEDIA_LEN: usize = DEFAULT_MEDIA_LEN> {
     now: Instant,
     handle: Option<ConnHandle>,
     addr: Option<BdAddr>,
+    peers: Peers,
     connect_requested: bool,
     /// The source opened the AVDTP signaling channel and must drive discovery.
     initiated: bool,
@@ -233,6 +234,7 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             now: Instant::ZERO,
             handle: None,
             addr: None,
+            peers: Peers::new(),
             connect_requested: false,
             initiated: false,
             awaiting_security: false,
@@ -331,32 +333,26 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
     ///
     /// The source starts SDP discovery as soon as the ACL connection handle for
     /// `addr` is known (through [`bt_classic_core::Event::Connected`]) and then
-    /// follows the AVDTP stream setup sequence automatically. A tracked ACL
-    /// handle for a different peer is never used for this request.
+    /// follows the AVDTP stream setup sequence automatically. A link that is
+    /// already up is used at once, also after [`Self::disconnect`]. A tracked
+    /// ACL handle for a different peer is never used for this request.
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         if !matches!(self.state, SourceState::Idle) {
             return Err(Error::UnexpectedState);
         }
         self.now = now;
-        match self.handle {
-            Some(handle) if self.addr == Some(addr) => {
-                self.addr = Some(addr);
-                self.connect_requested = false;
-                self.begin_discovery(handle)
-            }
-            Some(_) => {
-                // The tracked ACL belongs to a different peer; wait for the
-                // requested peer's connected event instead of using it.
+        if self.handle.is_none() || self.addr != Some(addr) {
+            if self.handle.is_some() {
+                // The tracked ACL belongs to a different peer.
                 let _ = self.avdtp.disconnect();
-                self.handle = None;
-                self.addr = Some(addr);
-                self.connect_requested = true;
-                self.state = SourceState::WaitingForLink;
-                Ok(())
             }
+            self.handle = self.peers.handle(addr);
+            self.addr = Some(addr);
+        }
+        self.connect_requested = self.handle.is_none();
+        match self.handle {
+            Some(handle) => self.begin_discovery(handle),
             None => {
-                self.addr = Some(addr);
-                self.connect_requested = true;
                 self.state = SourceState::WaitingForLink;
                 Ok(())
             }
@@ -698,6 +694,7 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
     pub fn handle_core_event(&mut self, now: Instant, event: &Event<'_>) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.peers.update(link);
             match link {
                 LinkEvent::Connected { handle, addr } => {
                     if let Some(current) = self.handle
@@ -772,6 +769,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 && !self.connect_requested
             {
                 self.handle = Some(handle);
+                if let Some(state) = self.peers.security(handle) {
+                    self.avdtp.set_link_security(handle, state);
+                }
             }
         }
 
@@ -844,6 +844,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 self.state = SourceState::Connecting;
             }
             return Ok(());
+        }
+        if let Some(state) = self.peers.security(handle) {
+            self.avdtp.set_link_security(handle, state);
         }
         match self.avdtp.connect_signaling(self.now, handle) {
             Ok(initiated) => {
@@ -2020,6 +2023,95 @@ mod tests {
         assert!(matches!(
             source.poll_action(),
             Some(L2capAction::SdpConnect { handle }) if handle == target
+        ));
+    }
+
+    #[test]
+    fn connect_uses_a_link_that_is_already_up() {
+        let mut source = source_with::<8, 672>(SourceConfig::default());
+        let first = (ConnHandle::new(1).unwrap(), BdAddr::new([1; 6]));
+        let second = (ConnHandle::new(2).unwrap(), BdAddr::new([2; 6]));
+        for (handle, addr) in [first, second] {
+            source
+                .handle_core_event(Instant::ZERO, &connected(handle, addr))
+                .unwrap();
+        }
+
+        for (handle, addr) in [second, first, first] {
+            source.connect(Instant::ZERO, addr).unwrap();
+            assert_eq!(source.state(), SourceState::Discovering);
+            assert!(matches!(
+                source.poll_action(),
+                Some(L2capAction::SdpConnect { handle: used }) if used == handle
+            ));
+            source.disconnect(Instant::ZERO).unwrap();
+            while source.poll_action().is_some() {}
+        }
+
+        let (handle, addr) = first;
+        source
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::Disconnected {
+                    handle,
+                    addr,
+                    reason: bt_core::Status::SUCCESS,
+                },
+            )
+            .unwrap();
+        source.connect(Instant::ZERO, addr).unwrap();
+        assert_eq!(source.state(), SourceState::WaitingForLink);
+        assert!(source.poll_action().is_none());
+    }
+
+    /// The core reports the encryption of a link once. It still counts when either
+    /// side connects again.
+    #[test]
+    fn a_secured_link_is_still_secured_after_a_disconnect() {
+        let mut source = source_with::<8, 672>(SourceConfig {
+            avdtp: SessionConfig {
+                security: SecurityRequirements::encrypted(),
+                ..SessionConfig::default()
+            },
+            ..SourceConfig::default()
+        });
+        let handle = ConnHandle::new(1).unwrap();
+        let peer = BdAddr::new([1; 6]);
+        let encryption = bt_classic_core::EncryptionEnabled::OnAesCcm;
+        let encrypted = Event::EncryptionChanged {
+            handle,
+            status: bt_core::Status::SUCCESS,
+            encryption,
+            key_size: Some(16),
+            security: SecurityState {
+                encryption,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        };
+        for event in [connected(handle, peer), encrypted] {
+            source.handle_core_event(Instant::ZERO, &event).unwrap();
+        }
+
+        for _ in 0..2 {
+            source.connect_direct(Instant::ZERO, handle, peer).unwrap();
+            assert!(matches!(
+                source.poll_action(),
+                Some(L2capAction::Connect { psm: AVDTP_PSM, .. })
+            ));
+            source.disconnect(Instant::ZERO).unwrap();
+            while source.poll_action().is_some() {}
+        }
+
+        let request = Event::L2capChannelRequest {
+            handle,
+            cid: bt_classic_core::ChannelId::new(0x40).unwrap(),
+            psm: AVDTP_PSM,
+        };
+        source.handle_core_event(Instant::ZERO, &request).unwrap();
+        assert!(matches!(
+            source.poll_action(),
+            Some(L2capAction::Accept { .. })
         ));
     }
 

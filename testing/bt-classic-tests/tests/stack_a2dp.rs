@@ -1536,6 +1536,23 @@ fn source_reconnects_over_the_existing_signaling_channel() {
 }
 
 #[test]
+fn source_reconnects_after_a_disconnect_on_the_same_link() {
+    let mut harness = Harness::new();
+    harness.setup();
+
+    harness.source.disconnect(harness.pair.now).unwrap();
+    harness.drive();
+    assert!(harness.source.session().signaling_cid().is_none());
+    assert_eq!(harness.sink.state(), bt_classic_a2dp::SinkState::Listening);
+
+    harness
+        .source
+        .connect(harness.pair.now, support::stack::PEER_B)
+        .unwrap();
+    harness.wait_for_streaming();
+}
+
+#[test]
 fn source_connect_direct_skips_sdp_discovery() {
     let mut harness = Harness::new();
     let handle = harness.pair.handle;

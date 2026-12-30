@@ -37,12 +37,14 @@ depends on the profile crate.
   clock-drift compensation remains an application responsibility).
 - Security is checked before stream setup; the profile emits
   `SecurityRequired` and never pairs by itself. Link security state is tracked
-  per ACL handle and filtered by handle; it is reset on ACL disconnect and on
-  an explicit `disconnect()`, so a new link must satisfy the policy again.
-- Each facade tracks one ACL link at a time. `connect(addr)` only reuses a
-  tracked ACL handle when the peer address matches; a different peer's
-  `Connected` event is ignored while a `connect(addr)` is pending, and
-  `connect_direct` rejects a handle/address that contradicts the tracked link.
+  per ACL handle and filtered by handle; it is reset on ACL disconnect, so a new
+  link must satisfy the policy again. It outlives a `disconnect()`, because the
+  core does not report it again while the link stays up.
+- Each facade tracks one ACL link at a time. `connect(addr)` uses the link to
+  that peer when it is already up, also after a `disconnect()`, and otherwise
+  waits for its `Connected` event; a different peer's `Connected` event is
+  ignored while a `connect(addr)` is pending, and `connect_direct` rejects a
+  handle/address that contradicts the tracked link.
   `disconnect()` cancels pending setup flags and clears the tracked handle and
   address. Media or signaling channel loss clears the stream state and returns
   the facade to its resting state; an ACL disconnect emits `Disconnected` once.

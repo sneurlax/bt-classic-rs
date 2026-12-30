@@ -35,7 +35,10 @@ impl<
         if !frame::is_server_channel(server_channel) {
             return Err(Error::InvalidParameter);
         }
-        let dlci = frame::dlci_for(server_channel, true);
+        let dlci = frame::dlci_for(
+            server_channel,
+            matches!(self.role, Some(RfcommRole::Initiator)),
+        );
         if self.dlc_index(dlci).is_some() {
             return Err(Error::UnexpectedState);
         }

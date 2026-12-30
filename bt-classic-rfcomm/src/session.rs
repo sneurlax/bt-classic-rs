@@ -1171,4 +1171,25 @@ mod tests {
         a.send(6, &[0; 8 * 127]).unwrap();
         assert_eq!(settle(&mut a, &mut b).1, 8 * 127);
     }
+
+    #[test]
+    fn the_responder_opens_channels_once_the_peer_has_one() {
+        let (mut a, mut b) = sessions(config());
+        b.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.listen(Instant::ZERO, handle(1), server(5)).unwrap();
+        open_l2cap(&mut a, &mut b);
+        assert_eq!(
+            b.connect(Instant::ZERO, handle(1), server(5)),
+            Err(Error::UnexpectedState)
+        );
+        assert_eq!(settle(&mut a, &mut b).0, [6]);
+
+        b.connect(Instant::ZERO, handle(1), server(5)).unwrap();
+        // Direction bit 1: the responder reaches a server of the initiator.
+        assert_eq!(settle(&mut b, &mut a).0, [11]);
+
+        b.send(11, b"hello").unwrap();
+        assert_eq!(settle(&mut b, &mut a).1, 5);
+    }
 }

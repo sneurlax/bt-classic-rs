@@ -21,11 +21,6 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         self.bind_handle(handle)?;
-        if matches!(self.role, Some(RfcommRole::Initiator))
-            && !matches!(self.mux_state, MuxState::Closed)
-        {
-            return Err(Error::UnexpectedState);
-        }
         self.server_channels |= 1u32 << (server_channel.get() - 1);
         Ok(())
     }
@@ -45,6 +40,11 @@ impl<
     /// If the multiplexer is not open yet, the session opens L2CAP to PSM
     /// `0x0003`, starts the multiplexer, and then opens the DLC. Several DLCs
     /// may be queued before the multiplexer becomes ready.
+    ///
+    /// On a multiplexer that the peer started, this returns
+    /// [`Error::UnexpectedState`] until a first channel is open. The peer is
+    /// about to open one, and it may be for the same profile. Two devices that
+    /// connect to each other would then use one channel each.
     pub fn connect(
         &mut self,
         now: Instant,
@@ -55,10 +55,10 @@ impl<
         self.bind_handle(handle)?;
         if matches!(self.role, Some(RfcommRole::Acceptor))
             && !matches!(self.mux_state, MuxState::Closed)
+            && self.dlcs.iter().all(|dlc| dlc.state != DlcState::Open)
         {
             return Err(Error::UnexpectedState);
         }
-        self.role = Some(RfcommRole::Initiator);
         match self.mux_state {
             MuxState::Open => self.start_dlc(server_channel.get()),
             MuxState::Closed => {
@@ -68,6 +68,7 @@ impl<
                 self.pending_outbound
                     .push(server_channel.get())
                     .map_err(|_| Error::NoResources)?;
+                self.role = Some(RfcommRole::Initiator);
                 self.mux_state = MuxState::WaitL2cap;
                 self.queue_connect()
             }

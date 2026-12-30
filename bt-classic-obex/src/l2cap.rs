@@ -74,6 +74,9 @@ enum QueuedAction {
         cid: ChannelId,
         result: ConnectionResult,
     },
+    Disconnect {
+        cid: ChannelId,
+    },
 }
 
 /// The L2CAP transport state for one OBEX connection.
@@ -536,9 +539,12 @@ impl<
                 },
                 QueuedAction::Accept { cid, params } => L2capAction::Accept { cid, params },
                 QueuedAction::Reject { cid, result } => L2capAction::Reject { cid, result },
+                QueuedAction::Disconnect { cid } => L2capAction::Disconnect { cid },
             });
         }
 
+        // Yield `None` once after the final `Send` so the driver flushes the
+        // SDU before `l2cap_disconnect` moves the channel to `WaitDisconnect`.
         if core.current_packet().is_none()
             && core.take_disconnect()
             && let Some(cid) = self.cid
@@ -556,6 +562,41 @@ impl<
     #[must_use]
     pub fn has_action(&self, core: &ObexSession<PACKET, BODY, EVENTS, OUT>) -> bool {
         !self.actions.is_empty() || core.current_packet().is_some()
+    }
+
+    /// Returns whether a channel action is queued that needs no session.
+    pub(crate) fn has_queued_action(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
+    /// Refuses a channel on this server's PSM while another bearer has one on
+    /// `link`. Another link may have a server of its own.
+    pub(crate) fn refuse_while_busy(
+        &mut self,
+        link: Option<ConnHandle>,
+        event: &Event<'_>,
+    ) -> Result<(), Error> {
+        match event.l2cap() {
+            Some(L2capEvent::Request { handle, cid, psm })
+                if link == Some(handle) && psm == self.local_psm.get() =>
+            {
+                self.push_action(QueuedAction::Reject {
+                    cid,
+                    result: ConnectionResult::NoResourcesAvailable,
+                })
+            }
+            // The other bearer opened its channel after this one was accepted.
+            Some(L2capEvent::Opened {
+                handle,
+                cid,
+                psm,
+                direction: ChannelDirection::Inbound,
+                ..
+            }) if link == Some(handle) && psm == self.local_psm.get() => {
+                self.push_action(QueuedAction::Disconnect { cid })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Returns whether an application event is queued.

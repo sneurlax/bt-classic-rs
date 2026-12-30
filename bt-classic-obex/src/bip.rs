@@ -134,90 +134,110 @@ impl ImageHandle {
     }
 }
 
-/// A bounded subset of a BIP image-properties XML document.
+/// One form of an image: how it is stored, or what it can be converted to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ImageProperties {
-    /// `<handle>`.
-    pub handle: Option<ImageHandle>,
-    /// `<name>`.
-    pub name: Option<Bytes<64>>,
-    /// `<format>`, for example `JPEG`.
-    pub format: Option<Bytes<16>>,
-    /// `<size>` in octets.
-    pub size: Option<u32>,
-    /// `<width>` in pixels.
-    pub width: Option<u16>,
-    /// `<height>` in pixels.
-    pub height: Option<u16>,
-    /// `<bits-per-pixel>`.
-    pub bits_per_pixel: Option<u8>,
-    /// `<encoding>`.
+pub struct ImageFormat {
+    /// `encoding`, for example `JPEG`.
     pub encoding: Option<Bytes<16>>,
+    /// Width in pixels, the largest one when `pixel` is a range.
+    pub width: Option<u16>,
+    /// Height in pixels, the largest one when `pixel` is a range.
+    pub height: Option<u16>,
+    /// `size` in octets.
+    pub size: Option<u32>,
 }
 
-impl ImageProperties {
-    /// Parses the common image-properties fields from an XML document.
+impl ImageFormat {
+    fn from_attributes(attributes: &[u8]) -> Self {
+        // `1280*1024`, or a range such as `80*60-640*480`.
+        let mut pixel = attribute(attributes, b"pixel")
+            .and_then(|pixel| pixel.rsplit(|octet| *octet == b'-').next())
+            .unwrap_or_default()
+            .split(|octet| *octet == b'*');
+        Self {
+            encoding: attribute(attributes, b"encoding")
+                .and_then(|value| Bytes::from_slice(value).ok()),
+            width: number(pixel.next()),
+            height: number(pixel.next()),
+            size: number(attribute(attributes, b"size")),
+        }
+    }
+}
+
+/// A BIP image-properties document.
+///
+/// ```xml
+/// <image-properties version="1.0" handle="1234567">
+/// <native encoding="JPEG" pixel="1280*1024" size="1048576"/>
+/// <variant encoding="JPEG" pixel="640*480"/>
+/// </image-properties>
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageProperties<'a> {
+    /// `handle` of the image.
+    pub handle: Option<ImageHandle>,
+    /// `<native>`: the image as it is stored.
+    pub native: Option<ImageFormat>,
+    xml: &'a [u8],
+}
+
+impl<'a> ImageProperties<'a> {
+    /// Parses the fields that select an image from an XML document.
     ///
     /// The parser is intentionally a bounded tag walker, not a general XML
     /// parser. Unknown elements are ignored and malformed values are omitted.
-    pub fn parse(xml: &[u8]) -> Result<Self, Error> {
-        let mut properties = Self::default();
-        if let Some(handle) = tag_value(xml, b"<handle>", b"</handle>") {
-            properties.handle = ImageHandle::from_bytes(handle).ok();
-        }
-        if let Some(value) = tag_value(xml, b"<name>", b"</name>") {
-            properties.name = Bytes::from_slice(value).ok();
-        }
-        if let Some(value) = tag_value(xml, b"<format>", b"</format>") {
-            properties.format = Bytes::from_slice(value).ok();
-        }
-        if let Some(value) = number(tag_value(xml, b"<size>", b"</size>")) {
-            properties.size = u32::try_from(value).ok();
-        }
-        if let Some(value) = number(tag_value(xml, b"<width>", b"</width>")) {
-            properties.width = u16::try_from(value).ok();
-        }
-        if let Some(value) = number(tag_value(xml, b"<height>", b"</height>")) {
-            properties.height = u16::try_from(value).ok();
-        }
-        if let Some(value) = number(tag_value(xml, b"<bits-per-pixel>", b"</bits-per-pixel>")) {
-            properties.bits_per_pixel = u8::try_from(value).ok();
-        }
-        if let Some(value) = tag_value(xml, b"<encoding>", b"</encoding>") {
-            properties.encoding = Bytes::from_slice(value).ok();
-        }
-        Ok(properties)
+    /// A document of any other type is [`Error::Malformed`].
+    pub fn parse(xml: &'a [u8]) -> Result<Self, Error> {
+        let root = elements(xml, b"image-properties")
+            .next()
+            .ok_or(Error::Malformed)?;
+        Ok(Self {
+            handle: attribute(root, b"handle")
+                .and_then(|handle| ImageHandle::from_bytes(handle).ok()),
+            native: elements(xml, b"native")
+                .next()
+                .map(ImageFormat::from_attributes),
+            xml,
+        })
+    }
+
+    /// Returns each `<variant>`: the forms that the descriptor of a `GET` for
+    /// the image can ask for.
+    pub fn variants(&self) -> impl Iterator<Item = ImageFormat> + 'a {
+        elements(self.xml, b"variant").map(ImageFormat::from_attributes)
     }
 }
 
-fn number(value: Option<&[u8]>) -> Option<u64> {
-    let value = core::str::from_utf8(value?).ok()?;
-    value.parse().ok()
+fn number<T: core::str::FromStr>(value: Option<&[u8]>) -> Option<T> {
+    core::str::from_utf8(value?).ok()?.trim().parse().ok()
 }
 
-fn tag_value<'a>(xml: &'a [u8], open: &[u8], close: &[u8]) -> Option<&'a [u8]> {
-    let start = find(xml, open)? + open.len();
-    let end = start + find(&xml[start..], close)?;
-    Some(trim_ascii(&xml[start..end]))
+/// Returns the attributes of every element called `name`.
+fn elements<'a>(xml: &'a [u8], name: &'static [u8]) -> impl Iterator<Item = &'a [u8]> {
+    xml.split(|octet| *octet == b'<').filter_map(move |tag| {
+        let end = tag.iter().position(|octet| *octet == b'>')?;
+        let attributes = tag[..end].strip_prefix(name)?;
+        let named = attributes
+            .first()
+            .is_none_or(|octet| octet.is_ascii_whitespace() || *octet == b'/');
+        named.then_some(attributes)
+    })
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
+/// Returns the value of the attribute called `name`.
+fn attribute<'a>(attributes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut rest = attributes;
+    loop {
+        let equals = rest.iter().position(|octet| *octet == b'=')?;
+        let key = rest[..equals].trim_ascii();
+        let value = rest[equals + 1..].trim_ascii_start();
+        let (quote, value) = value.split_first()?;
+        let end = value.iter().position(|octet| octet == quote)?;
+        if key == name {
+            return Some(&value[..end]);
+        }
+        rest = &value[end + 1..];
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn trim_ascii(mut value: &[u8]) -> &[u8] {
-    while value.first().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[1..];
-    }
-    while value.last().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[..value.len() - 1];
-    }
-    value
 }
 
 /// An application-visible BIP client event.
@@ -1120,25 +1140,51 @@ mod tests {
 
     #[test]
     fn parses_image_properties_xml() {
-        let xml = br#"<?xml version="1.0"?>
-            <image-properties>
-                <handle>1234567</handle>
-                <name>cover.jpg</name>
-                <format>JPEG</format>
-                <size>23000</size>
-                <width>300</width>
-                <height>300</height>
-                <bits-per-pixel>24</bits-per-pixel>
-                <encoding>JPEG</encoding>
+        let xml = br#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+            <image-properties version="1.0" handle="1234567">
+            <native encoding="JPEG" pixel="1280*1024" size="1048576"/>
+            <variant encoding='PNG' pixel = "640*480" />
+            <variant encoding="GIF" pixel="80*60-640*480" transformation="stretch fill crop"/>
+            <attachment content-type="text/plain" name="ABCD1234.txt" size="5120"/>
             </image-properties>"#;
         let properties = ImageProperties::parse(xml).unwrap();
         assert_eq!(properties.handle.unwrap().as_str(), "1234567");
-        assert_eq!(properties.name.unwrap().as_str(), Some("cover.jpg"));
-        assert_eq!(properties.format.unwrap().as_str(), Some("JPEG"));
-        assert_eq!(properties.size, Some(23000));
-        assert_eq!(properties.width, Some(300));
-        assert_eq!(properties.height, Some(300));
-        assert_eq!(properties.bits_per_pixel, Some(24));
+        let native = properties.native.unwrap();
+        assert_eq!(native.encoding.unwrap().as_str(), Some("JPEG"));
+        assert_eq!(native.width, Some(1280));
+        assert_eq!(native.height, Some(1024));
+        assert_eq!(native.size, Some(1_048_576));
+
+        let mut variants = properties.variants();
+        for encoding in ["PNG", "GIF"] {
+            let variant = variants.next().unwrap();
+            assert_eq!(variant.encoding.unwrap().as_str(), Some(encoding));
+            assert_eq!((variant.width, variant.height), (Some(640), Some(480)));
+            assert_eq!(variant.size, None);
+        }
+        assert!(variants.next().is_none());
+    }
+
+    #[test]
+    fn a_damaged_image_properties_document_is_survived() {
+        let xml = br#"<image-properties handle="1234567"><native encoding="JPEG" pixel="1*2"/>"#;
+        for end in 0..=xml.len() {
+            let _ =
+                ImageProperties::parse(&xml[..end]).map(|properties| properties.variants().count());
+        }
+        assert_eq!(ImageProperties::parse(b""), Err(Error::Malformed));
+        for xml in [
+            &b"<image-properties handle=>"[..],
+            b"<image-properties handle=\"12345678\"><native pixel=\"*\" size=\"-1\"/>",
+            b"<image-properties =\"\"><native pixel=\"99999*-\"/>",
+        ] {
+            let properties = ImageProperties::parse(xml).unwrap();
+            assert_eq!(properties.handle, None);
+            assert_eq!(
+                properties.native.unwrap_or_default(),
+                ImageFormat::default()
+            );
+        }
     }
 
     #[test]

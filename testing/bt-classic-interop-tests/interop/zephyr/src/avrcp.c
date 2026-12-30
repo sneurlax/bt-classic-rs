@@ -79,15 +79,9 @@ static uint32_t avrcp_thumbnail_len;
 
 static const uint8_t avrcp_cover_art_properties[] =
 	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-	"<image-properties version=\"1.0\">\n"
-	"<handle>1234567</handle>\n"
-	"<name>cover.jpg</name>\n"
-	"<format>JPEG</format>\n"
-	"<size>400</size>\n"
-	"<width>300</width>\n"
-	"<height>300</height>\n"
-	"<bits-per-pixel>24</bits-per-pixel>\n"
-	"<encoding>JPEG</encoding>\n"
+	"<image-properties version=\"1.0\" handle=\"1234567\">\n"
+	"<native encoding=\"JPEG\" pixel=\"300*300\" size=\"400\"/>\n"
+	"<variant encoding=\"JPEG\" pixel=\"200*200\"/>\n"
 	"</image-properties>";
 static const uint8_t avrcp_cover_art_thumbnail[] = {
 	0xff, 0xd8, 'l', 'i', 'n', 'k', 'e', 'd', '-', 't', 'h', 'u',

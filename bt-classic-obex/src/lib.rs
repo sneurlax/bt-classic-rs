@@ -70,7 +70,7 @@ pub use bearer::{DefaultDualBearer, DualBearer, ObexBearer};
 pub use bip::{
     BipClient, BipClientConfig, BipClientEvent, BipObjectType, BipRequest, BipServer,
     BipServerEvent, COVER_ART_TARGET, COVER_ART_UUID, IMAGE_PROPERTIES_TYPE, IMAGE_TYPE,
-    ImageHandle, ImageProperties, LINKED_THUMBNAIL_TYPE,
+    ImageFormat, ImageHandle, ImageProperties, LINKED_THUMBNAIL_TYPE,
 };
 pub use drive::{drive_obex, drive_obex_for};
 pub use error::Error;

@@ -28,7 +28,7 @@ const PSM: u16 = 0x1001;
 const CHUNK: usize = 256;
 const IMAGE_SIZE: usize = 700;
 const THUMBNAIL: &[u8] = b"\xff\xd8linked-thumbnail\xff\xd9";
-const PROPERTIES: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<image-properties version=\"1.0\">\n<handle>1234567</handle>\n<name>cover.jpg</name>\n<format>JPEG</format>\n<size>700</size>\n<width>300</width>\n<height>300</height>\n<bits-per-pixel>24</bits-per-pixel>\n<encoding>JPEG</encoding>\n</image-properties>";
+const PROPERTIES: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<image-properties version=\"1.0\" handle=\"1234567\">\n<native encoding=\"JPEG\" pixel=\"300*300\" size=\"700\"/>\n<variant encoding=\"JPEG\" pixel=\"200*200\"/>\n<variant encoding=\"PNG\" pixel=\"200*200\"/>\n<variant encoding=\"GIF\" pixel=\"80*60-300*300\"/>\n</image-properties>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClientApp {
@@ -429,8 +429,9 @@ fn bip_client_fetches_properties_image_and_thumbnail_with_srm() {
     assert!(client_completed(&harness, BipObjectType::ImageProperties));
     let properties = ImageProperties::parse(&harness.client_properties).unwrap();
     assert_eq!(properties.handle.unwrap().as_str(), "1234567");
-    assert_eq!(properties.size, Some(IMAGE_SIZE as u32));
-    assert_eq!(properties.format.unwrap().as_str(), Some("JPEG"));
+    let native = properties.native.unwrap();
+    assert_eq!(native.size, Some(IMAGE_SIZE as u32));
+    assert_eq!(native.encoding.unwrap().as_str(), Some("JPEG"));
 
     harness.client.get_image(harness.now, handle, None).unwrap();
     harness.settle();

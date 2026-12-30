@@ -883,9 +883,7 @@ impl<
         #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
         if let Some(hfp) = self.hfp.as_mut() {
             hfp.flush(&mut self.mux);
-            while self.pending.sco.can_defer_send()
-                && let Some(action) = hfp.poll_own_action()
-            {
+            while let Some(action) = hfp.poll_own_action() {
                 action.apply_for(HFP_OWNER, core, now, &mut self.pending)?;
             }
         }
@@ -893,9 +891,7 @@ impl<
         #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
         if let Some(hsp) = self.hsp.as_mut() {
             hsp.flush(&mut self.mux);
-            while self.pending.sco.can_defer_send()
-                && let Some(action) = hsp.poll_own_action()
-            {
+            while let Some(action) = hsp.poll_own_action() {
                 action.apply_for(HSP_OWNER, core, now, &mut self.pending)?;
             }
         }

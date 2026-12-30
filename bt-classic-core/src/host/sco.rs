@@ -36,29 +36,20 @@ impl<
 
     /// Queues one synchronous packet on an established link.
     ///
-    /// HCI synchronous packets are not fragmented. The packet must fit in
-    /// [`Self::max_sco_packet`] and in the link's negotiated TX packet length
-    /// (`tx_packet_length`, reported in [`ScoInfo`]
-    /// from `HCI_Synchronous_Connection_Complete`).
-    /// A payload larger than the negotiated length is rejected with
-    /// [`Error::InvalidParameter`]; a payload that fits the negotiated length
-    /// but exceeds [`Self::max_sco_packet`] is rejected with
-    /// [`Error::BufferTooSmall`]. Returns [`Error::WouldBlock`] when the
-    /// per-link TX queue is full; [`Event::ScoTxReady`] reports when space is
-    /// available again.
+    /// HCI synchronous packets are not fragmented. A payload that exceeds
+    /// [`Self::max_sco_packet`] is rejected with [`Error::BufferTooSmall`].
+    /// Returns [`Error::WouldBlock`] when the per-link TX queue is full;
+    /// [`Event::ScoTxReady`] reports when space is available again.
     ///
     /// An empty payload is accepted: `Data_Total_Length` is a plain one-octet
     /// length with no minimum (Core spec, Vol 4, Part E, section 5.4.3), so a
     /// zero-length synchronous packet is representable and is sent as such.
     ///
-    /// For an SCO link the controller reports `tx_packet_length == 0`
-    /// (Vol 4 Part E §7.7.35 requires zero for SCO links) and does not report
-    /// which HV1/HV2/HV3 packet the Link Manager selected. The profile owns SCO
-    /// packet sizing: it must pass the length matching the negotiated packet
-    /// type and `Voice_Setting` (the HCI payload is in the host input format,
-    /// not the over-air frame size). The core then enforces only the
-    /// `SCO_MTU`/runtime MTU bounds for SCO links; eSCO links additionally
-    /// enforce the negotiated `tx_packet_length`.
+    /// The profile owns the packet sizing. The payload is in the host input
+    /// format, and one HCI packet may cover part of an air packet or several of
+    /// them, so the `tx_packet_length` in [`ScoInfo`] does not bound it: that is
+    /// the eSCO payload on the air (Vol 4 Part E §7.7.35). The controller states
+    /// its own limit in `Synchronous_Data_Packet_Length` (§7.4.5).
     ///
     /// Returns [`Error::Unsupported`] when the controller reported that it does
     /// not support SCO or eSCO over HCI (Vol 4 Part E §7.4.5).
@@ -66,12 +57,6 @@ impl<
         self.require_ready()?;
         if !self.hci.controller_supports_sco_over_hci() {
             return Err(Error::Unsupported);
-        }
-        if let Some(link) = self.sco.link(handle)
-            && link.tx_packet_length != 0
-            && data.len() > usize::from(link.tx_packet_length)
-        {
-            return Err(Error::InvalidParameter);
         }
         if data.len() > self.max_sco_packet() {
             return Err(Error::BufferTooSmall);
@@ -223,11 +208,8 @@ impl<
     /// This is the `SCO_MTU` const generic clamped to the controller's
     /// advertised synchronous MTU. It is zero when the controller does not
     /// support SCO or eSCO over HCI (Vol 4 Part E §7.4.5) or before `Read
-    /// Buffer Size` has supplied the limits. For SCO links the selected
-    /// HV1/HV2/HV3 packet type and the per-packet length are not reported by
-    /// the controller, so the profile must size SCO payloads itself (see
-    /// [`Self::sco_send`]); eSCO links additionally enforce their negotiated
-    /// `tx_packet_length`.
+    /// Buffer Size` has supplied the limits. The profile sizes its payloads
+    /// within this limit (see [`Self::sco_send`]).
     #[must_use]
     pub fn max_sco_packet(&self) -> usize {
         if !self.hci.controller_supports_sco_over_hci() {
@@ -1193,22 +1175,24 @@ mod tests {
     }
 
     #[test]
-    fn sco_send_caps_the_payload_at_the_negotiated_tx_length() {
+    fn the_air_packet_length_does_not_bound_the_hci_payload() {
         let handle = ConnHandle::new(2).unwrap();
         let mut stack = ready_host();
         stack.sco.insert(link(handle, &[])).expect("free SCO slot");
-        stack.sco.link_mut(handle).unwrap().tx_packet_length = 3;
+        // An EV3 link: 30 octets on the air, 60 from the profile.
+        let sco = stack.sco.link_mut(handle).unwrap();
+        (sco.tx_packet_length, sco.rx_packet_length) = (30, 30);
+        while stack.poll_event().is_some() {}
 
-        assert_eq!(stack.sco_send(handle, &[0, 1, 2]), Ok(()));
-        assert_eq!(
-            stack.sco_send(handle, &[0, 1, 2, 3]),
-            Err(Error::InvalidParameter),
-            "the negotiated TX length bounds the payload even below max_sco_packet"
-        );
-
-        // An unreported (zero) negotiated length does not constrain the link.
-        stack.sco.link_mut(handle).unwrap().tx_packet_length = 0;
-        assert_eq!(stack.sco_send(handle, &[0, 1, 2, 3]), Ok(()));
+        assert_eq!(stack.sco_send(handle, &[0; 60]), Ok(()));
+        let header = ScoHeader::new(handle, PacketStatusFlag::CorrectlyReceived);
+        stack
+            .handle_sco_data(Instant::from_micros(0), header, &[0; 60])
+            .unwrap();
+        assert!(matches!(
+            stack.poll_event(),
+            Some(Event::ScoData { data, .. }) if data.len() == 60
+        ));
     }
 
     #[test]
@@ -1238,33 +1222,6 @@ mod tests {
             .poll_sco(&mut out)
             .expect("empty packet needs no output space");
         assert_eq!(tx.data, &[]);
-    }
-
-    #[test]
-    fn handle_sco_data_drops_payloads_over_the_negotiated_rx_length() {
-        let handle = ConnHandle::new(2).unwrap();
-        let mut stack = TestHost::new(HostConfig::default());
-        stack.sco.insert(link(handle, &[])).expect("free SCO slot");
-        stack.sco.link_mut(handle).unwrap().rx_packet_length = 3;
-        while stack.poll_event().is_some() {}
-
-        let header = ScoHeader::new(handle, PacketStatusFlag::CorrectlyReceived);
-        stack
-            .handle_sco_data(Instant::from_micros(0), header, &[1, 2, 3])
-            .unwrap();
-        assert!(matches!(
-            stack.poll_event(),
-            Some(Event::ScoData { handle: delivered, .. }) if delivered == handle
-        ));
-
-        stack
-            .handle_sco_data(Instant::from_micros(0), header, &[1, 2, 3, 4])
-            .unwrap();
-        assert!(
-            stack.poll_event().is_none(),
-            "an oversized inbound payload must not be reported as audio"
-        );
-        assert_eq!(stack.sco_protocol_errors(), 1);
     }
 
     /// Queues an incoming request on one ACL link and returns that handle.

@@ -2486,3 +2486,111 @@ fn unacceptable_reconfiguration_request_keeps_the_channel_open() {
         "the refused request must not change the peer MTU"
     );
 }
+
+/// A peer may lower the MTU of an open Basic channel. An SDU that no longer
+/// fits ends the channel instead of failing `service`, whether it was sent
+/// afterwards or was waiting in the retry queue, and even while another
+/// signaling transaction is in flight on the same link.
+#[test]
+fn an_sdu_above_a_lowered_mtu_closes_the_channel() {
+    for (waiting, busy_signaling) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut pair = open_pair(1024, true);
+        let cid_a = pair.cid_a;
+        let mut pending = PendingActions::default();
+        let sdu = L2capAction::Send {
+            cid: cid_a,
+            data: &[0x5a; 100],
+        };
+        if waiting {
+            // The first SDU occupies the channel, so the second one waits.
+            sdu.apply(&mut pair.a, pair.now, &mut pending).unwrap();
+            sdu.apply(&mut pair.a, pair.now, &mut pending).unwrap();
+        }
+
+        let mut request = Vec::new();
+        request.extend_from_slice(&cid_a.raw().to_le_bytes());
+        request.extend_from_slice(&0u16.to_le_bytes());
+        request.extend_from_slice(&[0x01, 0x02]); // MTU option
+        request.extend_from_slice(&48u16.to_le_bytes());
+        inject_signaling(
+            &mut pair.a,
+            pair.now,
+            pair.handle,
+            &signal_command(0x04, 40, &request),
+        );
+        if waiting {
+            assert_eq!(poll_pdu(&mut pair.a, &pair.ca, pair.now).len(), 104);
+        }
+        let response = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+        assert_eq!(response[4], 0x05, "expected a Configure Response");
+        let reverse = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+        assert_eq!(reverse[4], 0x04, "expected a Configure Request");
+        let mut acceptance = Vec::new();
+        acceptance.extend_from_slice(&cid_a.raw().to_le_bytes());
+        acceptance.extend_from_slice(&[0; 4]);
+        inject_signaling(
+            &mut pair.a,
+            pair.now,
+            pair.handle,
+            &signal_command(0x05, reverse[5], &acceptance),
+        );
+        let info = pair.a.l2cap_channel(cid_a).expect("channel is visible");
+        assert_eq!(
+            (info.state, info.remote_mtu),
+            (ChannelState::Open, Some(48))
+        );
+
+        let busy_connect = if busy_signaling {
+            // Start an unrelated signaling request so the link's signaling slot
+            // is occupied when the oversized send triggers teardown.
+            let other_psm = bt_classic_core::Psm::new(0x1005).unwrap();
+            let other_cid = pair
+                .a
+                .l2cap_connect(pair.now, pair.handle, other_psm)
+                .unwrap();
+            let conn_req = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+            assert_eq!(conn_req[4], 0x02, "expected a Connection Request");
+            Some((conn_req[5], other_cid))
+        } else {
+            None
+        };
+
+        if waiting {
+            pending.retry(&mut pair.a, pair.now).unwrap();
+        } else {
+            sdu.apply(&mut pair.a, pair.now, &mut pending).unwrap();
+        }
+
+        if let Some((id, other_cid)) = busy_connect {
+            assert_eq!(
+                pair.a.l2cap_channel(cid_a).map(|info| info.state),
+                Some(ChannelState::WaitDisconnect)
+            );
+            // A smaller SDU submitted while disconnect is deferred must be
+            // discarded instead of slipping out ahead of teardown.
+            L2capAction::Send {
+                cid: cid_a,
+                data: &[0x11; 8],
+            }
+            .apply(&mut pair.a, pair.now, &mut pending)
+            .unwrap();
+            assert!(
+                pair.a.poll_acl(&mut [0u8; 64]).is_none(),
+                "disconnect waits for the in-flight signaling request"
+            );
+            let mut reject = Vec::new();
+            reject.extend_from_slice(&0u16.to_le_bytes()); // dcid
+            reject.extend_from_slice(&other_cid.raw().to_le_bytes());
+            reject.extend_from_slice(&0x0002u16.to_le_bytes()); // PSM not supported
+            reject.extend_from_slice(&0u16.to_le_bytes());
+            inject_signaling(
+                &mut pair.a,
+                pair.now,
+                pair.handle,
+                &signal_command(0x03, id, &reject),
+            );
+        }
+        let request = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+        assert_eq!(request[4], 0x06, "expected a Disconnection Request");
+    }
+}

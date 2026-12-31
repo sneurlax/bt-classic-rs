@@ -171,6 +171,14 @@ stateDiagram-v2
 - A reconfiguration request that omits MTU or the Retransmission and Flow
   Control option keeps the previously agreed peer MTU/mode and segmentation
   parameters (§4.4); only an initial configuration falls back to the defaults.
+- The peer may lower the MTU of a Basic channel. `l2cap_send` returns
+  `InvalidParameter` for an SDU that no longer fits, and `PendingL2cap` closes
+  the channel (deferring the disconnect if signaling is busy) and discards
+  remaining queued sends for that channel: the SDU has left the queue of its
+  profile, and the stream is broken without it. Likewise, if a peer negotiates
+  or lowers the SDP channel's MTU below a valid typed SDP request or
+  continuation PDU, the core aborts the request and disconnects the SDP channel
+  rather than returning `InvalidParameter` out of `service`.
 - Once an ERTM channel has reached `Open`, only the Retransmission and Monitor
   timeout fields may change in a reconfiguration; every other ERTM parameter is
   fixed (Vol 3 Part A §5.4). A request that changes the mode (handled by the

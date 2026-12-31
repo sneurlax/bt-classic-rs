@@ -289,10 +289,14 @@ pub trait Application {
         Ok(())
     }
 
-    /// Reports a malformed or unexpected controller packet.
+    /// Reports a malformed or unexpected controller packet, or a [`HostAction`]
+    /// the host refused.
     ///
     /// The default implementation ignores it; the runner keeps running either
-    /// way because rejecting one packet does not corrupt the host.
+    /// way because rejecting one packet does not corrupt the host, and a refused
+    /// action is usually one that came too late: the peer ended the link or the
+    /// pairing first (`NotFound`), a disconnect or negative reply is already in
+    /// flight (`WouldBlock`), or the HCI command queue is full (`NoResources`).
     fn handle_core_error(&mut self, error: CoreError) {
         let _ = error;
     }
@@ -518,7 +522,7 @@ pub enum Error<E> {
     #[display("transport error: {_0}")]
     #[from(skip)]
     Transport(E),
-    /// The core rejected a packet or an application action.
+    /// The application service pass or command encoding returned a core error.
     #[display("host error: {_0}")]
     Host(CoreError),
 }
@@ -753,8 +757,8 @@ where
     A: Application<Host = S>,
     B: BufferSet,
 {
-    /// Runs until the transport fails, the host rejects an action, or
-    /// [`Application::finished`] returns `true`.
+    /// Runs until the transport fails, [`Application::service`] returns an error,
+    /// or [`Application::finished`] returns `true`.
     ///
     /// The runner writes while a read waits for the controller, and it polls both.
     /// A transport may lock its bus for one transfer. Its read must not keep a
@@ -834,7 +838,9 @@ where
                 app.service(now, host).map_err(Error::Host)?;
                 let mut run_again = false;
                 while let Some(action) = app.poll_host_action() {
-                    apply_host_action(host, action).map_err(Error::Host)?;
+                    if let Err(error) = apply_host_action(host, action) {
+                        app.handle_core_error(error);
+                    }
                     run_again = true;
                 }
 

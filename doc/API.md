@@ -266,7 +266,8 @@ packets, then selects between controller input and the earliest deadline.
 `Application` forwards core events to profile facades, supplies profile
 deadlines and actions, and can queue `HostAction` values (a pairing decision or
 a disconnect) that the runner applies after `service`, when the borrowing event
-is gone. `Actions` wraps the core `Driver`. See the
+is gone. An action that the host refuses, usually because the peer was faster,
+is reported to `handle_core_error`. `Actions` wraps the core `Driver`. See the
 [`bt-classic-embassy` README](../bt-classic-embassy/README.md), the
 [`bt-classic-embassy` rustdoc](https://docs.rs/bt-classic-embassy/latest/bt_classic_embassy/),
 and [Architecture](ARCHITECTURE.md#bt-classic-embassy-adapter).

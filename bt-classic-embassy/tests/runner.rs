@@ -1598,3 +1598,123 @@ fn blocking_runner_holds_a_busy_packet_until_it_is_written() {
         .collect();
     assert_eq!(resets.len(), 1, "Reset must be delivered exactly once");
 }
+
+/// Asks for late and duplicate host actions, then verifies that the runner
+/// keeps servicing subsequent connections and events.
+struct LateActions {
+    connect_requested: bool,
+    actions: Vec<HostAction>,
+    refused: Vec<bt_core::Error>,
+    serviced_after_refusal: bool,
+}
+
+impl LateActions {
+    fn new() -> Self {
+        Self {
+            connect_requested: false,
+            actions: Vec::new(),
+            refused: Vec::new(),
+            serviced_after_refusal: false,
+        }
+    }
+}
+
+impl Application for LateActions {
+    type Host = DefaultHost;
+
+    fn handle_event(&mut self, _now: Instant, event: RoutedEvent<'_>) {
+        match &event.event {
+            Event::Ready { .. } => {
+                self.actions.push(HostAction::Disconnect {
+                    handle: ConnHandle::new(2).unwrap(),
+                    reason: DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION,
+                });
+                self.actions.push(HostAction::RejectPairing {
+                    addr: PEER,
+                    reason: IoCapabilityNegativeReplyReason::AUTHENTICATION_FAILURE,
+                });
+            }
+            Event::Connected { handle, .. } => {
+                // Two back-to-back disconnects on a live link: the first
+                // succeeds and the second is refused with `WouldBlock`.
+                for _ in 0..2 {
+                    self.actions.push(HostAction::Disconnect {
+                        handle: *handle,
+                        reason: DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn service(&mut self, now: Instant, host: &mut Self::Host) -> Result<(), bt_core::Error> {
+        if self.refused.len() == 2 && !self.connect_requested {
+            self.connect_requested = true;
+            host.connect(now, PEER)?;
+        } else if self.refused.len() == 3 {
+            self.serviced_after_refusal = true;
+        }
+        Ok(())
+    }
+
+    fn poll_host_action(&mut self) -> Option<HostAction> {
+        if self.actions.is_empty() {
+            None
+        } else {
+            Some(self.actions.remove(0))
+        }
+    }
+
+    fn handle_core_error(&mut self, error: bt_core::Error) {
+        self.refused.push(error);
+    }
+
+    fn finished(&self) -> bool {
+        self.serviced_after_refusal
+    }
+}
+
+#[test]
+fn a_refused_host_action_is_reported_and_not_fatal() {
+    let expected = vec![
+        bt_core::Error::NotFound,
+        bt_core::Error::NotFound,
+        bt_core::Error::WouldBlock,
+    ];
+    let host = || DefaultHost::new(HostConfig::default());
+
+    let mut runner = Runner::new(host(), FakeTransport::new(), LateActions::new());
+    let result = block_on(with_timeout(Duration::from_secs(2), runner.run()));
+    assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+    assert_eq!(runner.app().refused, expected);
+    assert!(runner.app().serviced_after_refusal);
+    assert!(runner.transport().outbound().iter().any(|(kind, body)| {
+        *kind == PacketKind::Cmd as u8 && body[0..2] == op::DISCONNECT.to_le_bytes()
+    }));
+
+    let mut runner = BlockingRunner::new(host(), BlockingFake::new(), LateActions::new());
+    for millis in 0..1_000 {
+        runner
+            .step(Instant::from_micros(millis * 1_000))
+            .expect("blocking step");
+        if runner.is_finished() {
+            break;
+        }
+    }
+    assert!(runner.is_finished());
+    assert_eq!(runner.app().refused, expected);
+    assert!(runner.app().serviced_after_refusal);
+    assert!(
+        runner
+            .transport()
+            .state
+            .lock()
+            .unwrap()
+            .outbound
+            .iter()
+            .any(|(kind, body)| {
+                *kind == PacketKind::Cmd as u8 && body[0..2] == op::DISCONNECT.to_le_bytes()
+            })
+    );
+}

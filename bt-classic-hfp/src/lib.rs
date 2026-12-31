@@ -741,6 +741,11 @@ pub enum HfpEvent {
         indicators: Indicators,
     },
     /// The call state derived from the indicators changed.
+    ///
+    /// A gateway reports [`CallState::ActiveAndHeld`] once more when the
+    /// hands-free unit swaps the two calls. `AT+CHLD=0` (end the held call),
+    /// `AT+CHLD=1` (end the active one) and `AT+CHLD=3` (join them) all lead to
+    /// [`CallState::Active`]. The event does not say which of them it was.
     CallState {
         /// ACL connection handle.
         handle: ConnHandle,

@@ -54,7 +54,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpHandsFree<'a, SCO_PACK
         self.engine.answer(now)
     }
 
-    /// Hangs up with `AT+CHUP`.
+    /// Ends the active call, or one that is being set up, with `AT+CHUP`.
+    ///
+    /// That command has no effect on a held call. [`Self::release`] ends it.
     pub fn hang_up(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.hang_up(now)
     }
@@ -69,12 +71,15 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpHandsFree<'a, SCO_PACK
         self.engine.redial(now)
     }
 
-    /// Puts the active call on hold with `AT+CHLD=2`.
+    /// Puts the active call on hold and resumes a held one, with `AT+CHLD=2`.
     pub fn hold(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.hold(now)
     }
 
-    /// Releases held calls and accepts a waiting call with `AT+CHLD=0`.
+    /// Ends the held call with `AT+CHLD=0`.
+    ///
+    /// A phone also rejects a waiting call with this command. The gateway of this
+    /// library has no state for one. It answers `OK` and does nothing.
     pub fn release(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.release(now)
     }

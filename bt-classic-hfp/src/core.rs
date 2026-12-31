@@ -318,7 +318,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
         self.engine.answer(now)
     }
 
-    /// Hangs up the active call.
+    /// Hangs up.
+    ///
+    /// The Audio Gateway ends every call. The Hands-Free unit ends the active call,
+    /// or one that is being set up, and [`Self::release`] ends a held one.
     pub fn hang_up(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.hang_up(now)
     }
@@ -333,12 +336,15 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
         self.engine.redial(now)
     }
 
-    /// Puts the active call on hold.
+    /// Puts the active call on hold and resumes a held one.
     pub fn hold(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.hold(now)
     }
 
-    /// Releases held calls and accepts a waiting call.
+    /// Ends the held call.
+    ///
+    /// A phone also rejects a waiting call with this command. The gateway of this
+    /// library has no state for one and does nothing.
     pub fn release(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.release(now)
     }

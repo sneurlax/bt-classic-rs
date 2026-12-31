@@ -1210,6 +1210,60 @@ fn hands_free_dials_a_number() {
     assert_eq!(harness.agent.call_state(), CallState::Idle);
 }
 
+/// HFP 1.6 sections 4.31.2 and 4.33.2. Swapping the calls is reported although
+/// the value stays the same, and `AT+CHUP` has no effect on a held call.
+#[test]
+fn hands_free_controls_an_active_and_a_held_call() {
+    use CallState::{Active, ActiveAndHeld, Held, Idle};
+    for (state, command, next, reports) in [
+        (ActiveAndHeld, "AT+CHLD=0\r", Active, &["+CIEV: 4,0"][..]),
+        (ActiveAndHeld, "AT+CHLD=1\r", Active, &["+CIEV: 4,0"]),
+        (ActiveAndHeld, "AT+CHLD=2\r", ActiveAndHeld, &["+CIEV: 4,1"]),
+        (ActiveAndHeld, "AT+CHLD=3\r", Active, &["+CIEV: 4,0"]),
+        (ActiveAndHeld, "AT+CHUP\r", Held, &["+CIEV: 4,2"]),
+        (Held, "AT+CHLD=0\r", Idle, &["+CIEV: 2,0", "+CIEV: 4,0"]),
+        (Held, "AT+CHLD=1\r", Active, &["+CIEV: 4,0"]),
+        (Held, "AT+CHLD=2\r", Active, &["+CIEV: 4,0"]),
+        (Held, "AT+CHLD=3\r", Active, &["+CIEV: 4,0"]),
+        (Held, "AT+CHUP\r", Held, &[]),
+    ] {
+        let mut harness = Harness::new();
+        harness.wait_for_slc();
+        let now = harness.pair.now;
+        harness.agent.set_call_state(now, Active).unwrap();
+        harness.wait_for_audio();
+        harness.agent.set_call_state(now, state).unwrap();
+        harness.drive();
+        harness.agent_events.clear();
+        harness.at_trace.clear();
+
+        harness.inject_at_from_hands_free(command.as_bytes());
+        harness.drive();
+        let told: Vec<_> = harness
+            .agent_events
+            .iter()
+            .filter_map(|event| match event {
+                HfpEvent::CallState { state, .. } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        let expected: &[_] = if reports.is_empty() { &[] } else { &[next] };
+        assert_eq!(told, expected, "{command:?} in {state:?}");
+        let sent: Vec<_> = harness
+            .at_lines(AtOrigin::AudioGateway)
+            .filter(|line| line.starts_with(b"+CIEV"))
+            .map(String::from_utf8_lossy)
+            .collect();
+        assert_eq!(sent, reports, "{command:?} in {state:?}");
+        assert_eq!(harness.agent.call_state(), next);
+        assert_eq!(harness.hands_free.call_state(), next);
+        assert_eq!(
+            harness.agent.is_audio_active(),
+            matches!(next, Active | ActiveAndHeld)
+        );
+    }
+}
+
 #[test]
 fn security_is_required_before_discovery() {
     let mut config = HfpConfig::hands_free();

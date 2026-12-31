@@ -11,9 +11,10 @@ use bt_core::{debug, info, warn};
 use bt_core::collections::{Deque, Vec};
 
 use bt_classic_core::{
-    ChannelDirection, ChannelId, ConnectionResult, CoreEventHandler, DefaultHost, Event, HostOps,
-    L2capAction, L2capEvent, LinkEvent, OwnerId, Psm, Registrar, SdpEvent, SecurityState, Timeline,
-    sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ChannelDirection, ChannelId, ChannelSetup, ConnectionResult, CoreEventHandler, DefaultHost,
+    Event, HostOps, L2capAction, L2capChannelParams, L2capEvent, LinkEvent, OpenedChannel, OwnerId,
+    Psm, Registrar, SdpEvent, SecurityState, Timeline, sdp::SDP_PSM, sdp::SdpProbe,
+    sdp::SdpProbeOutcome,
 };
 use bt_core::{BdAddr, ConnHandle, Error as CoreError, Instant, Status};
 
@@ -56,10 +57,14 @@ struct HostLink<const DESCRIPTOR: usize> {
     connect_requested: bool,
     security: SecurityState,
     awaiting_security: bool,
+    setup: ChannelSetup,
     control: Option<ChannelId>,
     interrupt: Option<ChannelId>,
     mtu: u16,
     discovery: SdpProbe<RecordInfo>,
+    sdp_sent: bool,
+    sdp_aborted: u8,
+    sdp_closing: Option<ChannelId>,
     info: Option<RecordInfo>,
     descriptor: Vec<u8, DESCRIPTOR>,
     report_ids: bool,
@@ -80,10 +85,14 @@ impl<const DESCRIPTOR: usize> HostLink<DESCRIPTOR> {
             connect_requested: false,
             security: SecurityState::NONE,
             awaiting_security: false,
+            setup: ChannelSetup::new(),
             control: None,
             interrupt: None,
             mtu: 0,
             discovery: hid_sdp::discovery().with_max_bytes(config.sdp_max_bytes),
+            sdp_sent: false,
+            sdp_aborted: 0,
+            sdp_closing: None,
             info: None,
             descriptor: Vec::new(),
             report_ids: config.report_ids.unwrap_or(false),
@@ -96,17 +105,11 @@ impl<const DESCRIPTOR: usize> HostLink<DESCRIPTOR> {
         }
     }
 
-    fn reset_connection(&mut self) {
-        self.control = None;
-        self.interrupt = None;
-        self.mtu = 0;
-        // The device starts every HID connection in report protocol.
-        self.protocol = Protocol::Report;
-        self.idle = 0;
-        self.pending.clear();
-        self.deadline = None;
-        self.connected_emitted = false;
-        self.state = HidState::Idle;
+    const fn is_open(&self, psm: u16) -> bool {
+        match psm {
+            CONTROL_CHANNEL_PSM => self.control.is_some(),
+            _ => self.interrupt.is_some(),
+        }
     }
 
     fn connected(&self) -> Option<HidChannels> {
@@ -311,7 +314,8 @@ impl<
     /// The ACL link must already be established; an application normally calls
     /// this from the `Event::Connected` handler, or once
     /// [`bt_classic_core::SecurityManager::is_ready`] returns `true`. Discovery
-    /// starts as soon as the link meets the configured security.
+    /// starts as soon as the link meets the configured security. After
+    /// [`Self::disconnect`] it starts once the old channels are closed.
     ///
     /// Call it for every link, because the host forgets a device when its link
     /// goes down. The channels of a device that connects by itself are accepted
@@ -320,6 +324,15 @@ impl<
         self.now = now;
         let index = self.link_index_or_insert(handle)?;
         self.links[index].connect_requested = true;
+        if self.links[index].state == HidState::Disconnecting {
+            return Ok(());
+        }
+        if self.links[index].sdp_closing.is_some() {
+            if self.links[index].deadline.is_none() {
+                self.links[index].set_deadline(self.now, self.config.connect_timeout);
+            }
+            return Ok(());
+        }
         if !self.security_satisfied(index) {
             self.require_security(index);
             return Ok(());
@@ -328,6 +341,11 @@ impl<
             || self.links[index].connected_emitted
             || (self.links[index].state == HidState::Connecting && self.links[index].info.is_some())
         {
+            if self.links[index].state == HidState::Connecting
+                && self.links[index].deadline.is_none()
+            {
+                self.links[index].set_deadline(self.now, self.config.connect_timeout);
+            }
             debug!("hidp", "connect deferred", |line| {
                 line.text(if self.links[index].discovery.is_active() {
                     "discovery already active"
@@ -347,13 +365,28 @@ impl<
         self.begin_discovery(index)
     }
 
-    /// Closes both HID channels on `handle`.
+    /// Closes both HID channels on `handle`, also when they are still opening.
     pub fn disconnect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
         let index = self.link_index(handle).ok_or(Error::NotFound)?;
+        self.links[index].connect_requested = false;
+        self.links[index].deadline = None;
+        self.actions.retain(|action| !action.sdp_pending(handle));
+        if let Some(sdp_cid) = self.links[index].discovery.cid() {
+            self.links[index].sdp_sent = false;
+            self.links[index].discovery.abort(handle);
+            self.drain_sdp_with_cid(index, Some(sdp_cid))?;
+        } else {
+            self.links[index].discovery.reset();
+            if core::mem::take(&mut self.links[index].sdp_sent) {
+                self.links[index].sdp_aborted =
+                    self.links[index].sdp_aborted.saturating_add(1).min(2);
+            }
+        }
+        self.give_up_opening(index)?;
         let control = self.links[index].control;
         let interrupt = self.links[index].interrupt;
-        if control.is_none() && interrupt.is_none() {
+        if control.is_none() && interrupt.is_none() && self.links[index].sdp_closing.is_none() {
             self.links[index].state = HidState::Idle;
             return Ok(());
         }
@@ -576,8 +609,10 @@ impl<
                 self.drain_sdp(index)
             }
             SdpEvent::Complete { .. } => {
+                self.links[index].sdp_sent = false;
+                let prev_cid = self.links[index].discovery.cid();
                 let result = self.links[index].discovery.handle_event(event);
-                self.drain_sdp(index)?;
+                self.drain_sdp_with_cid(index, prev_cid)?;
                 match result {
                     Ok(SdpProbeOutcome::Complete { info, .. }) => {
                         self.links[index].info = Some(info);
@@ -591,20 +626,18 @@ impl<
                             "SDP discovery failed",
                             text("no usable HID service record")
                         );
-                        self.links[index].state = HidState::Idle;
-                        self.links[index].deadline = None;
-                        self.emit(QueuedEvent::Error(error));
+                        self.search_failed(index, error);
                         Err(error)
                     }
                 }
             }
             SdpEvent::Error { .. } => {
+                self.links[index].sdp_sent = false;
+                let prev_cid = self.links[index].discovery.cid();
                 if let Err(error) = self.links[index].discovery.handle_event(event) {
-                    self.drain_sdp(index)?;
+                    self.drain_sdp_with_cid(index, prev_cid)?;
                     let error = Error::from(error);
-                    self.links[index].state = HidState::Idle;
-                    self.links[index].deadline = None;
-                    self.emit(QueuedEvent::Error(error));
+                    self.search_failed(index, error);
                     return Err(error);
                 }
                 Ok(())
@@ -641,17 +674,8 @@ impl<
                 "connection timeout",
                 text("tearing down the HID channels")
             );
-            let was_connected = self.links[index].connected_emitted;
-            let control = self.links[index].control;
-            let interrupt = self.links[index].interrupt;
-            self.links[index].reset_connection();
-            self.links[index].discovery.reset();
-            if let Some(cid) = control {
-                let _ = self.push_action(QueuedAction::L2capDisconnect(cid));
-            }
-            if let Some(cid) = interrupt {
-                let _ = self.push_action(QueuedAction::L2capDisconnect(cid));
-            }
+            let was_connected = core::mem::take(&mut self.links[index].connected_emitted);
+            let _ = self.disconnect(now, handle);
             if was_connected {
                 self.emit(QueuedEvent::Disconnected {
                     handle,
@@ -687,6 +711,20 @@ impl<
         while let Some(action) = self.actions.pop_front() {
             match action {
                 QueuedAction::SdpConnect(handle) => {
+                    let Some(index) = self.link_index(handle) else {
+                        continue;
+                    };
+                    if !self.links[index].discovery.is_active()
+                        || self.links[index].discovery.cid().is_some()
+                    {
+                        continue;
+                    }
+                    if self.links[index].sdp_sent {
+                        self.links[index].sdp_aborted = 1;
+                    } else {
+                        self.links[index].sdp_aborted = self.links[index].sdp_aborted.min(1);
+                    }
+                    self.links[index].sdp_sent = true;
                     return Some(L2capAction::SdpConnect { handle });
                 }
                 QueuedAction::SdpSearch(handle) => {
@@ -710,6 +748,9 @@ impl<
                     psm,
                     params,
                 } => {
+                    if let Some(index) = self.link_index(handle) {
+                        self.links[index].setup.sent(psm);
+                    }
                     return Some(L2capAction::Connect {
                         handle,
                         psm,
@@ -939,12 +980,11 @@ impl<
                 result: ConnectionResult::SecurityBlock,
             });
         }
-        let taken = if psm == CONTROL_CHANNEL_PSM {
-            self.links[index].control.is_some()
-        } else {
-            self.links[index].interrupt.is_some()
-        };
-        if taken {
+        let link = &mut self.links[index];
+        if link.state == HidState::Disconnecting
+            || link.is_open(psm)
+            || !link.setup.accept(psm, cid)
+        {
             return self.push_action(QueuedAction::L2capReject {
                 cid,
                 result: ConnectionResult::NoResourcesAvailable,
@@ -957,7 +997,6 @@ impl<
         };
         if self.links[index].state != HidState::Connected {
             self.links[index].state = HidState::Connecting;
-            self.links[index].connect_requested = true;
         }
         self.push_action(QueuedAction::L2capAccept { cid, params })
     }
@@ -977,6 +1016,18 @@ impl<
             let Some(index) = self.link_index(handle) else {
                 return Ok(());
             };
+            if !self.links[index].discovery.is_active() {
+                if self.links[index].sdp_aborted > 0 {
+                    self.links[index].sdp_aborted = 0;
+                    self.links[index].sdp_closing = Some(cid);
+                    return self.push_action(QueuedAction::SdpDisconnect(handle));
+                }
+                return Ok(());
+            }
+            self.actions
+                .retain(|action| !matches!(action, QueuedAction::SdpConnect(h) if *h == handle));
+            self.links[index].sdp_aborted = 0;
+            self.links[index].sdp_sent = false;
             self.links[index]
                 .discovery
                 .on_channel_opened(handle, cid, psm, direction);
@@ -989,10 +1040,54 @@ impl<
         let Some(index) = self.link_index(handle) else {
             return Ok(());
         };
-        if psm == CONTROL_CHANNEL_PSM {
-            self.links[index].control = Some(cid);
+        match self.links[index]
+            .setup
+            .on_channel_opened(cid, psm, direction)
+        {
+            OpenedChannel::Wanted => {}
+            OpenedChannel::Unwanted => {
+                return self.push_action(QueuedAction::L2capDisconnect(cid));
+            }
+            OpenedChannel::Unknown => return Ok(()),
+        }
+        // Both sides may have opened this channel. Both ends keep the one of the
+        // host.
+        let link = &mut self.links[index];
+        let slot = if psm == CONTROL_CHANNEL_PSM {
+            &mut link.control
         } else {
-            self.links[index].interrupt = Some(cid);
+            &mut link.interrupt
+        };
+        let surplus = if direction == ChannelDirection::Inbound && slot.is_some() {
+            Some(cid)
+        } else {
+            slot.replace(cid)
+        };
+        if let Some(surplus) = surplus {
+            link.setup.close(surplus);
+            if surplus != cid {
+                for message in self.out.iter_mut() {
+                    if message.cid == surplus {
+                        message.cid = cid;
+                    }
+                }
+            }
+            self.push_action(QueuedAction::L2capDisconnect(surplus))?;
+        }
+        if surplus == Some(cid) {
+            return self.maybe_connected(index);
+        }
+        if direction == ChannelDirection::Inbound && self.links[index].setup.cancel_queued(psm) {
+            self.actions.retain(|action| {
+                !matches!(
+                    action,
+                    QueuedAction::L2capConnect {
+                        handle: link_handle,
+                        psm: queued,
+                        ..
+                    } if *link_handle == handle && *queued == psm
+                )
+            });
         }
         self.links[index].mtu = mtu;
         info!(
@@ -1012,7 +1107,6 @@ impl<
             HidState::Idle | HidState::WaitingForLink
         ) {
             self.links[index].state = HidState::Connecting;
-            self.links[index].connect_requested = true;
         }
 
         if psm == CONTROL_CHANNEL_PSM
@@ -1023,11 +1117,7 @@ impl<
             let Some(info) = self.links[index].info else {
                 return Err(Error::NotFound);
             };
-            self.push_action(QueuedAction::L2capConnect {
-                handle,
-                psm: info.interrupt_psm,
-                params: self.config.interrupt_params,
-            })?;
+            self.queue_connect(index, info.interrupt_psm, self.config.interrupt_params)?;
         }
 
         self.maybe_connected(index)
@@ -1041,49 +1131,158 @@ impl<
         direction: ChannelDirection,
         reason: Status,
     ) -> Result<(), Error> {
-        for index in 0..self.links.len() {
-            if self.links[index].handle != handle {
-                continue;
-            }
-            if self.links[index]
-                .discovery
-                .on_channel_closed(handle, cid, psm, direction)
-                .is_err()
+        if psm == SDP_PSM {
+            if direction == ChannelDirection::Outbound
+                && let Some(index) = self.link_index(handle)
             {
-                self.links[index].state = HidState::Idle;
-                self.links[index].deadline = None;
-                self.emit(QueuedEvent::Error(Error::NotFound));
+                if self.links[index].sdp_closing == Some(cid) {
+                    self.links[index].sdp_closing = None;
+                    if self.links[index].state == HidState::Disconnecting {
+                        if self.links[index].control.is_none()
+                            && self.links[index].interrupt.is_none()
+                        {
+                            self.links[index].state = HidState::Idle;
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    if self.links[index].connect_requested {
+                        return self.connect(self.now, handle);
+                    }
+                    return Ok(());
+                }
+                if self.links[index].discovery.cid().is_none() && self.links[index].sdp_aborted > 0
+                {
+                    self.links[index].sdp_aborted -= 1;
+                    return Ok(());
+                }
+                self.links[index].sdp_sent = false;
+                if self.links[index]
+                    .discovery
+                    .on_channel_closed(handle, cid, psm, direction)
+                    .is_err()
+                {
+                    self.actions.retain(|action| !action.sdp_pending(handle));
+                    self.search_failed(index, Error::NotFound);
+                }
             }
+            return Ok(());
         }
 
-        let Some(index) = self
-            .links
-            .iter()
-            .position(|link| link.channel(cid).is_some())
-        else {
+        if psm != CONTROL_CHANNEL_PSM && psm != INTERRUPT_CHANNEL_PSM {
+            return Ok(());
+        }
+        let Some(index) = self.link_index(handle) else {
             return Ok(());
         };
-        let handle = self.links[index].handle;
+        let link = &mut self.links[index];
+        if link.control == Some(cid) || link.interrupt == Some(cid) {
+            link.setup.close(cid);
+        }
+        let refused = link.setup.on_channel_closed(cid, psm, direction);
+        if link.control == Some(cid) {
+            link.control = None;
+        } else if link.interrupt == Some(cid) {
+            link.interrupt = None;
+        } else if !refused || link.is_open(psm) {
+            return self.on_accepted_channel_closed(index);
+        }
         info!(
             "hidp",
             "channel down",
             u16("cid", cid.raw()),
             u8("reason", reason.raw())
         );
-        let was_connected = self.links[index].connected_emitted;
-        let other = if self.links[index].control == Some(cid) {
-            self.links[index].interrupt
-        } else {
-            self.links[index].control
-        };
-        self.links[index].reset_connection();
-        if let Some(other) = other {
-            let _ = self.push_action(QueuedAction::L2capDisconnect(other));
+
+        // One channel is useless without the other.
+        let disconnecting = link.state == HidState::Disconnecting;
+        for other in [link.control.take(), link.interrupt.take()]
+            .into_iter()
+            .flatten()
+        {
+            self.links[index].setup.close(other);
+            if !disconnecting {
+                let _ = self.push_action(QueuedAction::L2capDisconnect(other));
+            }
         }
-        if was_connected {
+        let _ = self.give_up_opening(index);
+        let link = &mut self.links[index];
+        link.mtu = 0;
+        // The device starts every HID connection in report protocol.
+        link.protocol = Protocol::Report;
+        link.idle = 0;
+        if link.discovery.is_active() {
+            // The device ended its own attempt. The one of `connect` goes on.
+            link.state = HidState::Discovering;
+            return Ok(());
+        }
+        link.pending.clear();
+        link.deadline = None;
+        let was_connected = core::mem::take(&mut link.connected_emitted);
+        if disconnecting && link.sdp_closing.is_some() {
+            if was_connected {
+                self.emit(QueuedEvent::Disconnected { handle, reason });
+            }
+            return Ok(());
+        }
+        link.state = HidState::Idle;
+        let requested = core::mem::take(&mut link.connect_requested);
+        // `connect` was called after `disconnect`.
+        let restart = disconnecting && requested;
+        if was_connected || (requested && !restart) {
             self.emit(QueuedEvent::Disconnected { handle, reason });
         }
+        if restart {
+            return self.connect(self.now, handle);
+        }
         Ok(())
+    }
+
+    /// Handles the end of an attempt of the device that did not get as far as an
+    /// open channel. A `connect` that relied on it starts over.
+    fn on_accepted_channel_closed(&mut self, index: usize) -> Result<(), Error> {
+        let link = &mut self.links[index];
+        if link.state == HidState::Connecting
+            && link.control.is_some()
+            && link.interrupt.is_some()
+            && !link.setup.is_opening()
+        {
+            return self.maybe_connected(index);
+        }
+        if link.state != HidState::Connecting
+            || link.control.is_some()
+            || link.interrupt.is_some()
+            || link.setup.is_opening()
+        {
+            return Ok(());
+        }
+        if link.discovery.is_active() {
+            link.state = HidState::Discovering;
+            return Ok(());
+        }
+        link.state = HidState::Idle;
+        if link.connect_requested {
+            let handle = link.handle;
+            return self.connect(self.now, handle);
+        }
+        Ok(())
+    }
+
+    /// Stops waiting for channels that are still opening.
+    fn give_up_opening(&mut self, index: usize) -> Result<(), Error> {
+        let handle = self.links[index].handle;
+        self.actions.retain(|action| !action.connects(handle));
+        while let Some(cid) = self.links[index].setup.give_up() {
+            self.push_action(QueuedAction::L2capDisconnect(cid))?;
+        }
+        Ok(())
+    }
+
+    fn search_failed(&mut self, index: usize, error: Error) {
+        self.links[index].state = HidState::Idle;
+        self.links[index].deadline = None;
+        self.links[index].connect_requested = false;
+        self.emit(QueuedEvent::Error(error));
     }
 
     fn begin_discovery(&mut self, index: usize) -> Result<(), Error> {
@@ -1103,7 +1302,6 @@ impl<
     }
 
     fn begin_connect(&mut self, index: usize) -> Result<(), Error> {
-        let handle = self.links[index].handle;
         let Some(info) = self.links[index].info else {
             return Err(Error::NotFound);
         };
@@ -1124,21 +1322,31 @@ impl<
             return self.maybe_connected(index);
         }
         if control.is_some() {
-            return self.push_action(QueuedAction::L2capConnect {
-                handle,
-                psm: info.interrupt_psm,
-                params: self.config.interrupt_params,
-            });
+            return self.queue_connect(index, info.interrupt_psm, self.config.interrupt_params);
         }
+        self.queue_connect(index, info.control_psm, self.config.control_params)
+    }
+
+    fn queue_connect(
+        &mut self,
+        index: usize,
+        psm: u16,
+        params: L2capChannelParams,
+    ) -> Result<(), Error> {
+        let handle = self.links[index].handle;
+        self.links[index].setup.request(psm);
         self.push_action(QueuedAction::L2capConnect {
             handle,
-            psm: info.control_psm,
-            params: self.config.control_params,
+            psm,
+            params,
         })
     }
 
     fn maybe_connected(&mut self, index: usize) -> Result<(), Error> {
-        if self.links[index].state != HidState::Connecting || self.links[index].info.is_none() {
+        if self.links[index].state != HidState::Connecting
+            || self.links[index].info.is_none()
+            || self.links[index].setup.is_opening()
+        {
             return Ok(());
         }
         let Some(channels) = self.links[index].connected() else {
@@ -1212,12 +1420,26 @@ impl<
     }
 
     fn drain_sdp(&mut self, index: usize) -> Result<(), Error> {
+        let prev_cid = self.links[index].discovery.cid();
+        self.drain_sdp_with_cid(index, prev_cid)
+    }
+
+    fn drain_sdp_with_cid(
+        &mut self,
+        index: usize,
+        closing_cid: Option<ChannelId>,
+    ) -> Result<(), Error> {
         while let Some(action) = self.links[index].discovery.pop_action() {
             let queued = match action {
                 L2capAction::SdpConnect { handle } => QueuedAction::SdpConnect(handle),
                 L2capAction::SdpSearch { handle, .. } => QueuedAction::SdpSearch(handle),
                 L2capAction::SdpContinue { handle } => QueuedAction::SdpContinue(handle),
-                L2capAction::SdpDisconnect { handle } => QueuedAction::SdpDisconnect(handle),
+                L2capAction::SdpDisconnect { handle } => {
+                    if closing_cid.is_some() {
+                        self.links[index].sdp_closing = closing_cid;
+                    }
+                    QueuedAction::SdpDisconnect(handle)
+                }
                 _ => continue,
             };
             self.push_action(queued)?;
@@ -1895,6 +2117,12 @@ mod tests {
             (control, CONTROL_CHANNEL_PSM),
             (ChannelId::new(0x42).unwrap(), INTERRUPT_CHANNEL_PSM),
         ] {
+            let request = Event::L2capChannelRequest {
+                handle: HANDLE,
+                cid,
+                psm,
+            };
+            host.handle_core_event(Instant::ZERO, &request).unwrap();
             let opened = Event::L2capChannelOpened {
                 handle: HANDLE,
                 cid,
@@ -1982,6 +2210,8 @@ mod tests {
             (control, CONTROL_CHANNEL_PSM),
             (interrupt, INTERRUPT_CHANNEL_PSM),
         ] {
+            host.handle_core_event(now, &Event::L2capChannelRequest { handle, cid, psm })
+                .unwrap();
             host.handle_core_event(
                 now,
                 &Event::L2capChannelOpened {
@@ -2051,5 +2281,559 @@ mod tests {
             }) => assert_eq!(data, &[0x04]),
             other => panic!("expected the input report, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn idle_host_ignores_foreign_sdp_channel_and_aborted_sdp_refusal_keeps_next_connect() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut host = DefaultHidHost::new(HidHostConfig {
+            security: None,
+            ..HidHostConfig::default()
+        })
+        .unwrap();
+        host.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: BdAddr::new([1, 2, 3, 4, 5, 6]),
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+
+        // Starting and cancelling before poll_action leaves no SDP connect in flight.
+        host.connect(now, handle).unwrap();
+        host.disconnect(now, handle).unwrap();
+        assert_eq!(host.state(handle), Some(HidState::Idle));
+        assert!(host.poll_action().is_none());
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x41).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert!(host.poll_action().is_none());
+        assert_eq!(host.state(handle), Some(HidState::Idle));
+
+        // Attempt 1's SDP connect leaves, is cancelled, and Attempt 2 starts.
+        // Refusal of Attempt 1's SDP channel must not fail Attempt 2.
+        host.connect(now, handle).unwrap();
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        host.disconnect(now, handle).unwrap();
+        host.connect(now, handle).unwrap();
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x42).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.state(handle), Some(HidState::Discovering));
+        assert!(host.poll_event().is_none());
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x43).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpSearch { .. })
+        ));
+    }
+
+    #[test]
+    fn connect_on_cached_half_open_link_arms_connect_timeout() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut host = DefaultHidHost::new(HidHostConfig {
+            security: None,
+            ..HidHostConfig::default()
+        })
+        .unwrap();
+        host.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: BdAddr::NULL,
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+        host.connect(now, handle).unwrap();
+        while host.poll_action().is_some() {}
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        let mut attributes = [0u8; 256];
+        let len = hid_attributes(&mut attributes);
+        host.handle_core_event(
+            now,
+            &Event::SdpServiceRecord {
+                handle,
+                record_handle: 1,
+                attributes: AttributeList::new(&attributes[..len]),
+            },
+        )
+        .unwrap();
+        host.handle_core_event(
+            now,
+            &Event::SdpComplete {
+                handle,
+                total_records: 1,
+            },
+        )
+        .unwrap();
+        host.disconnect(now, handle).unwrap();
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+        while host.poll_action().is_some() {}
+        assert!(host.record(handle).is_some());
+
+        // Peer opens only CONTROL on the cached link, then stalls.
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelRequest {
+                handle,
+                cid: ChannelId::new(0x41).unwrap(),
+                psm: CONTROL_CHANNEL_PSM,
+            },
+        )
+        .unwrap();
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x41).unwrap(),
+                psm: CONTROL_CHANNEL_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        )
+        .unwrap();
+        while host.poll_action().is_some() {}
+        assert_eq!(host.state(handle), Some(HidState::Connecting));
+        assert_eq!(host.next_deadline(), None);
+
+        host.connect(now, handle).unwrap();
+        assert!(host.next_deadline().is_some());
+    }
+
+    #[test]
+    fn connect_while_sdp_closing_restarts_discovery_even_when_device_is_connecting() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut host = DefaultHidHost::new(HidHostConfig {
+            security: None,
+            ..HidHostConfig::default()
+        })
+        .unwrap();
+        host.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: BdAddr::NULL,
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+
+        // First SDP attempt finds no records -> sdp_closing = Some(0x40), info = None.
+        host.connect(now, handle).unwrap();
+        while host.poll_action().is_some() {}
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        while host.poll_action().is_some() {}
+        let _ = host.handle_core_event(
+            now,
+            &Event::SdpComplete {
+                handle,
+                total_records: 0,
+            },
+        );
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpDisconnect { .. })
+        ));
+
+        // Device connects both HID channels inbound before SDP 0x40 finishes closing.
+        for (c, psm) in [
+            (ChannelId::new(0x41).unwrap(), CONTROL_CHANNEL_PSM),
+            (ChannelId::new(0x42).unwrap(), INTERRUPT_CHANNEL_PSM),
+        ] {
+            host.handle_core_event(
+                now,
+                &Event::L2capChannelRequest {
+                    handle,
+                    cid: c,
+                    psm,
+                },
+            )
+            .unwrap();
+            host.handle_core_event(
+                now,
+                &Event::L2capChannelOpened {
+                    handle,
+                    cid: c,
+                    psm,
+                    mtu: 672,
+                    direction: ChannelDirection::Inbound,
+                },
+            )
+            .unwrap();
+        }
+        while host.poll_action().is_some() {}
+        assert_eq!(host.state(handle), Some(HidState::Connecting));
+
+        // Application calls connect() while sdp_closing is set; closing 0x40 starts SDP.
+        host.connect(now, handle).unwrap();
+        assert!(host.next_deadline().is_some());
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.state(handle), Some(HidState::Discovering));
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+    }
+
+    #[test]
+    fn adopting_opening_sdp_drops_unpolled_connect_and_ignores_later_foreign_sdp() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut host = DefaultHidHost::new(HidHostConfig {
+            security: None,
+            ..HidHostConfig::default()
+        })
+        .unwrap();
+        host.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: BdAddr::NULL,
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+
+        host.connect(now, handle).unwrap();
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        host.disconnect(now, handle).unwrap();
+        host.connect(now, handle).unwrap();
+        // Attempt 1's SDP 0x40 opens before Attempt 2's SdpConnect is polled.
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpSearch { .. })
+        ));
+        assert!(host.poll_action().is_none());
+
+        let mut attributes = [0u8; 256];
+        let len = hid_attributes(&mut attributes);
+        host.handle_core_event(
+            now,
+            &Event::SdpServiceRecord {
+                handle,
+                record_handle: 1,
+                attributes: AttributeList::new(&attributes[..len]),
+            },
+        )
+        .unwrap();
+        host.handle_core_event(
+            now,
+            &Event::SdpComplete {
+                handle,
+                total_records: 1,
+            },
+        )
+        .unwrap();
+        while host.poll_action().is_some() {}
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+
+        host.disconnect(now, handle).unwrap();
+        while host.poll_action().is_some() {}
+        assert_eq!(host.state(handle), Some(HidState::Idle));
+
+        // Foreign outbound SDP channel on the shared link is ignored.
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x45).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert!(host.poll_action().is_none());
+        assert_eq!(host.state(handle), Some(HidState::Idle));
+    }
+
+    #[test]
+    fn repeated_sdp_aborts_match_host_and_pending_sdp_deduplication_and_pruning() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(1).unwrap();
+        let mut host = DefaultHidHost::new(HidHostConfig {
+            security: None,
+            ..HidHostConfig::default()
+        })
+        .unwrap();
+        host.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: BdAddr::new([1, 2, 3, 4, 5, 6]),
+                role: Role::Central,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+
+        // Case 1: 2 cycles + SDP #1 opens -> SdpDisconnect prunes PendingSdp so
+        // sdp_aborted resets to 0; neither a fresh refusal nor a foreign open is
+        // disturbed.
+        for _ in 0..2 {
+            host.connect(now, handle).unwrap();
+            assert!(matches!(
+                host.poll_action(),
+                Some(L2capAction::SdpConnect { .. })
+            ));
+            host.disconnect(now, handle).unwrap();
+        }
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            host.poll_action(),
+            Some(L2capAction::SdpDisconnect { handle })
+        );
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x40).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::SUCCESS,
+            },
+        )
+        .unwrap();
+        // Foreign SDP open is ignored.
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelOpened {
+                handle,
+                cid: ChannelId::new(0x41).unwrap(),
+                psm: SDP_PSM,
+                mtu: 672,
+                direction: ChannelDirection::Outbound,
+            },
+        )
+        .unwrap();
+        assert!(host.poll_action().is_none());
+        // Fresh connect refused reports NotFound immediately.
+        host.connect(now, handle).unwrap();
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x42).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.state(handle), Some(HidState::Idle));
+        assert!(matches!(
+            host.poll_event(),
+            Some(HidEvent::Error(Error::NotFound))
+        ));
+
+        // Case 2: 3 aborted cycles deduplicate to 2 real SDP connects; after
+        // both are refused, a 4th connect refusal reports NotFound.
+        for _ in 0..3 {
+            host.connect(now, handle).unwrap();
+            assert!(matches!(
+                host.poll_action(),
+                Some(L2capAction::SdpConnect { .. })
+            ));
+            host.disconnect(now, handle).unwrap();
+        }
+        for raw in [0x43, 0x44] {
+            host.handle_core_event(
+                now,
+                &Event::L2capChannelClosed {
+                    handle,
+                    cid: ChannelId::new(raw).unwrap(),
+                    psm: SDP_PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+                },
+            )
+            .unwrap();
+        }
+        host.connect(now, handle).unwrap();
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x45).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.state(handle), Some(HidState::Idle));
+        assert!(matches!(
+            host.poll_event(),
+            Some(HidEvent::Error(Error::NotFound))
+        ));
+
+        // Case 3: 2 aborts + 3rd active connect merges with PendingSdp's single
+        // slot; 1st refusal clears the 1 aborted connect, 2nd fails the active one.
+        for _ in 0..2 {
+            host.connect(now, handle).unwrap();
+            assert!(matches!(
+                host.poll_action(),
+                Some(L2capAction::SdpConnect { .. })
+            ));
+            host.disconnect(now, handle).unwrap();
+        }
+        host.connect(now, handle).unwrap();
+        assert!(matches!(
+            host.poll_action(),
+            Some(L2capAction::SdpConnect { .. })
+        ));
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x46).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.state(handle), Some(HidState::Discovering));
+        host.handle_core_event(
+            now,
+            &Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x47).unwrap(),
+                psm: SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.state(handle), Some(HidState::Idle));
+        assert!(matches!(
+            host.poll_event(),
+            Some(HidEvent::Error(Error::NotFound))
+        ));
     }
 }

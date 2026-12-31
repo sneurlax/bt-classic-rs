@@ -668,6 +668,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
     }
 
     pub(super) fn try_open(&mut self, index: usize, effects: &mut Effects) {
+        let max_mtu = self.max_mtu();
         let Some(channel) = self.channels[index].as_ref() else {
             return;
         };
@@ -753,7 +754,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
                 L2capEvent::Reconfigured {
                     handle,
                     cid: ChannelId::from_raw(local_cid),
-                    mtu,
+                    mtu: mtu.min(max_mtu),
                     owner,
                 },
             );
@@ -764,7 +765,9 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
                     handle,
                     cid: ChannelId::from_raw(local_cid),
                     psm,
-                    mtu,
+                    // Profiles size their packets by this value, so it must not
+                    // promise more than `send` accepts.
+                    mtu: mtu.min(max_mtu),
                     direction,
                     owner,
                 },
@@ -1117,9 +1120,9 @@ mod tests {
         assert!(
             matches!(
                 effects.as_slice(),
-                [L2capEvent::Reconfigured { mtu: 123, .. }]
+                [L2capEvent::Reconfigured { mtu: 64, .. }]
             ),
-            "the completion must be reported as a reconfiguration: {effects:?}"
+            "the completion must be reported as a reconfiguration bounded by L2CAP_MTU: {effects:?}"
         );
         let channel = state.channels[index].as_ref().unwrap();
         assert_eq!(channel.state, ChannelState::Open);

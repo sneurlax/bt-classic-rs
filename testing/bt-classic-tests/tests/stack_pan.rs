@@ -4,16 +4,19 @@
 
 mod support;
 
-use bt_classic_core::{Event, HostConfig, SdpConfig, ServiceSet, sdp_services};
+use bt_classic_core::{
+    ChannelDirection, ChannelId, EncryptionEnabled, Event, HostConfig, L2capAction, PendingActions,
+    SdpConfig, ServiceSet, drive, sdp_services,
+};
 use bt_classic_pan::{
     EthernetFrame, FilterResponse, MacAddr, NET_PROTOCOL_ARP, NET_PROTOCOL_IPV4, NetTypeRange, Pan,
-    PanConfig, PanEvent, PanRole, SetupResponse, sdp::NAP_SERVICE,
+    PanConfig, PanEvent, PanRole, PanState, SetupResponse, bnep, sdp::NAP_SERVICE,
 };
-use bt_core::{ConnHandle, Instant, Role, Status};
+use bt_core::{BdAddr, ConnHandle, Instant, Role, Status};
 use support::action_queue::ActionQueue;
 use support::stack::{PEER_A, PEER_B, Pair};
 
-type TestPan = Pan<2, 512, 16, 16, 8, 8>;
+type TestPan = Pan<2, 1691, 16, 16, 8, 8>;
 
 const CLIENT_MAC: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
 const SERVER_MAC: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
@@ -196,18 +199,26 @@ impl Harness {
 
     fn settle(&mut self) {
         for _ in 0..4096 {
-            let mut progress = false;
-            progress |= self.client_actions.flush(&mut self.pair.a, "client");
-            progress |= self.service_client_actions();
-            progress |= self.server_actions.flush(&mut self.pair.b, "server");
-            progress |= self.service_server_actions();
-            self.pair.pump();
-            progress |= self.service_client_core();
-            progress |= self.service_server_core();
-            if !progress {
+            if !self.pass() {
                 break;
             }
         }
+    }
+
+    fn pass(&mut self) -> bool {
+        let mut progress = false;
+        progress |= self.client_actions.flush(&mut self.pair.a, "client");
+        progress |= self.service_client_actions();
+        progress |= self.server_actions.flush(&mut self.pair.b, "server");
+        progress |= self.service_server_actions();
+        self.pair.pump();
+        progress |= self.service_client_core();
+        progress |= self.service_server_core();
+        progress
+    }
+
+    fn connected(&self) -> [bool; 2] {
+        [&self.client, &self.server].map(|pan| pan.is_connected(self.pair.handle))
     }
 
     fn service_client_actions(&mut self) -> bool {
@@ -388,6 +399,402 @@ fn panu_discovers_nap_and_exchanges_frames() {
         }
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn disconnect_ends_the_setup_at_any_point() {
+    for by_server in [false, true] {
+        let mut reached = false;
+        for passes in 0..64 {
+            let mut harness = Harness::new(sdp_services![NAP_SERVICE]);
+            let (now, handle) = (harness.now, harness.handle());
+            harness.server.listen(now).unwrap();
+            harness.client.connect(now, handle).unwrap();
+            for _ in 0..passes {
+                harness.pass();
+            }
+            let complete = harness.connected() == [true; 2];
+
+            if by_server {
+                harness.server.disconnect(now, handle).unwrap();
+            } else {
+                harness.client.disconnect(now, handle).unwrap();
+            }
+            harness.settle();
+            // The server keeps listening.
+            if complete || !by_server || harness.connected() != [true; 2] {
+                let context = format!("by the server: {by_server}, after {passes} passes");
+                for (pan, stack) in [
+                    (&harness.client, &harness.pair.a),
+                    (&harness.server, &harness.pair.b),
+                ] {
+                    assert_ne!(pan.state(handle), Some(PanState::Connected), "{context}");
+                    assert_eq!(stack.l2cap_channels().count(), 0, "{context}");
+                }
+                // The client hears of the end once, unless it is the one that ends
+                // the setup.
+                let ended = |event: &&_| matches!(event, AppEvent::Disconnected(_));
+                let ended = harness.client_events.iter().filter(ended).count();
+                assert_eq!(ended, usize::from(by_server || complete), "{context}");
+            }
+            if complete {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "setup did not complete within 64 passes");
+    }
+}
+
+#[test]
+fn a_connect_right_after_disconnect_is_carried_out() {
+    let mut reached = false;
+    for passes in 0..64 {
+        let mut harness = Harness::new(sdp_services![NAP_SERVICE]);
+        let (now, handle) = (harness.now, harness.handle());
+        harness.server.listen(now).unwrap();
+        harness.client.connect(now, handle).unwrap();
+        for _ in 0..passes {
+            harness.pass();
+        }
+        let complete = harness.connected() == [true; 2];
+
+        harness.client.disconnect(now, handle).unwrap();
+        harness.client.connect(now, handle).unwrap();
+        harness.settle();
+        assert_eq!(harness.connected(), [true; 2], "after {passes} passes");
+        for stack in [&harness.pair.a, &harness.pair.b] {
+            assert_eq!(stack.l2cap_channels().count(), 1, "after {passes} passes");
+        }
+        if complete {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "setup did not complete within 64 passes");
+}
+
+#[test]
+fn a_connect_timeout_ends_the_setup() {
+    let mut reached = false;
+    for passes in 0..64 {
+        let mut harness = Harness::new(sdp_services![NAP_SERVICE]);
+        let handle = harness.handle();
+        harness.server.listen(harness.now).unwrap();
+        harness.client.connect(harness.now, handle).unwrap();
+        for _ in 0..passes {
+            harness.pass();
+        }
+        if harness.connected()[0] {
+            reached = true;
+            break;
+        }
+
+        harness.now = harness.client.next_deadline().unwrap();
+        harness.client.handle_timeout(harness.now);
+        harness.settle();
+        assert!(!harness.connected()[0], "after {passes} passes");
+        assert_eq!(
+            harness.pair.a.l2cap_channels().count(),
+            0,
+            "after {passes} passes"
+        );
+
+        harness.client.connect(harness.now, handle).unwrap();
+        harness.settle();
+        assert_eq!(harness.connected(), [true; 2], "after {passes} passes");
+    }
+    assert!(reached, "setup did not complete within 64 passes");
+}
+
+/// The host stack can refuse a request, for example because its channel table is
+/// full. Then no event answers it.
+#[test]
+fn a_request_that_failed_locally_does_not_block_the_next_connect() {
+    let mut harness = Harness::new(sdp_services![NAP_SERVICE]);
+    let (now, handle) = (harness.now, harness.handle());
+    harness.server.listen(now).unwrap();
+    // The client needs no search the second time.
+    harness.client.connect(now, handle).unwrap();
+    harness.settle();
+    harness.client.disconnect(now, handle).unwrap();
+    harness.settle();
+
+    harness.client.connect(now, handle).unwrap();
+    while harness.client.poll_action().is_some() {}
+    harness.client.disconnect(now, handle).unwrap();
+    harness.client.connect(now, handle).unwrap();
+    harness.settle();
+    assert_eq!(harness.connected(), [true; 2]);
+}
+
+#[test]
+fn giving_up_again_and_again_leaves_no_channel_behind() {
+    for passes in 0..8 {
+        let mut harness = Harness::new(sdp_services![NAP_SERVICE]);
+        let (now, handle) = (harness.now, harness.handle());
+        harness.server.listen(now).unwrap();
+        for _ in 0..12 {
+            harness.client.connect(now, handle).unwrap();
+            for _ in 0..passes {
+                harness.pass();
+            }
+            harness.client.disconnect(now, handle).unwrap();
+        }
+        harness.settle();
+        for stack in [&harness.pair.a, &harness.pair.b] {
+            assert_eq!(stack.l2cap_channels().count(), 0, "after {passes} passes");
+        }
+        harness.client.connect(now, handle).unwrap();
+        harness.settle();
+        assert_eq!(harness.connected(), [true; 2], "after {passes} passes");
+    }
+}
+
+#[test]
+fn a_refused_channel_is_reported() {
+    let mut harness = Harness::new(sdp_services![NAP_SERVICE]);
+    let (now, handle) = (harness.now, harness.handle());
+    // The access point does not listen yet.
+    harness.client.connect(now, handle).unwrap();
+    harness.settle();
+    assert_eq!(harness.client.state(handle), Some(PanState::Idle));
+    assert_eq!(harness.client.next_deadline(), None);
+    assert!(matches!(
+        harness.client_events[..],
+        [AppEvent::Disconnected(_)]
+    ));
+
+    harness.server.listen(now).unwrap();
+    harness.client.connect(now, handle).unwrap();
+    harness.settle();
+    assert_eq!(harness.connected(), [true; 2]);
+}
+
+/// The peer was already connecting when `connect` was called, and gives up.
+#[test]
+fn a_connect_outlives_the_attempt_of_the_peer() {
+    let now = Instant::from_micros(0);
+    let handle = ConnHandle::new(1).unwrap();
+    let cid = ChannelId::new(0x40).unwrap();
+    let psm = bnep::PSM;
+    let mut pan = TestPan::new(PanConfig {
+        role: PanRole::Panu,
+        peer_role: PanRole::Panu,
+        security: Some(bt_classic_core::SecurityRequirements::NONE),
+        ..PanConfig::default()
+    })
+    .unwrap();
+    pan.listen(now).unwrap();
+    let connected = Event::Connected {
+        handle,
+        addr: BdAddr::NULL,
+        role: Role::Peripheral,
+        encryption: EncryptionEnabled::Off,
+    };
+    pan.handle_core_event(now, &connected).unwrap();
+    pan.handle_core_event(now, &Event::L2capChannelRequest { handle, cid, psm })
+        .unwrap();
+    assert!(matches!(
+        pan.poll_action(),
+        Some(L2capAction::Accept { .. })
+    ));
+
+    pan.connect(now, handle).unwrap();
+    assert!(pan.poll_action().is_none());
+    let closed = Event::L2capChannelClosed {
+        handle,
+        cid,
+        psm,
+        direction: ChannelDirection::Inbound,
+        reason: Status::SUCCESS,
+    };
+    pan.handle_core_event(now, &closed).unwrap();
+    assert!(matches!(
+        pan.poll_action(),
+        Some(L2capAction::SdpConnect { .. })
+    ));
+}
+
+#[test]
+fn pending_actions_leaves_no_phantom_sdp_after_restart() {
+    let server = HostConfig {
+        sdp: SdpConfig {
+            services: sdp_services![NAP_SERVICE],
+            ..SdpConfig::default()
+        },
+        ..HostConfig::default()
+    };
+    let mut pair = Pair::with_configs(1024, HostConfig::default(), server);
+    let (now, handle) = (pair.now, pair.handle);
+    let mut client = TestPan::new(PanConfig {
+        role: PanRole::Panu,
+        peer_role: PanRole::Nap,
+        ..PanConfig::default()
+    })
+    .unwrap();
+    let mut nap = TestPan::new(PanConfig {
+        role: PanRole::Nap,
+        ..PanConfig::default()
+    })
+    .unwrap();
+    nap.register_psms(&mut pair.b, bt_classic_core::OwnerId::UNOWNED)
+        .unwrap();
+    nap.listen(now).unwrap();
+
+    for (pan, role, addr) in [
+        (&mut client, Role::Central, PEER_B),
+        (&mut nap, Role::Peripheral, PEER_A),
+    ] {
+        pan.handle_core_event(
+            now,
+            &Event::Ready {
+                bd_addr: addr,
+                acl_mtu: 1024,
+            },
+        )
+        .unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr,
+                role,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+    }
+
+    let mut client_pending = PendingActions::new();
+    let mut server_pending = PendingActions::new();
+    client.connect(now, handle).unwrap();
+    drive(&mut client, &mut pair.a, now, &mut client_pending).unwrap();
+    client.disconnect(now, handle).unwrap();
+    client.connect(now, handle).unwrap();
+    drive(&mut client, &mut pair.a, now, &mut client_pending).unwrap();
+
+    for _ in 0..64 {
+        drive(&mut client, &mut pair.a, now, &mut client_pending).unwrap();
+        drive(&mut nap, &mut pair.b, now, &mut server_pending).unwrap();
+        pair.pump();
+        while let Some(event) = pair.a.poll_event() {
+            client.handle_core_event(now, &event).unwrap();
+        }
+        while let Some(event) = pair.b.poll_event() {
+            nap.handle_core_event(now, &event).unwrap();
+        }
+    }
+    assert!(client.is_connected(handle));
+    assert!(nap.is_connected(handle));
+    assert!(client_pending.is_empty());
+    assert_eq!(pair.a.sdp_owner(handle), None);
+    assert_eq!(pair.a.l2cap_channels().count(), 1);
+    assert_eq!(pair.b.l2cap_channels().count(), 1);
+}
+
+#[test]
+fn crossed_panu_connect_settles_on_one_channel() {
+    let panu_cfg = HostConfig {
+        sdp: SdpConfig {
+            services: sdp_services![bt_classic_pan::sdp::PANU_SERVICE],
+            ..SdpConfig::default()
+        },
+        ..HostConfig::default()
+    };
+    let mut pair = Pair::with_configs(1024, panu_cfg.clone(), panu_cfg);
+    let (now, handle) = (pair.now, pair.handle);
+    let mut a = TestPan::new(PanConfig {
+        role: PanRole::Panu,
+        peer_role: PanRole::Panu,
+        ..PanConfig::default()
+    })
+    .unwrap();
+    let mut b = TestPan::new(PanConfig {
+        role: PanRole::Panu,
+        peer_role: PanRole::Panu,
+        ..PanConfig::default()
+    })
+    .unwrap();
+    a.register_psms(&mut pair.a, bt_classic_core::OwnerId::UNOWNED)
+        .unwrap();
+    b.register_psms(&mut pair.b, bt_classic_core::OwnerId::UNOWNED)
+        .unwrap();
+    a.listen(now).unwrap();
+    b.listen(now).unwrap();
+    for (pan, role, local, remote) in [
+        (&mut a, Role::Central, PEER_A, PEER_B),
+        (&mut b, Role::Peripheral, PEER_B, PEER_A),
+    ] {
+        pan.handle_core_event(
+            now,
+            &Event::Ready {
+                bd_addr: local,
+                acl_mtu: 1024,
+            },
+        )
+        .unwrap();
+        pan.handle_core_event(
+            now,
+            &Event::Connected {
+                handle,
+                addr: remote,
+                role,
+                encryption: EncryptionEnabled::Off,
+            },
+        )
+        .unwrap();
+    }
+
+    let mut pending_a = PendingActions::new();
+    let mut pending_b = PendingActions::new();
+    a.connect(now, handle).unwrap();
+    b.connect(now, handle).unwrap();
+    for _ in 0..64 {
+        drive(&mut a, &mut pair.a, now, &mut pending_a).unwrap();
+        drive(&mut b, &mut pair.b, now, &mut pending_b).unwrap();
+        pair.pump();
+        while let Some(event) = pair.a.poll_event() {
+            a.handle_core_event(now, &event).unwrap();
+        }
+        while let Some(event) = pair.b.poll_event() {
+            b.handle_core_event(now, &event).unwrap();
+        }
+    }
+    assert!(a.is_connected(handle));
+    assert!(b.is_connected(handle));
+    assert_eq!(pair.a.l2cap_channels().count(), 1);
+    assert_eq!(pair.b.l2cap_channels().count(), 1);
+}
+
+#[test]
+fn a_frame_larger_than_the_channel_is_refused() {
+    let mut harness = Harness::new(sdp_services![NAP_SERVICE]);
+    harness.connect();
+
+    // The facade asks for 1691 octets, but the host carries 672.
+    assert_eq!(harness.client.mtu(harness.handle()), Some(672));
+    let largest = [0x5a; 672 - 15];
+    harness.client_send(NET_PROTOCOL_IPV4, &largest).unwrap();
+    assert!(matches!(
+        Harness::last_frame(&harness.server_events),
+        Some(AppEvent::Frame { payload, .. }) if *payload == largest
+    ));
+    assert_eq!(
+        harness.client_send(NET_PROTOCOL_IPV4, &[0x5a; 672 - 14]),
+        Err(bt_classic_pan::Error::NoResources)
+    );
+    // Oversized BNEP filter requests exceeding the channel MTU are refused too.
+    let too_many_ranges = [NetTypeRange {
+        start: NET_PROTOCOL_IPV4,
+        end: NET_PROTOCOL_IPV4,
+    }; 168];
+    assert_eq!(
+        harness
+            .client
+            .set_net_type_filter(harness.now, harness.handle(), &too_many_ranges),
+        Err(bt_classic_pan::Error::NoResources)
+    );
 }
 
 #[test]

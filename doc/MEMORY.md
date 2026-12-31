@@ -78,8 +78,8 @@ Per-unit costs:
 | `MapNotificationServer` (dual) | 8,528 | One `ObexSession` + `DualBearer` + profile state |
 | `MapNotificationL2capServer` | 7,864 | One `ObexSession` + L2CAP transport |
 | `MapNotificationRfcommServer` | 8,216 | One `ObexSession` + RFCOMM transport |
-| `HidHost` | 5,976 | 4 devices × (256-B descriptor + 256-B report) |
-| `HidDevice` | 4,120 | descriptor + report + out queue |
+| `HidHost` | 7,600 | 4 devices × (256-B descriptor + 256-B report) |
+| `HidDevice` | 4,304 | descriptor + report + out queue |
 | SBC `Encoder` / `Decoder` | 2,432 / 1,632 | codec state |
 | `PendingActions` | 3,664 | deferred L2CAP/SCO/SDP operations |
 | `SecurityManager` | 720 | readiness level, requirements, and an 8-peer link-key store |
@@ -143,7 +143,7 @@ are the lengths of the slices passed to the facade:
 |---|---:|
 | `Host<1, 4, 256, 256, 8, 64>` | 16,080 (vs 37,320) |
 | `HfpHandsFree<60, 8>` | 12,016 (vs 12,336) |
-| `HidHost<2, 128, 128, 8, 8, 2>` | 2,720 (vs 5,976) |
+| `HidHost<2, 128, 128, 8, 8, 2>` | 3,560 (vs 7,600) |
 | `ObexSession<256, 256, 8, 2>` | 2,648 (vs 7,552) |
 
 With `alloc`, the `Host` row is 1,136 B for every capacity combination: the

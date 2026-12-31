@@ -794,6 +794,57 @@ fn basic_configure_accept_advertises_agreed_mtu() {
     );
 }
 
+/// The MTU reported for an opened channel is what `send` accepts, also when the
+/// peer can receive more.
+#[test]
+fn an_opened_channel_reports_an_mtu_this_device_can_send() {
+    let now = Instant::from_micros(0);
+    let (mut state, handle, local_cid) = basic_inbound_config_with_mtu(64);
+    let mut options = std::vec::Vec::new();
+    options.extend_from_slice(&[option::MTU, 2]);
+    options.extend_from_slice(&512u16.to_le_bytes());
+    let request = configure_request_with_flags(local_cid, 9, 0, &options);
+    state
+        .receive(handle, PbFlag::Complete, &request, now)
+        .unwrap();
+    let _ = poll_signaling(&mut state, now);
+
+    let pending = state.connections[0].as_ref().unwrap().pending.unwrap();
+    let response = configure_response(local_cid, pending.identifier, config_result::SUCCESS);
+    let effects = state
+        .receive(handle, PbFlag::Complete, &response, now)
+        .unwrap();
+    let [L2capEvent::ChannelOpened { cid, mtu, .. }] = effects.as_slice() else {
+        panic!("the channel did not open: {effects:?}");
+    };
+    assert_eq!(*mtu, 64);
+
+    // Peer reconfiguration with a larger MTU is likewise bounded by `L2CAP_MTU`.
+    let reconfig = configure_request_with_flags(local_cid, 10, 0, &options);
+    state
+        .receive(handle, PbFlag::Complete, &reconfig, now)
+        .unwrap();
+    let _ = poll_signaling(&mut state, now); // Configure Response
+    let reverse = poll_signaling(&mut state, now); // Reverse Configure Request
+    let effects = state
+        .receive(
+            handle,
+            PbFlag::Complete,
+            &configure_response(local_cid, reverse[5], config_result::SUCCESS),
+            now,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [L2capEvent::Reconfigured { mtu: 64, .. }]
+        ),
+        "reconfiguration must also cap the reported MTU: {effects:?}"
+    );
+    assert_eq!(state.send(*cid, &[0; 65]), Err(Error::BufferTooSmall));
+    state.send(*cid, &[0; 64]).unwrap();
+}
+
 #[test]
 fn guaranteed_qos_is_rejected_with_a_best_effort_proposal() {
     let now = Instant::from_micros(0);
@@ -1328,9 +1379,9 @@ fn configure_request_in_open_renegotiates_both_directions() {
     assert!(
         matches!(
             effects.as_slice(),
-            [L2capEvent::Reconfigured { mtu: 512, .. }]
+            [L2capEvent::Reconfigured { mtu: 64, .. }]
         ),
-        "expected a reconfiguration completion: {effects:?}"
+        "expected a reconfiguration completion bounded by L2CAP_MTU: {effects:?}"
     );
     assert_eq!(
         state
@@ -4129,7 +4180,7 @@ fn reconfiguration_omitted_options_keep_previous_values() {
         .flatten()
         .find(|channel| channel.local_cid == local_cid)
     {
-        channel.remote_mtu = Some(1000);
+        channel.remote_mtu = Some(56);
     }
     let previous_segmented = state
         .channels
@@ -4149,7 +4200,7 @@ fn reconfiguration_omitted_options_keep_previous_values() {
         matches!(
             effects.as_slice(),
             [L2capEvent::Reconfiguring { cid, mtu, .. }]
-                if *cid == ChannelId::from_raw(local_cid) && *mtu == 1000
+                if *cid == ChannelId::from_raw(local_cid) && *mtu == 56
         ),
         "the omitted MTU must keep the previous value: {effects:?}"
     );
@@ -4164,7 +4215,7 @@ fn reconfiguration_omitted_options_keep_previous_values() {
         .unwrap();
     assert_eq!(channel.mode, L2capMode::EnhancedRetransmission);
     assert_eq!(channel.remote_mode, Some(L2capMode::EnhancedRetransmission));
-    assert_eq!(channel.remote_mtu, Some(1000));
+    assert_eq!(channel.remote_mtu, Some(56));
     assert_eq!(channel.remote_segmented, previous_segmented);
     assert!(channel.remote_ertm.is_some());
 
@@ -4182,7 +4233,7 @@ fn reconfiguration_omitted_options_keep_previous_values() {
     assert!(
         matches!(
             effects.as_slice(),
-            [L2capEvent::Reconfigured { mtu, .. }] if *mtu == 1000
+            [L2capEvent::Reconfigured { mtu, .. }] if *mtu == 56
         ),
         "the completion must keep the previous MTU: {effects:?}"
     );

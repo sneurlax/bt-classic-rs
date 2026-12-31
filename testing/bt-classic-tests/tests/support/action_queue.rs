@@ -16,6 +16,7 @@ use bt_core::{ConnHandle, Error, Instant};
 pub struct ActionQueue {
     sends: VecDeque<(ChannelId, Vec<u8>)>,
     connects: VecDeque<(ConnHandle, Psm, L2capChannelParams)>,
+    sdp_connects: VecDeque<ConnHandle>,
 }
 
 impl ActionQueue {
@@ -27,15 +28,17 @@ impl ActionQueue {
         action: L2capAction<'_>,
     ) -> bool {
         match action {
-            L2capAction::SdpConnect { handle } => {
-                stack.sdp_connect(now, handle).unwrap();
-            }
+            L2capAction::SdpConnect { handle } => match stack.sdp_connect(now, handle) {
+                Err(Error::WouldBlock) => self.sdp_connects.push_back(handle),
+                result => result.unwrap(),
+            },
             L2capAction::SdpSearch {
                 handle,
                 pattern,
                 attributes,
                 max_bytes,
             } => {
+                self.sdp_connects.retain(|queued| *queued != handle);
                 stack
                     .sdp_search_attributes(handle, pattern, attributes, max_bytes)
                     .unwrap();
@@ -44,6 +47,7 @@ impl ActionQueue {
                 stack.sdp_continue(handle).unwrap();
             }
             L2capAction::SdpDisconnect { handle } => {
+                self.sdp_connects.retain(|queued| *queued != handle);
                 let _ = stack.sdp_disconnect(handle);
             }
             L2capAction::Connect {
@@ -82,6 +86,8 @@ impl ActionQueue {
                 Err(Error::WouldBlock)
             )
         });
+        self.sdp_connects
+            .retain(|handle| stack.sdp_connect(now, *handle) == Err(Error::WouldBlock));
     }
 
     /// Flushes queued sends to the stack. Returns whether anything was sent.
@@ -97,7 +103,8 @@ impl ActionQueue {
                     progress = true;
                 }
                 Err(Error::WouldBlock) => break,
-                Err(Error::NotFound) => {
+                // The channel is closed or closing.
+                Err(Error::NotFound | Error::UnexpectedEvent) => {
                     self.sends.pop_front();
                     progress = true;
                 }

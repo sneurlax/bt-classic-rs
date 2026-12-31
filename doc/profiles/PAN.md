@@ -153,8 +153,10 @@ Server (`PanConfig::role = Nap` or `Gn`):
 4. Frames flow in both directions.
 
 The setup handshake and discovery have a `connect_timeout` deadline. A
-timeout, a rejected setup, or a closed channel reports `SetupFailed` or
-`Disconnected` and tears the connection down.
+timeout reports `Error(Timeout)`, a rejected setup `SetupFailed`, and a refused
+or closed channel `Disconnected`. Each of them tears the connection down.
+`disconnect` also ends a setup that is still running, and a `connect` right
+after it starts a new one.
 
 ## Known pitfalls
 
@@ -177,8 +179,14 @@ timeout, a rejected setup, or a closed channel reports `SetupFailed` or
 - **Role validation:** a NAP or GN accepts PANU as the source only; a PANU
   accepts any source role. Rejecting a valid PANU connection or accepting
   NAP-to-NAP breaks interoperability.
-- **MTU:** use at least 1691 octets. A smaller MTU truncates large Ethernet
-  frames; the general header alone consumes 15 octets.
+- **MTU:** use at least 1691 octets. `DefaultHost` carries 672 whatever
+  `PanConfig::params` asks for, so full-size Ethernet frames need a `Host` with
+  a larger `L2CAP_MTU`. `Pan::mtu` is bounded by both the channel's L2CAP MTU
+  and `BUFFER`, and `Pan::send` refuses a frame that does not fit `Pan::mtu`;
+  give the network interface an MTU of `Pan::mtu` minus the 15-octet general
+  header, at most 1500. `PendingActions` holds back at most 672 octets, so with
+  a larger host a big frame that meets a busy channel is lost with
+  `NoResources`.
 - **Security:** PAN deployments normally require an encrypted link. Set
   `PanConfig::security` for production use; the default accepts any link so a
   unit-test harness can drive the profile directly.

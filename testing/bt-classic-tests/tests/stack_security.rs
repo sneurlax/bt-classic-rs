@@ -9,7 +9,7 @@ use bt_classic_core::{
 use bt_core::{
     AuthenticationRequirements, BdAddr, ClassOfDevice, ConnHandle, Duration, Error, Instant,
     IoCapabilities, IoCapabilityNegativeReplyReason, LinkKey, LinkKeyType, Passkey, PbFlag,
-    PinCode, Status, hci::codes::op,
+    PinCode, Role, Status, hci::codes::op,
 };
 use support::{
     fake_controller::FakeController,
@@ -705,6 +705,101 @@ fn security_manager_returns_a_link_key_that_meets_the_level() {
     let packet = encode(&command);
     assert_eq!(&packet[3..9], &PEER.octets());
     assert_eq!(&packet[9..25], key.as_bytes());
+}
+
+/// Hands the events of `stack` to `security` and lets it answer.
+fn serve(stack: &mut DefaultHost, security: &mut SecurityManager, now: Instant) {
+    for _ in 0..100 {
+        let Some(event) = stack.poll_event() else {
+            security.service(now, stack);
+            return;
+        };
+        if let Event::Connected { handle, .. } = event {
+            security.on_connected(handle);
+        }
+        security.handle_event(&event);
+    }
+    panic!("the events do not end");
+}
+
+/// A device without Secure Simple Pairing connects again and still has the key
+/// from its PIN pairing. The controller asks for the key before the host knows
+/// the features of the device, which can even arrive after the encryption.
+#[test]
+fn security_manager_reconnects_a_bonded_peer_without_ssp() {
+    let psm = bt_classic_core::Psm::new(0x0003).unwrap();
+    for features_follow in [op::LINK_KEY_REQUEST_REPLY, op::READ_ENCRYPTION_KEY_SIZE] {
+        let now = Instant::from_micros(0);
+        let controller = FakeController::default();
+        let mut stack = initialized_with(&controller, HostConfig::default(), now);
+        stack
+            .register_psm(
+                psm,
+                PsmPolicy::accepting(672)
+                    .with_security(SecurityRequirements::at_level(SecurityLevel::Level2)),
+            )
+            .unwrap();
+        let handle = ConnHandle::new(16).unwrap();
+        let bond =
+            StoredLinkKey::with_type(PEER, LinkKey::new([0x5a; 16]), LinkKeyType::Combination);
+        let mut security = SecurityManager::new(PinCode::DEFAULT);
+        security.store_link_key(bond).unwrap();
+
+        stack.connect(now, PEER).unwrap();
+        for _ in 0..30 {
+            serve(&mut stack, &mut security, now);
+            let Some(command) = stack.poll_command() else {
+                break;
+            };
+            let opcode = command.opcode();
+            let status = Status::SUCCESS;
+            match opcode {
+                op::ROLE_DISCOVERY => {
+                    controller.role_discovery_complete(&mut stack, now, handle, Role::Central);
+                }
+                op::READ_ENCRYPTION_KEY_SIZE => {
+                    let [low, high] = handle.raw().to_le_bytes();
+                    controller.command_complete(&mut stack, now, opcode, &[0, low, high, 16]);
+                }
+                op::LINK_KEY_REQUEST_REPLY => {
+                    assert_eq!(&encode(&command)[9..25], bond.key.as_bytes());
+                    controller.command_complete(&mut stack, now, opcode, &[0]);
+                    controller.authentication_complete(&mut stack, now, status, handle);
+                }
+                _ => controller.command_status(&mut stack, now, opcode, status),
+            }
+            match opcode {
+                op::CREATE_CONNECTION => {
+                    controller
+                        .connection_complete(&mut stack, now, status, handle, PEER, 0x01, false);
+                }
+                op::AUTHENTICATION_REQUESTED => controller.link_key_request(&mut stack, now, PEER),
+                op::SET_CONNECTION_ENCRYPTION => {
+                    let cipher = EncryptionEnabled::On;
+                    controller.encryption_change(&mut stack, now, status, handle, cipher);
+                }
+                _ => {}
+            }
+            if opcode == features_follow {
+                if features_follow == op::READ_ENCRYPTION_KEY_SIZE {
+                    // Before features arrive, L2CAP must already accept a
+                    // Level 2 channel on the legacy Combination key once ready.
+                    serve(&mut stack, &mut security, now);
+                    assert!(security.is_ready(), "{:?}", security.stage());
+                    assert!(stack.l2cap_connect(now, handle, psm).is_ok());
+                }
+                let features = [0x11; 8];
+                controller.read_remote_supported_features_complete(
+                    &mut stack, now, status, handle, features,
+                );
+            }
+        }
+        assert!(security.is_ready(), "{:?}", security.stage());
+        assert_eq!(security.link_key(PEER).unwrap().key, bond.key);
+        if features_follow == op::LINK_KEY_REQUEST_REPLY {
+            assert!(stack.l2cap_connect(now, handle, psm).is_ok());
+        }
+    }
 }
 
 #[test]

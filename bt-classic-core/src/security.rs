@@ -938,7 +938,8 @@ impl SecurityManager {
                     && remote_supports_ssp.unwrap_or(true);
                 let action = match self.link_key_entry(*addr) {
                     Some(entry) => {
-                        if link_key_meets_level(entry.key_type, required, *remote_supports_ssp) {
+                        let ssp = supports_ssp(*remote_supports_ssp, entry.key_type);
+                        if link_key_meets_level(entry.key_type, required, ssp) {
                             SecurityAction::ReplyLinkKey {
                                 addr: *addr,
                                 key: entry.key,
@@ -1575,6 +1576,9 @@ impl SecurityManager {
         {
             state.key_type = Some(key_type);
         }
+        // No event reports the features of the peer, and they can arrive after
+        // the encryption.
+        state.remote_supports_ssp = supports_ssp(state.remote_supports_ssp, state.key_type);
         // Derive MITM protection from the effective key type even when the
         // event already carries one, so an authenticated stored key satisfies
         // Level 3 and a weaker key clears any stale value (Vol 3 Part C
@@ -1839,6 +1843,17 @@ impl SecurityManager {
 impl Default for SecurityManager {
     fn default() -> Self {
         Self::with_policy(SecurityPolicy::default())
+    }
+}
+
+/// Returns whether a peer supports Secure Simple Pairing, judged by the type of
+/// its key as long as its features are unknown.
+///
+/// Only a pairing without Secure Simple Pairing yields a `Combination` key.
+const fn supports_ssp(features: Option<bool>, key_type: Option<LinkKeyType>) -> Option<bool> {
+    match (features, key_type) {
+        (None, Some(LinkKeyType::Combination)) => Some(false),
+        _ => features,
     }
 }
 
@@ -2313,25 +2328,24 @@ mod tests {
             security: SecurityState::NONE,
         });
 
-        for remote_supports_ssp in [None, Some(true)] {
-            security.handle_event(&Event::LinkKeyRequest {
+        security.handle_event(&Event::LinkKeyRequest {
+            addr: PEER,
+            remote_supports_ssp: Some(true),
+        });
+        assert_eq!(
+            security.pop_action(),
+            Some(SecurityAction::RejectLinkKey {
                 addr: PEER,
-                remote_supports_ssp,
-            });
-            assert_eq!(
-                security.pop_action(),
-                Some(SecurityAction::RejectLinkKey {
-                    addr: PEER,
-                    require_mitm: false,
-                })
-            );
-        }
+                require_mitm: false,
+            })
+        );
     }
 
     #[test]
     fn legacy_combination_link_key_meets_level_two_and_three_for_legacy_peers() {
         // Table 5.8's non-SSP column requires a Combination key for Levels 2
-        // and 3.
+        // and 3. The key itself tells that the peer is a legacy one while its
+        // features are unknown.
         for level in [SecurityLevel::Level2, SecurityLevel::Level3] {
             let mut security = manager().with_level(level);
             let key = LinkKey::new([0x7d; 16]);
@@ -2344,18 +2358,20 @@ mod tests {
                 security: SecurityState::NONE,
             });
 
-            security.handle_event(&Event::LinkKeyRequest {
-                addr: PEER,
-                remote_supports_ssp: Some(false),
-            });
-            assert_eq!(
-                security.pop_action(),
-                Some(SecurityAction::ReplyLinkKey {
+            for remote_supports_ssp in [Some(false), None] {
+                security.handle_event(&Event::LinkKeyRequest {
                     addr: PEER,
-                    key,
-                    key_type: Some(LinkKeyType::Combination),
-                })
-            );
+                    remote_supports_ssp,
+                });
+                assert_eq!(
+                    security.pop_action(),
+                    Some(SecurityAction::ReplyLinkKey {
+                        addr: PEER,
+                        key,
+                        key_type: Some(LinkKeyType::Combination),
+                    })
+                );
+            }
         }
     }
 

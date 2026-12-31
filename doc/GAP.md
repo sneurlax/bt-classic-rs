@@ -528,7 +528,11 @@ a persisted bond, and falls back to the least-recently used bond only when every
 entry is bonded. Re-pairing or re-seeding an existing peer refreshes its
 recency. The
 key is offered only when `link_key_meets_level` accepts its type for the active
-level and the peer's `remote_supports_ssp` column. The active level is the
+level and the peer's `remote_supports_ssp` column. The controller can ask for
+the key before the host has read the peer's features. While they are unknown, a
+`Combination` key counts as the key of a non-SSP peer, because only a pairing
+without SSP yields that type. Readiness follows the same rule, since the features
+can also arrive after the encryption. The active level is the
 configured `SecurityLevel`, raised by the most recent `Event::SecurityRequired`
 requirements (a MITM requirement implies Level 3) only when that request's
 address matches the tracked link; requirements learned for one peer never

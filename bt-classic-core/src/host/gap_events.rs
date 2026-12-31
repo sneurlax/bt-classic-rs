@@ -767,6 +767,7 @@ impl<
         if status.is_success() {
             connection.features = Some(features);
             connection.sync_remote_ssp_support();
+            self.sync_l2cap_security(handle);
         }
 
         self.advance_link_info(handle, LinkInfoStage::Features, status.is_success());
@@ -813,6 +814,10 @@ impl<
                 page
             }
         };
+
+        if success && page_number == expected_page {
+            self.sync_l2cap_security(handle);
+        }
 
         self.advance_link_info(
             handle,

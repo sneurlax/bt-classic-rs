@@ -1760,12 +1760,19 @@ impl<
         }
     }
 
-    fn sync_l2cap_security(&mut self, handle: ConnHandle) {
-        if let Some(security) = self
+    pub(super) fn sync_l2cap_security(&mut self, handle: ConnHandle) {
+        if let Some(mut security) = self
             .gap
             .connection(handle)
             .map(|connection| connection.security)
         {
+            // While the peer's features are still unknown, a `Combination` key
+            // proves a legacy pairing, matching `SecurityManager`.
+            if security.remote_supports_ssp.is_none()
+                && matches!(security.key_type, Some(LinkKeyType::Combination))
+            {
+                security.remote_supports_ssp = Some(false);
+            }
             let effects = self.l2cap.set_security(handle, security, self.now);
             self.push_l2cap_effects(effects);
         }

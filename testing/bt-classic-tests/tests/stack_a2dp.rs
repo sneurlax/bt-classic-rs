@@ -13,7 +13,7 @@ use bt_classic_tests::support::{
     pending::PendingL2cap,
     record::drain_core,
 };
-use bt_core::{Duration, Role, Status};
+use bt_core::{Duration, Instant, Role, Status};
 use support::stack::Pair;
 
 struct Harness {
@@ -166,16 +166,21 @@ impl Harness {
         self.collect_events();
     }
 
+    /// Runs both ends once and delivers what they sent.
+    fn pass(&mut self) {
+        self.forward();
+        self.apply_actions();
+        self.pair.pump();
+        self.collect_events();
+    }
+
     fn drive(&mut self) {
         let mut idle = 0;
         for _ in 0..512 {
             let mut progressed = false;
             let before_a = self.source_events.len();
             let before_b = self.sink_events.len();
-            self.forward();
-            self.apply_actions();
-            self.pair.pump();
-            self.collect_events();
+            self.pass();
             progressed |= self.source_events.len() != before_a;
             progressed |= self.sink_events.len() != before_b;
             progressed |= !self.pending_a.is_empty();
@@ -192,6 +197,25 @@ impl Harness {
         panic!("A2DP simulation did not settle");
     }
 
+    /// Lets `time` pass and wakes each facade at its deadlines, as a runner does.
+    fn run_for(&mut self, time: Duration) {
+        let end = self.pair.now.wrapping_add(time);
+        while !Instant::reached(self.pair.now, end) {
+            self.drive();
+            self.pair.now = self.pair.now.wrapping_add(Duration::from_millis(5));
+            let now = self.pair.now;
+            let due =
+                |deadline: Option<Instant>| deadline.is_some_and(|at| Instant::reached(now, at));
+            if due(self.source.next_deadline()) {
+                self.source.handle_timeout(now);
+            }
+            if due(self.sink.next_deadline()) {
+                self.sink.handle_timeout(now);
+            }
+        }
+        self.drive();
+    }
+
     fn setup(&mut self) {
         self.setup_with(false);
     }
@@ -203,6 +227,11 @@ impl Harness {
     }
 
     fn setup_with(&mut self, sink_initiates: bool) {
+        self.connect(sink_initiates);
+        self.wait_for_streaming();
+    }
+
+    fn connect(&mut self, sink_initiates: bool) {
         if sink_initiates {
             self.sink
                 .connect(self.pair.now, support::stack::PEER_A)
@@ -213,7 +242,6 @@ impl Harness {
                 .connect(self.pair.now, support::stack::PEER_B)
                 .unwrap();
         }
-        self.wait_for_streaming();
     }
 
     fn wait_for_streaming(&mut self) {
@@ -858,6 +886,90 @@ fn disconnect_during_streaming_is_clean() {
             .any(|event| matches!(event, A2dpEvent::Disconnected { .. }))
     );
     let _ = channel;
+}
+
+#[test]
+fn close_ends_the_stream_at_any_point_of_its_setup() {
+    use bt_classic_a2dp::{SinkState, SourceState};
+
+    for sink_initiates in [false, true] {
+        for passes in 0.. {
+            let mut harness = Harness::new();
+            harness.connect(sink_initiates);
+            for _ in 0..passes {
+                harness.pass();
+            }
+            let streaming = harness
+                .source_events
+                .iter()
+                .any(|event| matches!(event, A2dpEvent::Streaming { .. }));
+            harness.source_events.clear();
+            harness.sink_events.clear();
+
+            // A later command must not take the place of the close.
+            let now = harness.pair.now;
+            if sink_initiates {
+                harness.sink.close(now).unwrap();
+                let _ = harness.sink.get_configuration(now);
+            } else {
+                harness.source.close(now).unwrap();
+                let _ = harness.source.get_configuration(now);
+            }
+            harness.run_for(Duration::from_millis(40));
+            let states = (harness.source.state(), harness.sink.state());
+            assert!(
+                matches!(
+                    states,
+                    (SourceState::Idle, SinkState::Idle | SinkState::Listening)
+                ),
+                "{states:?} after a close at pass {passes}, sink initiates: {sink_initiates}"
+            );
+            assert!(harness.source.session().stream().is_none());
+            assert!(harness.sink.session().stream().is_none());
+            let events = if sink_initiates {
+                &harness.sink_events
+            } else {
+                &harness.source_events
+            };
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, A2dpEvent::Streaming { .. })),
+                "{events:?} after a close at pass {passes}, sink initiates: {sink_initiates}"
+            );
+            if streaming {
+                break;
+            }
+            assert!(passes < 64, "the stream did not start");
+        }
+    }
+}
+
+#[test]
+fn close_ends_the_stream_after_a_command_that_the_peer_rejects() {
+    // The sink takes only the narrow configuration, so it rejects this one.
+    let mut harness = Harness::with_configs(SourceConfig::default(), narrow_sink_config());
+    harness.setup();
+    harness.source.suspend(harness.pair.now).unwrap();
+    harness.drive();
+    let mut config = narrow_sbc_config();
+    config.subbands = bt_classic_sbc::Subbands::Eight;
+
+    let now = harness.pair.now;
+    harness.source.reconfigure(now, config).unwrap();
+    harness.source.close(now).unwrap();
+    harness.run_for(Duration::from_millis(40));
+
+    assert_eq!(harness.source.state(), bt_classic_a2dp::SourceState::Idle);
+    assert_eq!(harness.sink.state(), bt_classic_a2dp::SinkState::Listening);
+    assert!(matches!(
+        harness.source_events[..],
+        [
+            ..,
+            A2dpEvent::Error(bt_classic_a2dp::Error::Rejected(_)),
+            A2dpEvent::Closed { .. }
+        ]
+    ));
 }
 
 #[test]

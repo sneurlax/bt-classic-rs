@@ -71,7 +71,13 @@ depends on the profile crate.
 - `close()` waits in `Closing` for the peer's release response before returning
   to a resting state; a basic signaling command that hits a busy transaction is
   deferred and retried within the session response timeout instead of stalling
-  or being dropped, and a media-channel wait is bounded. SDP discovery failures
+  or being dropped, and a media-channel wait is bounded. Only `abort` takes the
+  place of a `close` that waits for the answer to an earlier command. Until the
+  stream has ended, `reconfigure` and `get_configuration` return
+  `UnexpectedState`, and the answer to a Start that was on its way is not
+  reported as `Streaming`. BlueZ and Zephyr reject a Close that comes before the
+  media channel is connected; the facade then ends the stream with Abort and
+  reports `Error` in place of `Closed`. SDP discovery failures
   emit `Error` and return the facade to its resting state. A listening sink
   performs SDP discovery for an inbound source on ACL connection (or when
   `listen` is called with a known handle) and keeps the discovered record in

@@ -428,7 +428,7 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
     /// `close` while setup is in progress cancels discovery and signaling work.
     pub fn close(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
-        if self.state == SourceState::Closing {
+        if matches!(self.state, SourceState::Closing | SourceState::Aborting) {
             return Ok(());
         }
         let seid = self
@@ -493,6 +493,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
         config: bt_classic_sbc::Config,
     ) -> Result<(), Error> {
         self.now = now;
+        if matches!(self.state, SourceState::Closing | SourceState::Aborting) {
+            return Err(Error::UnexpectedState);
+        }
         let stream = self.avdtp.stream().ok_or(Error::UnexpectedState)?;
         if stream.state != StreamState::Open {
             return Err(Error::UnexpectedState);
@@ -506,6 +509,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
     /// The result is delivered as [`A2dpEvent::ConfigurationReceived`].
     pub fn get_configuration(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
+        if matches!(self.state, SourceState::Closing | SourceState::Aborting) {
+            return Err(Error::UnexpectedState);
+        }
         let stream = self.avdtp.stream().ok_or(Error::UnexpectedState)?;
         let seid = stream.remote_seid;
         self.schedule_action(SourceAction::GetConfiguration { seid })
@@ -878,6 +884,21 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
     }
 
     fn handle_avdtp_event(&mut self, event: avdtp::Event) {
+        if matches!(self.state, SourceState::Closing | SourceState::Aborting)
+            && matches!(
+                event,
+                avdtp::Event::Configured { .. }
+                    | avdtp::Event::Opened { .. }
+                    | avdtp::Event::MediaConnected { .. }
+                    | avdtp::Event::Started { .. }
+                    | avdtp::Event::Suspended { .. }
+            )
+        {
+            // The stream ends, whatever it has reached by now. The release may
+            // have waited for this answer.
+            self.run_pending(true);
+            return;
+        }
         match event {
             avdtp::Event::SignalingConnected { .. } => {
                 // Only the side that opened the signaling channel starts
@@ -910,6 +931,7 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                     {
                         self.emit(A2dpEvent::ConfigurationReceived { handle, codec });
                     }
+                    self.run_pending(true);
                     return;
                 }
                 if self.remote_seid != Some(seid) {
@@ -1113,17 +1135,17 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 detail: _,
             } => {
                 // Suspend falls back to its initial STREAMING state.
-                self.pending = None;
                 self.emit(A2dpEvent::Error(Error::Rejected(error)));
+                self.run_pending(true);
             }
             avdtp::Event::Rejected {
                 signal: avdtp::SignalId::Reconfigure | avdtp::SignalId::GetConfiguration,
                 error,
                 detail: _,
             } => {
-                self.pending = None;
                 self.awaiting_configuration = false;
                 self.emit(A2dpEvent::Error(Error::Rejected(error)));
+                self.run_pending(true);
             }
             avdtp::Event::Rejected {
                 signal: _,
@@ -1136,9 +1158,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 avdtp::SignalId::Suspend
                 | avdtp::SignalId::Reconfigure
                 | avdtp::SignalId::GetConfiguration => {
-                    self.pending = None;
                     self.awaiting_configuration = false;
                     self.emit(A2dpEvent::Error(Error::Timeout));
+                    self.run_pending(true);
                 }
                 _ => self.fail(Error::Timeout),
             },
@@ -1405,13 +1427,13 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
         if !force && !Instant::reached(self.now, pending.retry_at) {
             return;
         }
-        if Instant::reached(self.now, pending.deadline) {
-            self.pending = None;
-            self.pending_timeout(pending.action);
-            return;
-        }
+        let expired = Instant::reached(self.now, pending.deadline);
         match self.execute_action(pending.action) {
             Ok(()) => self.pending = None,
+            Err(_) if expired => {
+                self.pending = None;
+                self.pending_timeout(pending.action);
+            }
             Err(error) if error.is_would_block() => {
                 pending.retry_at = self.now.wrapping_add(START_RETRY);
                 self.pending = Some(pending);
@@ -2445,6 +2467,131 @@ mod tests {
         );
     }
 
+    /// Completes the queued sends and returns the label of the `signal` command
+    /// among them.
+    fn sent_command(source: &mut A2dpSource<'static, 672>, signal: avdtp::SignalId) -> Option<u8> {
+        let mut label = None;
+        loop {
+            let cid = match source.poll_action() {
+                Some(L2capAction::Send { cid, data }) => {
+                    if data[0] & 0x03 == 0 && data[1] & 0x3f == signal.as_raw() {
+                        label = Some(data[0] >> 4);
+                    }
+                    cid
+                }
+                Some(_) => continue,
+                None => return label,
+            };
+            source
+                .handle_core_event(source.now, &Event::L2capTxReady { cid })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn close_outlives_the_command_that_it_waits_for() {
+        for rejected in [true, false] {
+            let (mut source, handle, signaling) = peer_configured_source();
+            peer_opens_source(&mut source, handle, signaling);
+            while source.poll_event().is_some() {}
+
+            source.get_configuration(Instant::ZERO).unwrap();
+            let label = sent_command(&mut source, avdtp::SignalId::GetConfiguration).unwrap();
+            source.close(Instant::from_micros(1_000)).unwrap();
+            assert_eq!(sent_command(&mut source, avdtp::SignalId::Close), None);
+
+            // The peer refuses the first command, or never answers it.
+            if rejected {
+                let reject = [
+                    label << 4 | 0x03,
+                    avdtp::SignalId::GetConfiguration.as_raw(),
+                    avdtp::ProtocolError::NotSupportedCommand.as_raw(),
+                ];
+                source
+                    .handle_core_event(
+                        Instant::ZERO,
+                        &Event::L2capData {
+                            handle,
+                            cid: signaling,
+                            data: &reject,
+                        },
+                    )
+                    .unwrap();
+            } else {
+                let timeout = source.config.avdtp.response_timeout;
+                source.handle_timeout(Instant::ZERO.wrapping_add(timeout));
+            }
+            assert!(matches!(source.poll_event(), Some(A2dpEvent::Error(_))));
+            assert_eq!(source.state(), SourceState::Closing);
+
+            // A waiting command is tried again every few milliseconds.
+            source.handle_timeout(source.now.wrapping_add(Duration::from_millis(10)));
+            assert!(
+                sent_command(&mut source, avdtp::SignalId::Close).is_some(),
+                "the close was lost, first command rejected: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_overtakes_a_waiting_close() {
+        let (mut source, handle, signaling) = peer_configured_source();
+        peer_opens_source(&mut source, handle, signaling);
+        let media = bt_classic_core::ChannelId::new(0x41).unwrap();
+        for event in [
+            Event::L2capChannelRequest {
+                handle,
+                cid: media,
+                psm: AVDTP_PSM,
+            },
+            Event::L2capChannelOpened {
+                handle,
+                cid: media,
+                psm: AVDTP_PSM,
+                mtu: 672,
+                direction: bt_classic_core::ChannelDirection::Inbound,
+            },
+        ] {
+            source.handle_core_event(Instant::ZERO, &event).unwrap();
+        }
+        source.start(Instant::ZERO).unwrap();
+        let label = sent_command(&mut source, avdtp::SignalId::Start).unwrap();
+        while source.poll_event().is_some() {}
+
+        source.close(Instant::ZERO).unwrap();
+        let config = source.codec().unwrap().sbc;
+        assert_eq!(
+            source.get_configuration(Instant::ZERO),
+            Err(Error::UnexpectedState)
+        );
+        assert_eq!(
+            source.reconfigure(Instant::ZERO, config),
+            Err(Error::UnexpectedState)
+        );
+
+        // The stream does not play for a moment when the peer accepts Start.
+        let mut packet = [0u8; 16];
+        let len = response_packet(
+            label,
+            avdtp::SignalId::Start,
+            avdtp::Body::Empty,
+            &mut packet,
+        );
+        source
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::L2capData {
+                    handle,
+                    cid: signaling,
+                    data: &packet[..len],
+                },
+            )
+            .unwrap();
+        assert_eq!(source.state(), SourceState::Closing);
+        assert_eq!(source.poll_event(), None);
+        assert!(sent_command(&mut source, avdtp::SignalId::Close).is_some());
+    }
+
     #[test]
     fn close_during_discovery_cancels_setup() {
         let mut source = source_with::<8, 672>(SourceConfig::default());
@@ -2536,6 +2683,58 @@ mod tests {
         assert!(matches!(
             source.poll_event(),
             Some(A2dpEvent::Error(Error::Timeout))
+        ));
+    }
+
+    #[test]
+    fn close_sent_at_same_instant_outlives_a_late_timeout_tick() {
+        let (mut source, handle, signaling) = peer_configured_source();
+        peer_opens_source(&mut source, handle, signaling);
+        let timeout = SourceConfig::default().avdtp.response_timeout;
+        source.get_configuration(Instant::ZERO).unwrap();
+        assert!(sent_command(&mut source, avdtp::SignalId::GetConfiguration).is_some());
+        source.close(Instant::ZERO).unwrap();
+        while source.poll_event().is_some() {}
+
+        source.handle_timeout(
+            Instant::ZERO
+                .wrapping_add(timeout)
+                .wrapping_add(Duration::from_millis(5)),
+        );
+        assert_eq!(source.state(), SourceState::Closing);
+        assert!(matches!(
+            source.poll_event(),
+            Some(A2dpEvent::Error(Error::Timeout))
+        ));
+        assert!(sent_command(&mut source, avdtp::SignalId::Close).is_some());
+    }
+
+    #[test]
+    fn close_while_aborting_keeps_the_abort_and_signaling() {
+        let (mut source, _handle, _signaling) = peer_configured_source();
+        source.abort(Instant::ZERO).unwrap();
+        assert_eq!(source.state(), SourceState::Aborting);
+        assert!(sent_command(&mut source, avdtp::SignalId::Abort).is_some());
+
+        // Calling close while Abort is in flight must not tear down signaling.
+        source.close(Instant::ZERO).unwrap();
+        assert_eq!(source.state(), SourceState::Aborting);
+        assert!(source.poll_action().is_none());
+
+        // If Abort itself is deferred, close must not replace it with Close.
+        source.pending = Some(Deferred {
+            action: SourceAction::Abort { seid: 2 },
+            retry_at: Instant::ZERO,
+            deadline: Instant::from_micros(100),
+        });
+        source.close(Instant::ZERO).unwrap();
+        assert_eq!(source.state(), SourceState::Aborting);
+        assert!(matches!(
+            source.pending,
+            Some(Deferred {
+                action: SourceAction::Abort { .. },
+                ..
+            })
         ));
     }
 }

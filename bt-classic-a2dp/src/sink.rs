@@ -1255,7 +1255,8 @@ impl<'a> A2dpSink<'a> {
             return;
         }
         match event {
-            avdtp::Event::SignalingConnected { .. } => {
+            avdtp::Event::SignalingConnected { outbound, .. } => {
+                self.initiated = outbound;
                 if self.initiated {
                     self.drive_endpoint_discovery();
                 } else if self.listening {

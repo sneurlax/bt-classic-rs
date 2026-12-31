@@ -14,6 +14,7 @@ impl Session {
             remote_seps: Vec::new(),
             signaling: None,
             signaling_connecting: false,
+            held_signaling: None,
             media: None,
             media_peer_mtu: None,
             stream: None,
@@ -227,12 +228,13 @@ impl Session {
 
     /// Opens the outbound AVDTP signaling channel.
     ///
-    /// Returns `true` when this call queued an outbound connection, so this
-    /// side is the initiator and must drive endpoint discovery. Returns `false`
+    /// Returns `true` when this call queued an outbound connection and `false`
     /// when the session is already attached to (or accepting) a peer-initiated
-    /// signaling channel: the peer is the initiator and this side must wait
-    /// for its commands. Some sinks, including the Bose QC35, open the
-    /// signaling channel themselves.
+    /// signaling channel. When both sides connect at the same moment, either
+    /// channel may survive: [`Event::SignalingConnected::outbound`] reports
+    /// which side opened the surviving channel and therefore drives endpoint
+    /// discovery. Some sinks, including the Bose QC35, open the signaling
+    /// channel themselves.
     pub fn connect_signaling(&mut self, now: Instant, handle: ConnHandle) -> Result<bool, Error> {
         self.now = now;
         if let Some(current) = self.handle
@@ -251,11 +253,7 @@ impl Session {
             // opened yet, so the session is already attaching to it.
             // `SignalingConnected` follows when it opens; a local connect
             // racing the peer's request must not surface a spurious error.
-            if self
-                .pending_inbound
-                .iter()
-                .any(|pending| pending.role == ChannelRole::Signaling)
-            {
+            if self.peer_signaling_pending() {
                 return Ok(false);
             }
             return Err(Error::UnexpectedState);
@@ -313,7 +311,7 @@ impl Session {
     pub fn disconnect(&mut self) -> Result<(), Error> {
         let handle = self.handle;
         let media = self.media.take();
-        let signaling = self.signaling.take();
+        let signaling = self.signaling.take().or(self.held_signaling.take());
         // Record in-flight outbound connects before retaining only disconnects
         // so unpolled `Connect` actions are dropped without leaving stale
         // expectations behind.

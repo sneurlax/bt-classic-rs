@@ -968,7 +968,8 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             return;
         }
         match event {
-            avdtp::Event::SignalingConnected { .. } => {
+            avdtp::Event::SignalingConnected { outbound, .. } => {
+                self.initiated = outbound;
                 // Only the side that opened the signaling channel starts
                 // discovery. A source that accepted an inbound channel waits
                 // for the remote initiator (for example a sink using

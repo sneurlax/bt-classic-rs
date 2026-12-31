@@ -137,6 +137,10 @@ impl Session {
                 }
                 self.emit(Event::SignalingClosed { handle, reason });
                 return Ok(());
+            } else if Some(cid) == self.held_signaling {
+                // The other one is still opening.
+                self.held_signaling = None;
+                return Ok(());
             } else if Some(cid) == self.media {
                 return self.handle_media_loss(cid, reason);
             }
@@ -167,9 +171,7 @@ impl Session {
             let pending = self.pending_outbound.swap_remove_back(index).unwrap();
             match pending.role {
                 ChannelRole::Signaling => {
-                    self.signaling_connecting = false;
-                    self.handle = None;
-                    self.emit(Event::SignalingClosed { handle, reason });
+                    self.handle_signaling_failed(handle, reason);
                     Ok(())
                 }
                 ChannelRole::Media => self.handle_media_loss(cid, reason),
@@ -183,9 +185,7 @@ impl Session {
             // The peer gave up a channel this side had accepted before it was
             // configured. Free its role, or no later attempt gets one.
             if self.pending_inbound.swap_remove(index).role == ChannelRole::Signaling {
-                self.signaling_connecting = false;
-                self.handle = None;
-                self.emit(Event::SignalingClosed { handle, reason });
+                self.handle_signaling_failed(handle, reason);
             }
             Ok(())
         } else {
@@ -243,6 +243,7 @@ impl Session {
         info!("avdtp", "link reset", text("dropping all session state"));
         self.signaling = None;
         self.signaling_connecting = false;
+        self.held_signaling = None;
         self.media = None;
         self.media_peer_mtu = None;
         self.stream = None;

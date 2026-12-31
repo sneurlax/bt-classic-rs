@@ -117,6 +117,14 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
     }
 
+    /// Ends a connection attempt whose link lost the security in the meantime.
+    pub(crate) fn on_unsecured_channel(&mut self, handle: ConnHandle) {
+        if self.state == HfpState::Connecting && self.dlci.is_none() {
+            self.session_active = true;
+            self.on_rfcomm_closed(handle, 0, Status::INSUFFICIENT_SECURITY);
+        }
+    }
+
     pub(super) fn on_rfcomm_closed(&mut self, handle: ConnHandle, dlci: u8, reason: Status) {
         let is_data_dlc = self.dlci == Some(dlci);
         if !is_data_dlc && dlci != 0 {
@@ -125,6 +133,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.dlci = None;
         self.slc_established = false;
         self.hf_pending = HfPending::None;
+        // These settings end with the connection, so the next one asks again.
+        self.hf_optional_clip = false;
+        self.hf_optional_ccwa = false;
+        self.hf_optional_nrec = false;
+        self.hf_optional_cmee = false;
+        self.peer_cli = false;
         self.ag_await = AgAwait::None;
         self.at.reset();
         self.at_tx.clear();
@@ -332,7 +346,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             }
             AtCommand::Chup => {
                 let _ = self.send_line(b"OK");
-                let _ = self.apply_call_state(CallState::Idle);
+                let _ = self.handle_chup();
             }
             AtCommand::Answer => {
                 let _ = self.send_line(b"OK");

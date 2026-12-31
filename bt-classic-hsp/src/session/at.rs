@@ -87,6 +87,14 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.emit(HspEvent::ServiceLevelConnection { handle });
     }
 
+    /// Ends a connection attempt whose link lost the security in the meantime.
+    pub(crate) fn on_unsecured_channel(&mut self, handle: ConnHandle) {
+        if self.state == HspState::Connecting {
+            self.session_active = true;
+            self.on_rfcomm_closed(handle, 0, Status::INSUFFICIENT_SECURITY);
+        }
+    }
+
     pub(super) fn on_rfcomm_closed(&mut self, handle: ConnHandle, dlci: u8, reason: Status) {
         let is_data_dlc = self.dlci == Some(dlci);
         if !is_data_dlc && dlci != 0 {

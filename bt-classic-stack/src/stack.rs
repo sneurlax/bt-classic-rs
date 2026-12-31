@@ -778,7 +778,9 @@ impl<
             note_error(&mut error, self.mux.handle_core_event(now, &routed.event));
             note_error(&mut error, self.drain_rfcomm(now));
         }
-        if matches!(routed.event, Event::Disconnected { .. }) {
+        // The session drops its handle when its own link goes down. Another
+        // link's teardown must not touch the open DLCs or the active call.
+        if matches!(routed.event, Event::Disconnected { .. }) && self.mux.handle().is_none() {
             // The session usually closes every DLC and emits `Closed` events
             // before this point; clear the routing table anyway so a session
             // that reset without events cannot leave a stale DLCI owner.
@@ -1274,7 +1276,7 @@ impl<
             let claimed = self
                 .hfp
                 .as_ref()
-                .is_some_and(|hfp| hfp.owns_channel(server_channel));
+                .is_some_and(|hfp| hfp.owns_channel(server_channel) && hfp.is_secured(handle));
             if claimed {
                 note_error(&mut error, self.mux.accept(now, dlci));
             } else {
@@ -1289,7 +1291,7 @@ impl<
             let claimed = self
                 .hsp
                 .as_ref()
-                .is_some_and(|hsp| hsp.owns_channel(server_channel));
+                .is_some_and(|hsp| hsp.owns_channel(server_channel) && hsp.is_secured(handle));
             if claimed {
                 note_error(&mut error, self.mux.accept(now, dlci));
             } else {
@@ -1409,12 +1411,22 @@ impl<
             Some(Slot::Hfp) => {
                 if let Some(hfp) = self.hfp.as_mut() {
                     hfp.handle_rfcomm_event(now, event);
+                    if let RfcommEvent::ChannelOpened { handle, dlci } = *event
+                        && !hfp.is_secured(handle)
+                    {
+                        note_error(&mut error, self.mux.close_at(now, dlci));
+                    }
                 }
             }
             #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
             Some(Slot::Hsp) => {
                 if let Some(hsp) = self.hsp.as_mut() {
                     hsp.handle_rfcomm_event(now, event);
+                    if let RfcommEvent::ChannelOpened { handle, dlci } = *event
+                        && !hsp.is_secured(handle)
+                    {
+                        note_error(&mut error, self.mux.close_at(now, dlci));
+                    }
                 }
             }
             #[cfg(feature = "spp")]

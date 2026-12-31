@@ -231,6 +231,14 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   `+CIND=?` declaration. The Hands-Free unit must map names to indices instead
   of assuming the fixed AG order. Track up to ten indicators so a vendor
   indicator inserted before the standard list does not discard the layout.
+- **HFP held calls:** `callheld` is 1 for an active and a held call, and 2 for a
+  held call without an active one (HFP 1.6 section 4.31.2). `AT+CHUP` has no
+  effect on a held call (section 4.33.2), so a Hands-Free application ends one
+  with `release` (`AT+CHLD=0`). `hold` (`AT+CHLD=2`) resumes it, or swaps it with
+  the active call. After a swap the gateway repeats `+CIEV: 4,1` and the
+  `CallState` event, although the state stays the same. The gateway has no state
+  for a waiting call. It answers `AT+CHLD=0` and `AT+CHLD=2` for one with `OK`
+  and does nothing.
 - **HFP boolean parameters:** `AT+CLIP`, `AT+CCWA`, and `AT+NREC` take only the
   first comma-separated field; some units append the 3GPP service class (for
   example `AT+CCWA=1,1`).

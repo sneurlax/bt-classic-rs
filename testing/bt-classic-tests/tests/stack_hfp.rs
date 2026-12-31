@@ -1210,6 +1210,129 @@ fn hands_free_dials_a_number() {
     assert_eq!(harness.agent.call_state(), CallState::Idle);
 }
 
+/// HFP 1.6 sections 4.31.2 and 4.33.2. Swapping the calls is reported although
+/// the value stays the same, and `AT+CHUP` has no effect on a held call.
+#[test]
+fn hands_free_controls_an_active_and_a_held_call() {
+    use CallState::{Active, ActiveAndHeld, Held, Idle};
+    for (state, command, next, reports) in [
+        (ActiveAndHeld, "AT+CHLD=0\r", Active, &["+CIEV: 4,0"][..]),
+        (ActiveAndHeld, "AT+CHLD=1\r", Active, &["+CIEV: 4,0"]),
+        (ActiveAndHeld, "AT+CHLD=2\r", ActiveAndHeld, &["+CIEV: 4,1"]),
+        (ActiveAndHeld, "AT+CHLD=3\r", Active, &["+CIEV: 4,0"]),
+        (ActiveAndHeld, "AT+CHUP\r", Held, &["+CIEV: 4,2"]),
+        (Held, "AT+CHLD=0\r", Idle, &["+CIEV: 2,0", "+CIEV: 4,0"]),
+        (Held, "AT+CHLD=1\r", Active, &["+CIEV: 4,0"]),
+        (Held, "AT+CHLD=2\r", Active, &["+CIEV: 4,0"]),
+        (Held, "AT+CHLD=3\r", Active, &["+CIEV: 4,0"]),
+        (Held, "AT+CHUP\r", Held, &[]),
+    ] {
+        let mut harness = Harness::new();
+        harness.wait_for_slc();
+        let now = harness.pair.now;
+        harness.agent.set_call_state(now, Active).unwrap();
+        harness.wait_for_audio();
+        harness.agent.set_call_state(now, state).unwrap();
+        harness.drive();
+        harness.agent_events.clear();
+        harness.at_trace.clear();
+
+        harness.inject_at_from_hands_free(command.as_bytes());
+        harness.drive();
+        let told: Vec<_> = harness
+            .agent_events
+            .iter()
+            .filter_map(|event| match event {
+                HfpEvent::CallState { state, .. } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        let expected: &[_] = if reports.is_empty() { &[] } else { &[next] };
+        assert_eq!(told, expected, "{command:?} in {state:?}");
+        let sent: Vec<_> = harness
+            .at_lines(AtOrigin::AudioGateway)
+            .filter(|line| line.starts_with(b"+CIEV"))
+            .map(String::from_utf8_lossy)
+            .collect();
+        assert_eq!(sent, reports, "{command:?} in {state:?}");
+        assert_eq!(harness.agent.call_state(), next);
+        assert_eq!(harness.hands_free.call_state(), next);
+        assert_eq!(
+            harness.agent.is_audio_active(),
+            matches!(next, Active | ActiveAndHeld)
+        );
+    }
+}
+
+#[test]
+fn ringback_audio_stays_open_until_the_call_ends() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    harness
+        .agent
+        .set_call_state(now, CallState::Dialing)
+        .unwrap();
+    harness.agent.start_audio(now).unwrap();
+    harness.wait_for_audio();
+
+    // Dialing after Active is the next call.
+    for state in [CallState::Alerting, CallState::Active, CallState::Dialing] {
+        harness.agent.set_call_state(now, state).unwrap();
+        harness.drive();
+        assert!(harness.agent.is_audio_active(), "{state:?}");
+    }
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+    assert!(!harness.agent.is_audio_active());
+}
+
+#[test]
+fn reconnecting_on_the_same_link_enables_caller_id_again() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    harness.hands_free.disconnect(harness.pair.now).unwrap();
+    harness.drive();
+    assert!(!harness.agent.is_connected());
+
+    harness.at_trace.clear();
+    harness
+        .hands_free
+        .connect(harness.pair.now, PEER_B)
+        .unwrap();
+    harness.wait_for_slc();
+    for command in [&b"AT+CLIP=1"[..], b"AT+CCWA=1", b"AT+NREC=0", b"AT+CMEE=1"] {
+        assert!(
+            harness.at_position(AtOrigin::HandsFree, command).is_some(),
+            "{:?} is missing",
+            String::from_utf8_lossy(command)
+        );
+    }
+}
+
+/// HFP 1.6 section 4.23: the request for caller ID ends with the connection.
+#[test]
+fn the_gateway_forgets_the_caller_id_request_with_the_connection() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let number = PhoneNumber::from_bytes(b"+331234").unwrap();
+    harness.agent.clip(now, number).unwrap();
+    harness.hands_free.disconnect(now).unwrap();
+    harness.drive();
+
+    // This time the gateway does not get the request.
+    harness.suppress_agent_input = Some(b"AT+CLIP=1".to_vec());
+    harness.at_trace.clear();
+    harness.hands_free.connect(now, PEER_B).unwrap();
+    harness.drive_until_line(AtOrigin::HandsFree, b"AT+CLIP=1");
+    assert!(harness.agent.is_connected());
+    assert_eq!(
+        harness.agent.clip(now, number),
+        Err(bt_classic_hfp::Error::UnexpectedState)
+    );
+}
+
 #[test]
 fn security_is_required_before_discovery() {
     let mut config = HfpConfig::hands_free();

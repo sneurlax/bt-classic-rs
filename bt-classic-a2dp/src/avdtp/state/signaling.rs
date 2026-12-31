@@ -521,6 +521,9 @@ impl Session {
                 local_seid,
                 remote_seid,
             });
+            self.settle_pending(
+                |context| matches!(context, TxContext::Start { seid } if *seid == remote_seid),
+            );
         }
         self.send_accept(transaction, SignalId::Start, Body::Empty)
     }
@@ -569,6 +572,9 @@ impl Session {
                 local_seid,
                 remote_seid,
             });
+            self.settle_pending(
+                |context| matches!(context, TxContext::Suspend { seid } if *seid == remote_seid),
+            );
         }
         self.send_accept(transaction, SignalId::Suspend, Body::Empty)
     }
@@ -593,17 +599,27 @@ impl Session {
         if stream.local_seid != seid
             || !matches!(
                 stream.state,
-                StreamState::Configured | StreamState::Open | StreamState::Streaming
+                StreamState::Configured
+                    | StreamState::Open
+                    | StreamState::Streaming
+                    | StreamState::Closing
             )
         {
             return self.send_reject(transaction, SignalId::Close, ProtocolError::BadState);
         }
         let (local_seid, remote_seid) = (stream.local_seid, stream.remote_seid);
+        // The peer that sent Close owns the transport-channel teardown; closing
+        // it here would race with the peer's L2CAP Disconnection Request. When
+        // both sides sent Close, neither may wait for the other.
+        let crossed = stream.state == StreamState::Closing;
         self.send_accept(transaction, SignalId::Close, Body::Empty)?;
         self.set_stream_state(StreamState::Closing);
-        // The peer that sent Close owns the transport-channel teardown; closing
-        // it here would race with the peer's L2CAP Disconnection Request.
-        self.teardown_stream(false)?;
+        self.teardown_stream(crossed)?;
+        if crossed {
+            self.settle_pending(
+                |context| matches!(context, TxContext::Close { seid, .. } if *seid == remote_seid),
+            );
+        }
         info!(
             "avdtp",
             "stream closed by peer",
@@ -758,6 +774,14 @@ impl Session {
             return Ok(());
         }
         self.pending_transaction = None;
+        if pending.settled {
+            debug!(
+                "avdtp",
+                "answer to a crossed command",
+                u8("signal", signal.as_raw())
+            );
+            return Ok(());
+        }
 
         if message_type == MessageType::Reject {
             let (error, detail, accepted_short_form) =
@@ -900,6 +924,9 @@ impl Session {
             return Ok(());
         }
         self.pending_transaction = None;
+        if pending.settled {
+            return Ok(());
+        }
         let error = match signal::decode_body(pending.signal, MessageType::GeneralReject, data) {
             Ok(Body::InvalidSignal(invalid)) => {
                 warn!(
@@ -1115,6 +1142,20 @@ impl Session {
             remote_seid,
         });
         Ok(())
+    }
+
+    /// Marks the pending transaction settled when the peer's own command
+    /// already did what it asked.
+    ///
+    /// Either side may send Start, Suspend, or Close, so the two commands can
+    /// cross on the air. Accepting the peer's moves the stream; whatever the
+    /// peer then answers to ours, including a Bad State reject, changes nothing.
+    pub(super) fn settle_pending(&mut self, matches: impl Fn(&TxContext) -> bool) {
+        if let Some(pending) = self.pending_transaction.as_mut()
+            && matches(&pending.context)
+        {
+            pending.settled = true;
+        }
     }
 
     /// Restores a stream state that was waiting for a response which the peer

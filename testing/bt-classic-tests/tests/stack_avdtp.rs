@@ -17,7 +17,7 @@ use bt_classic_tests::support::{
     pending::PendingL2cap,
     record::drain_core,
 };
-use bt_core::{BdAddr, Status};
+use bt_core::{BdAddr, Duration, Status};
 
 use support::stack::Pair;
 
@@ -1776,6 +1776,231 @@ fn outbound_abort_waits_for_the_abort_response() {
             .iter()
             .any(|event| matches!(event, Event::Aborted { .. }))
     );
+    let _ = &mut b;
+}
+
+#[test]
+fn commands_that_cross_settle_on_both_sides() {
+    let (mut pair, mut a, mut b) = setup();
+    open_stream(&mut pair, &mut a, &mut b);
+    let started = Event::Started {
+        local_seid: 1,
+        remote_seid: 1,
+    };
+    let suspended = Event::Suspended {
+        local_seid: 1,
+        remote_seid: 1,
+    };
+
+    // Each side sends its command before it reads the peer's.
+    a.start(pair.now, 1).unwrap();
+    b.start(pair.now, 1).unwrap();
+    drive(&mut pair, &mut a, &mut b);
+    for session in [&mut a, &mut b] {
+        assert_eq!(session.stream().unwrap().state, StreamState::Streaming);
+        assert_eq!(drain_events(session), [started]);
+    }
+
+    a.suspend(pair.now, 1).unwrap();
+    b.suspend(pair.now, 1).unwrap();
+    drive(&mut pair, &mut a, &mut b);
+    for session in [&mut a, &mut b] {
+        assert_eq!(session.stream().unwrap().state, StreamState::Open);
+        assert_eq!(drain_events(session), [suspended]);
+    }
+
+    a.close(pair.now, 1).unwrap();
+    b.close(pair.now, 1).unwrap();
+    drive(&mut pair, &mut a, &mut b);
+    for session in [&mut a, &mut b] {
+        assert!(session.stream().is_none());
+        assert!(session.media_cid().is_none());
+        assert!(session.signaling_cid().is_some());
+        assert!(
+            !drain_events(session)
+                .iter()
+                .any(|event| matches!(event, Event::Rejected { .. } | Event::ProtocolError { .. }))
+        );
+    }
+}
+
+fn deliver_signaling(session: &mut Session, pair: &Pair, packet: &[u8]) {
+    let cid = session.signaling_cid().unwrap();
+    session
+        .handle_core_event(
+            pair.now,
+            &CoreEvent::L2capData {
+                handle: pair.handle,
+                cid,
+                data: packet,
+            },
+        )
+        .unwrap();
+}
+
+/// Drains the session's signaling actions and returns the label of the last
+/// command packet sent.
+fn drain_sent_command_label(session: &mut Session, pair: &Pair) -> Option<u8> {
+    let mut label = None;
+    for _ in 0..64 {
+        let mut ready = None;
+        match session.poll_action() {
+            None => return label,
+            Some(L2capAction::Send { cid, data }) => {
+                if data[0] & 0x03 == 0 {
+                    label = Some(data[0] >> 4);
+                }
+                ready = Some(cid);
+            }
+            Some(_) => {}
+        }
+        if let Some(cid) = ready {
+            let _ = session.handle_core_event(pair.now, &CoreEvent::L2capTxReady { cid });
+        }
+    }
+    panic!("actions did not drain in 64 rounds");
+}
+
+fn avdtp_l2cap_channel_counts(pair: &Pair) -> (usize, usize) {
+    (
+        pair.a
+            .l2cap_channels()
+            .filter(|channel| channel.psm == PSM)
+            .count(),
+        pair.b
+            .l2cap_channels()
+            .filter(|channel| channel.psm == PSM)
+            .count(),
+    )
+}
+
+fn is_avdtp_error(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Rejected { .. } | Event::ProtocolError { .. } | Event::Timeout { .. }
+    )
+}
+
+#[test]
+fn crossed_close_releases_the_l2cap_media_channel() {
+    let (mut pair, mut a, mut b) = setup();
+    open_stream(&mut pair, &mut a, &mut b);
+    assert_eq!(avdtp_l2cap_channel_counts(&pair), (2, 2));
+    a.close(pair.now, 1).unwrap();
+    b.close(pair.now, 1).unwrap();
+    drive(&mut pair, &mut a, &mut b);
+    assert!(a.stream().is_none() && b.stream().is_none());
+    assert_eq!(
+        avdtp_l2cap_channel_counts(&pair),
+        (1, 1),
+        "media channel left open"
+    );
+    let (ea, eb) = (drain_events(&mut a), drain_events(&mut b));
+    assert!(!ea.iter().chain(&eb).any(is_avdtp_error), "{ea:?} {eb:?}");
+    // The sessions can set up the next stream.
+    a.set_configuration(pair.now, 1, 1, CAPS).unwrap();
+    drive(&mut pair, &mut a, &mut b);
+    a.open(pair.now, 1).unwrap();
+    drive(&mut pair, &mut a, &mut b);
+    assert_eq!(a.stream().unwrap().state, StreamState::Open);
+    assert_eq!(b.stream().unwrap().state, StreamState::Open);
+    assert_eq!(avdtp_l2cap_channel_counts(&pair), (2, 2));
+}
+
+#[test]
+fn crossed_start_without_an_answer_reports_no_timeout() {
+    let (mut pair, mut a, mut b) = setup();
+    open_stream(&mut pair, &mut a, &mut b);
+    a.start(pair.now, 1).unwrap();
+    drain_sent_command_label(&mut a, &pair).unwrap();
+    deliver_signaling(&mut a, &pair, &[0x70, SignalId::Start.as_raw(), 1 << 2]);
+    assert_eq!(a.stream().unwrap().state, StreamState::Streaming);
+    pair.now = pair.now.wrapping_add(Duration::from_secs(31));
+    a.handle_timeout(pair.now);
+    let events = drain_events(&mut a);
+    assert!(!events.iter().any(is_avdtp_error), "{events:?}");
+    assert_eq!(a.counters().timeouts, 0);
+    assert!(a.next_deadline().is_none());
+    let _ = &mut b;
+}
+
+#[test]
+fn crossed_start_answered_with_a_general_reject_is_ignored() {
+    let (mut pair, mut a, mut b) = setup();
+    open_stream(&mut pair, &mut a, &mut b);
+    a.start(pair.now, 1).unwrap();
+    let label = drain_sent_command_label(&mut a, &pair).unwrap();
+    deliver_signaling(&mut a, &pair, &[0x70, SignalId::Start.as_raw(), 1 << 2]);
+    deliver_signaling(
+        &mut a,
+        &pair,
+        &[(label << 4) | 0x01, SignalId::Start.as_raw()],
+    );
+    let events = drain_events(&mut a);
+    assert!(!events.iter().any(is_avdtp_error), "{events:?}");
+    assert_eq!(a.stream().unwrap().state, StreamState::Streaming);
+    assert!(a.next_deadline().is_none());
+    let _ = &mut b;
+}
+
+#[test]
+fn late_answer_to_a_crossed_close_does_not_hit_the_next_stream() {
+    let (mut pair, mut a, mut b) = setup();
+    open_stream(&mut pair, &mut a, &mut b);
+    a.close(pair.now, 1).unwrap();
+    let label = drain_sent_command_label(&mut a, &pair).unwrap();
+    deliver_signaling(&mut a, &pair, &[0x70, SignalId::Close.as_raw(), 1 << 2]);
+    drain_sent_command_label(&mut a, &pair);
+    let mut packet = vec![0x80, SignalId::SetConfiguration.as_raw(), 1 << 2, 1 << 2];
+    packet.extend_from_slice(CAPS);
+    deliver_signaling(&mut a, &pair, &packet);
+    drain_sent_command_label(&mut a, &pair);
+    deliver_signaling(
+        &mut a,
+        &pair,
+        &[(label << 4) | 0x02, SignalId::Close.as_raw()],
+    );
+    let events = drain_events(&mut a);
+    assert!(!events.iter().any(is_avdtp_error), "{events:?}");
+    let _ = &mut b;
+}
+
+#[test]
+fn timeout_of_a_crossed_close_does_not_hit_the_next_stream() {
+    let (mut pair, mut a, mut b) = setup();
+    open_stream(&mut pair, &mut a, &mut b);
+    a.close(pair.now, 1).unwrap();
+    drain_sent_command_label(&mut a, &pair).unwrap();
+    deliver_signaling(&mut a, &pair, &[0x70, SignalId::Close.as_raw(), 1 << 2]);
+    drain_sent_command_label(&mut a, &pair);
+    pair.now = pair.now.wrapping_add(Duration::from_secs(5));
+    let mut packet = vec![0x80, SignalId::SetConfiguration.as_raw(), 1 << 2, 1 << 2];
+    packet.extend_from_slice(CAPS);
+    deliver_signaling(&mut a, &pair, &packet);
+    deliver_signaling(&mut a, &pair, &[0x90, SignalId::Open.as_raw(), 1 << 2]);
+    drain_sent_command_label(&mut a, &pair);
+    pair.now = pair.now.wrapping_add(Duration::from_secs(26));
+    a.handle_timeout(pair.now);
+    let events = drain_events(&mut a);
+    assert!(!events.iter().any(is_avdtp_error), "{events:?}");
+    let _ = &mut b;
+}
+
+#[test]
+fn timeout_of_a_crossed_start_after_the_peer_suspended() {
+    let (mut pair, mut a, mut b) = setup();
+    open_stream(&mut pair, &mut a, &mut b);
+    a.start(pair.now, 1).unwrap();
+    drain_sent_command_label(&mut a, &pair).unwrap();
+    deliver_signaling(&mut a, &pair, &[0x70, SignalId::Start.as_raw(), 1 << 2]);
+    pair.now = pair.now.wrapping_add(Duration::from_secs(5));
+    deliver_signaling(&mut a, &pair, &[0x80, SignalId::Suspend.as_raw(), 1 << 2]);
+    drain_sent_command_label(&mut a, &pair);
+    assert_eq!(a.stream().unwrap().state, StreamState::Open);
+    pair.now = pair.now.wrapping_add(Duration::from_secs(26));
+    a.handle_timeout(pair.now);
+    let events = drain_events(&mut a);
+    assert!(!events.iter().any(is_avdtp_error), "{events:?}");
     let _ = &mut b;
 }
 

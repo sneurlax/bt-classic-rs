@@ -451,6 +451,8 @@ struct PendingTransaction {
     signal: SignalId,
     deadline: Instant,
     context: TxContext,
+    /// The peer's own command already did what this one asked.
+    settled: bool,
 }
 
 #[derive(Clone, Copy)]

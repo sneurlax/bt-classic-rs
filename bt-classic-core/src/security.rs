@@ -914,10 +914,11 @@ impl SecurityManager {
     /// `Event::Disconnected` resets the per-link state without dropping the
     /// stored bonds.
     ///
-    /// A full action queue drops the new reply; the stack bounds the number of
-    /// outstanding security requests, so this only happens when the caller does
-    /// not service the manager. A full notice queue likewise drops the new
-    /// notice, so drain it on every service pass.
+    /// A new reply replaces one that is still queued for the same prompt of the
+    /// same peer, so one peer cannot fill the action queue. A full queue drops
+    /// the new reply. This happens only when the caller does not service the
+    /// manager, or when replies to many peers in backoff wait. A full notice
+    /// queue likewise drops the new notice, so drain it on every service pass.
     pub fn handle_event(&mut self, event: &Event<'_>) {
         match event {
             Event::Connected { handle, addr, .. } if self.handle == Some(*handle) => {
@@ -1324,7 +1325,9 @@ impl SecurityManager {
     ///
     /// Per-peer authentication-failure backoff is evaluated against `now`
     /// (Vol 2 Part H §5.1): replies and new authentication attempts for a peer
-    /// that recently failed are held until its waiting interval elapses.
+    /// that recently failed are held until its waiting interval elapses. Other
+    /// peers do not wait while the host has room for their prompts (8 at a
+    /// time).
     pub fn service<
         const MAX_CONNECTIONS: usize,
         const MAX_L2CAP_CHANNELS: usize,
@@ -1378,7 +1381,12 @@ impl SecurityManager {
         }
     }
 
+    /// Queues an action. The host keeps one prompt of each kind for a peer, so an
+    /// older answer to the same prompt is out of date. A peer in backoff cannot
+    /// fill the queue by asking again.
     fn queue(&mut self, action: SecurityAction) {
+        self.actions
+            .retain(|queued| !answers_same_prompt(queued, &action));
         let _ = self.actions.push_back(action);
     }
 
@@ -1691,12 +1699,18 @@ impl SecurityManager {
             MAX_DEVICES,
         >,
     ) {
-        while let Some(action) = self.actions.pop_front() {
-            if let Some(addr) = action_addr(&action)
-                && !self.auth_retry_allowed(now, addr)
-            {
-                let _ = self.actions.push_front(action);
+        // Every action that has to wait goes to the back. All of them pass by
+        // once, so they keep their order.
+        let mut busy = false;
+        for _ in 0..self.actions.len() {
+            let Some(action) = self.actions.pop_front() else {
                 break;
+            };
+            // Only the peer in backoff has to wait for it.
+            let held = action_addr(&action).is_some_and(|addr| !self.auth_retry_allowed(now, addr));
+            if busy || held {
+                let _ = self.actions.push_back(action);
+                continue;
             }
             let result = match action {
                 SecurityAction::ReplyIoCapability { addr } => {
@@ -1734,8 +1748,8 @@ impl SecurityManager {
             match result {
                 Ok(()) => {}
                 Err(error) if retryable(error) => {
-                    let _ = self.actions.push_front(action);
-                    break;
+                    busy = true;
+                    let _ = self.actions.push_back(action);
                 }
                 Err(error) => {
                     // The action could not be applied (the prompt already
@@ -1879,6 +1893,30 @@ const fn auth_failure_backoff(failures: u8) -> Duration {
     } else {
         Duration::from_secs(seconds)
     }
+}
+
+/// Returns whether both actions answer the same kind of prompt of one peer.
+fn answers_same_prompt(first: &SecurityAction, second: &SecurityAction) -> bool {
+    let is_link_key = |action: &SecurityAction| {
+        matches!(
+            action,
+            SecurityAction::ReplyLinkKey { .. } | SecurityAction::RejectLinkKey { .. }
+        )
+    };
+    let is_pairing_reply = |action: &SecurityAction| {
+        matches!(
+            action,
+            SecurityAction::ReplyUserConfirmation { .. }
+                | SecurityAction::ReplyPin { .. }
+                | SecurityAction::ReplyPasskey { .. }
+                | SecurityAction::AcceptPairing { .. }
+                | SecurityAction::Reject { .. }
+        )
+    };
+    let same_kind = core::mem::discriminant(first) == core::mem::discriminant(second)
+        || (is_link_key(first) && is_link_key(second))
+        || (is_pairing_reply(first) && is_pairing_reply(second));
+    same_kind && action_addr(first).is_some() && action_addr(first) == action_addr(second)
 }
 
 /// Returns the peer address a security reply applies to, if any.
@@ -2027,6 +2065,72 @@ mod tests {
             security.pop_action(),
             Some(SecurityAction::Disconnect {
                 handle: handle(),
+                reason: DisconnectReason::AUTHENTICATION_FAILURE,
+            })
+        );
+    }
+
+    #[test]
+    fn queued_replies_replace_older_answers_to_the_same_prompt() {
+        let mut security = manager();
+        let key = LinkKey::new([0x21; 16]);
+        security.queue(SecurityAction::ReplyLinkKey {
+            addr: PEER,
+            key,
+            key_type: Some(LinkKeyType::UnauthenticatedCombination),
+        });
+        security.queue(SecurityAction::RejectLinkKey {
+            addr: PEER,
+            require_mitm: false,
+        });
+        assert_eq!(
+            security.pop_action(),
+            Some(SecurityAction::RejectLinkKey {
+                addr: PEER,
+                require_mitm: false,
+            })
+        );
+        assert_eq!(security.pop_action(), None);
+
+        // A stale Reject is replaced by a fresh positive pairing reply.
+        let pin = PinCode::new(b"1234").unwrap();
+        let passkey = Passkey::new(42).unwrap();
+        for replacement in [
+            SecurityAction::ReplyPin { addr: PEER, pin },
+            SecurityAction::ReplyPasskey {
+                addr: PEER,
+                passkey,
+            },
+            SecurityAction::AcceptPairing { addr: PEER },
+            SecurityAction::ReplyUserConfirmation {
+                addr: PEER,
+                accept: true,
+            },
+        ] {
+            security.queue(SecurityAction::Reject {
+                addr: PEER,
+                reason: IoCapabilityNegativeReplyReason::PIN_OR_KEY_MISSING,
+            });
+            security.queue(replacement);
+            assert_eq!(security.pop_action(), Some(replacement));
+            assert_eq!(security.pop_action(), None);
+        }
+
+        // Disconnect has no peer address and never overwrites another Disconnect.
+        let second = ConnHandle::new(2).unwrap();
+        security.disconnect(handle(), DisconnectReason::AUTHENTICATION_FAILURE);
+        security.disconnect(second, DisconnectReason::AUTHENTICATION_FAILURE);
+        assert_eq!(
+            security.pop_action(),
+            Some(SecurityAction::Disconnect {
+                handle: handle(),
+                reason: DisconnectReason::AUTHENTICATION_FAILURE,
+            })
+        );
+        assert_eq!(
+            security.pop_action(),
+            Some(SecurityAction::Disconnect {
+                handle: second,
                 reason: DisconnectReason::AUTHENTICATION_FAILURE,
             })
         );

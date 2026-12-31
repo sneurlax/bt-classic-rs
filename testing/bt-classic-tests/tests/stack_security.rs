@@ -2735,3 +2735,92 @@ fn security_manager_reinitiates_authentication_after_a_non_bonded_failure() {
     assert_eq!(poll_one(&mut stack).opcode(), op::AUTHENTICATION_REQUESTED);
     assert_eq!(security.stage(), SecurityStage::Authenticating);
 }
+
+/// Connects `PEER`, which has just failed to pair and has to wait for a second,
+/// and `PEER_TWO`, which is bonded.
+fn failed_and_bonded_peer(
+    controller: &FakeController,
+    now: Instant,
+) -> (DefaultHost, SecurityManager) {
+    let mut stack = initialized_with(controller, HostConfig::default(), now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    security
+        .store_link_key(StoredLinkKey::with_type(
+            PEER_TWO,
+            LinkKey::new([0x72; 16]),
+            LinkKeyType::AuthenticatedCombination,
+        ))
+        .unwrap();
+    let handles = [31, 32].map(|raw| ConnHandle::new(raw).unwrap());
+    establish_link(&mut stack, controller, now, handles[0], PEER);
+    establish_link(&mut stack, controller, now, handles[1], PEER_TWO);
+    security.on_connected(handles[0]);
+    controller.simple_pairing_complete(&mut stack, now, Status::AUTHENTICATION_FAILURE, PEER);
+    serve(&mut stack, &mut security, now);
+    assert!(security.failed());
+    (stack, security)
+}
+
+/// A peer that has to wait asks again and again. That neither delays the answer
+/// to a bonded peer nor uses up the queue.
+#[test]
+fn security_manager_answers_a_bonded_peer_while_another_one_waits() {
+    let controller = FakeController::default();
+    let mut now = Instant::from_micros(0);
+    let (mut stack, mut security) = failed_and_bonded_peer(&controller, now);
+    for _ in 0..20 {
+        controller.link_key_request(&mut stack, now, PEER);
+        serve(&mut stack, &mut security, now);
+        assert_eq!(stack.poll_command(), None);
+    }
+    controller.link_key_request(&mut stack, now, PEER_TWO);
+    for (opcode, peer) in [
+        (op::LINK_KEY_REQUEST_REPLY, PEER_TWO),
+        (op::LINK_KEY_REQUEST_NEGATIVE_REPLY, PEER),
+    ] {
+        serve(&mut stack, &mut security, now);
+        let command = poll_one(&mut stack);
+        assert_eq!(command.opcode(), opcode);
+        assert_eq!(&encode(&command)[3..9], &peer.octets());
+        controller.command_status(&mut stack, now, opcode, Status::SUCCESS);
+        serve(&mut stack, &mut security, now);
+        assert_eq!(stack.poll_command(), None);
+        now = now.wrapping_add(Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn security_manager_keeps_the_order_of_waiting_actions() {
+    use bt_classic_core::SecurityAction;
+
+    let controller = FakeController::default();
+    let now = Instant::from_micros(0);
+    let (mut stack, mut security) = failed_and_bonded_peer(&controller, now);
+    controller.link_key_request(&mut stack, now, PEER);
+    controller.link_key_request(&mut stack, now, PEER_TWO);
+    for _ in 0..2 {
+        security.handle_event(&stack.poll_event().expect("link key request"));
+    }
+    security.disconnect(
+        ConnHandle::new(32).unwrap(),
+        bt_core::DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    // The host is busy with an answer that the application gave by itself.
+    let key = LinkKey::new([0x72; 16]);
+    stack.reply_link_key(PEER_TWO, &key, None).unwrap();
+    security.service(now, &mut stack);
+
+    let waiting = [(); 4].map(|()| security.pop_action());
+    assert!(
+        matches!(
+            waiting,
+            [
+                Some(SecurityAction::RejectLinkKey { addr: PEER, .. }),
+                Some(SecurityAction::ReplyLinkKey { addr: PEER_TWO, .. }),
+                Some(SecurityAction::Disconnect { .. }),
+                None,
+            ]
+        ),
+        "{waiting:?}"
+    );
+}

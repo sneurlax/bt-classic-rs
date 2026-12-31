@@ -2736,6 +2736,47 @@ fn security_manager_holds_back_only_the_failing_peer() {
     assert_eq!(security.next_deadline(), None);
 }
 
+/// A peer in backoff asks again with each new attempt. It must not use up the
+/// queue that it shares with the other peers.
+#[test]
+fn security_manager_answers_a_bonded_peer_while_another_one_asks_again() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let (mut stack, mut security, handles) = failing_and_bonded_peer(&controller, now);
+    for _ in 0..20 {
+        controller.link_key_request(&mut stack, now, PEER);
+        forward_events(&mut stack, &mut security);
+        assert_eq!(
+            link_key_replies(&mut stack, &controller, &mut security, now),
+            []
+        );
+    }
+    security.on_connected(handles[1]);
+    controller.link_key_request(&mut stack, now, PEER_TWO);
+    forward_events(&mut stack, &mut security);
+    assert_eq!(
+        link_key_replies(&mut stack, &controller, &mut security, now),
+        [(op::LINK_KEY_REQUEST_REPLY, PEER_TWO)]
+    );
+
+    // The application finds the key of the first peer. The next request gets this
+    // answer and no older one.
+    security
+        .store_link_key(StoredLinkKey::with_type(
+            PEER,
+            LinkKey::new([0x71; 16]),
+            LinkKeyType::AuthenticatedCombination,
+        ))
+        .unwrap();
+    controller.link_key_request(&mut stack, now, PEER);
+    forward_events(&mut stack, &mut security);
+    let end = now.wrapping_add(Duration::from_millis(1_000));
+    assert_eq!(
+        link_key_replies(&mut stack, &controller, &mut security, end),
+        [(op::LINK_KEY_REQUEST_REPLY, PEER)]
+    );
+}
+
 #[test]
 fn security_manager_drops_only_the_replies_of_the_lost_link() {
     let now = Instant::from_micros(0);
@@ -3052,4 +3093,719 @@ fn security_manager_deadline_handles_clock_wrap_and_sleeping_loop() {
             (3_000_007, op::DISCONNECT),
         ]
     );
+}
+
+/// Runs one service pass and returns every command opcode sent to the controller.
+fn service_opcodes(
+    stack: &mut DefaultHost,
+    controller: &FakeController,
+    security: &mut SecurityManager,
+    now: Instant,
+) -> Vec<u16> {
+    security.service(now, stack);
+    let mut sent = Vec::new();
+    for count in 0.. {
+        assert!(count < POLL_BOUND, "command queue did not drain");
+        let commands = controller.poll_commands(stack);
+        if commands.is_empty() {
+            return sent;
+        }
+        for command in commands {
+            controller.command_status(stack, now, command.opcode, Status::SUCCESS);
+            sent.push(command.opcode);
+        }
+    }
+    unreachable!()
+}
+
+/// Sets up a host and deferred-confirmation manager where `PEER` has failed once
+/// at `t = 10 ms` (1 s backoff) and then disconnected at `t = 20 ms`.
+fn peer_in_deferred_backoff(
+    automatic_io_reply: bool,
+) -> (FakeController, DefaultHost, SecurityManager) {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+    let controller = FakeController::default();
+    let mut config = HostConfig::default();
+    config.security.auto_reply_io_capability = automatic_io_reply;
+    let mut stack = initialized_with(&controller, config, at(0));
+    let mut security = SecurityManager::with_policy(SecurityPolicy {
+        user_confirmation: bt_classic_core::UserConfirmationPolicy::Deferred,
+        passkey: bt_classic_core::PasskeyPolicy::Deferred,
+        ..SecurityPolicy::default()
+    });
+    let h1 = ConnHandle::new(1).unwrap();
+    establish_link(&mut stack, &controller, at(0), h1, PEER);
+    security.on_connected(h1);
+    security.handle_event(&Event::Connected {
+        handle: h1,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(0));
+    controller.simple_pairing_complete(&mut stack, at(10), Status::AUTHENTICATION_FAILURE, PEER);
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(10));
+    controller.disconnection_complete(
+        &mut stack,
+        at(20),
+        Status::SUCCESS,
+        h1,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(20));
+    (controller, stack, security)
+}
+
+/// An old "yes" or passkey held in backoff must never answer a new deferred
+/// prompt after the earlier attempt ended.
+#[test]
+fn security_manager_does_not_send_an_old_yes_for_a_new_number() {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+    for automatic in [true, false] {
+        for new_link in [false, true] {
+            let controller = FakeController::default();
+            let mut config = HostConfig::default();
+            config.security.auto_reply_io_capability = automatic;
+            let mut stack = initialized_with(&controller, config, at(0));
+            let mut security = SecurityManager::with_policy(SecurityPolicy {
+                user_confirmation: bt_classic_core::UserConfirmationPolicy::Deferred,
+                ..SecurityPolicy::default()
+            });
+            let h1 = ConnHandle::new(1).unwrap();
+            establish_link(&mut stack, &controller, at(0), h1, PEER);
+            security.on_connected(h1);
+            security.handle_event(&Event::Connected {
+                handle: h1,
+                addr: PEER,
+                role: bt_core::Role::Central,
+                encryption: EncryptionEnabled::Off,
+            });
+            let _ = service_opcodes(&mut stack, &controller, &mut security, at(0));
+            controller.simple_pairing_complete(
+                &mut stack,
+                at(10),
+                Status::AUTHENTICATION_FAILURE,
+                PEER,
+            );
+            forward_events(&mut stack, &mut security);
+            let _ = service_opcodes(&mut stack, &controller, &mut security, at(10));
+
+            controller.io_capability_request(&mut stack, at(100), PEER);
+            forward_events(&mut stack, &mut security);
+            let _ = service_opcodes(&mut stack, &controller, &mut security, at(100));
+            controller.user_confirmation_request(&mut stack, at(200), PEER, 111_111);
+            forward_events(&mut stack, &mut security);
+            security.confirm_user_confirmation(PEER, true).unwrap();
+            let _ = service_opcodes(&mut stack, &controller, &mut security, at(300));
+
+            controller.simple_pairing_complete(
+                &mut stack,
+                at(400),
+                Status::AUTHENTICATION_FAILURE,
+                PEER,
+            );
+            forward_events(&mut stack, &mut security);
+            let _ = service_opcodes(&mut stack, &controller, &mut security, at(400));
+            if new_link {
+                controller.disconnection_complete(
+                    &mut stack,
+                    at(450),
+                    Status::SUCCESS,
+                    h1,
+                    Status::REMOTE_USER_TERMINATED_CONNECTION,
+                );
+                forward_events(&mut stack, &mut security);
+                let h2 = ConnHandle::new(2).unwrap();
+                establish_link(&mut stack, &controller, at(460), h2, PEER);
+                security.on_connected(h2);
+                security.handle_event(&Event::Connected {
+                    handle: h2,
+                    addr: PEER,
+                    role: bt_core::Role::Central,
+                    encryption: EncryptionEnabled::Off,
+                });
+            }
+
+            controller.io_capability_request(&mut stack, at(500), PEER);
+            forward_events(&mut stack, &mut security);
+            let _ = service_opcodes(&mut stack, &controller, &mut security, at(500));
+            controller.user_confirmation_request(&mut stack, at(600), PEER, 222_222);
+            forward_events(&mut stack, &mut security);
+
+            let mut sent = Vec::new();
+            for step in 0..100 {
+                sent.extend(service_opcodes(
+                    &mut stack,
+                    &controller,
+                    &mut security,
+                    at(700 + step * 100),
+                ));
+            }
+            assert!(
+                !sent.contains(&op::USER_CONFIRMATION_REQUEST_REPLY),
+                "automatic={automatic} new_link={new_link} sent={sent:x?}"
+            );
+        }
+    }
+
+    // Same for deferred passkey entry across two prompts without SimplePairingComplete.
+    let (controller, mut stack, mut security) = peer_in_deferred_backoff(true);
+    let h2 = ConnHandle::new(2).unwrap();
+    establish_link(&mut stack, &controller, at(50), h2, PEER);
+    security.on_connected(h2);
+    security.handle_event(&Event::Connected {
+        handle: h2,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    controller.user_passkey_request(&mut stack, at(100), PEER);
+    forward_events(&mut stack, &mut security);
+    security
+        .enter_passkey(PEER, Passkey::new(111_111).unwrap())
+        .unwrap();
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(150));
+    controller.user_passkey_request(&mut stack, at(200), PEER);
+    forward_events(&mut stack, &mut security);
+    let mut sent = Vec::new();
+    for step in 0..20 {
+        sent.extend(service_opcodes(
+            &mut stack,
+            &controller,
+            &mut security,
+            at(300 + step * 100),
+        ));
+    }
+    assert!(
+        !sent.contains(&op::USER_PASSKEY_REQUEST_REPLY),
+        "stale passkey sent: {sent:x?}"
+    );
+}
+
+#[test]
+fn security_manager_drops_a_held_yes_after_failed_link_setup() {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+    let (controller, mut stack, mut security) = peer_in_deferred_backoff(true);
+    controller.connection_request(&mut stack, at(100), PEER, ClassOfDevice::UNSPECIFIED, 0x01);
+    forward_events(&mut stack, &mut security);
+    stack
+        .accept_connection(PEER, bt_core::Role::Central)
+        .unwrap();
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(100));
+    controller.io_capability_request(&mut stack, at(110), PEER);
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(110));
+    controller.user_confirmation_request(&mut stack, at(120), PEER, 111_111);
+    forward_events(&mut stack, &mut security);
+    security.confirm_user_confirmation(PEER, true).unwrap();
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(130));
+    controller.connection_complete(
+        &mut stack,
+        at(140),
+        Status::AUTHENTICATION_FAILURE,
+        ConnHandle::new(2).unwrap(),
+        PEER,
+        0x01,
+        false,
+    );
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(140));
+
+    let h3 = ConnHandle::new(3).unwrap();
+    establish_link(&mut stack, &controller, at(200), h3, PEER);
+    security.on_connected(h3);
+    security.handle_event(&Event::Connected {
+        handle: h3,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    controller.io_capability_request(&mut stack, at(210), PEER);
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(210));
+    controller.user_confirmation_request(&mut stack, at(220), PEER, 222_222);
+    forward_events(&mut stack, &mut security);
+    let mut sent = Vec::new();
+    for step in 0..50 {
+        sent.extend(service_opcodes(
+            &mut stack,
+            &controller,
+            &mut security,
+            at(300 + step * 100),
+        ));
+    }
+    assert!(
+        !sent.contains(&op::USER_CONFIRMATION_REQUEST_REPLY),
+        "stale yes sent after failed setup: {sent:x?}"
+    );
+}
+
+#[test]
+fn security_manager_drops_a_held_refusal_after_failed_link_setup() {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+    let (controller, mut stack, mut security) = peer_in_deferred_backoff(true);
+    controller.connection_request(&mut stack, at(100), PEER, ClassOfDevice::UNSPECIFIED, 0x01);
+    forward_events(&mut stack, &mut security);
+    stack
+        .accept_connection(PEER, bt_core::Role::Central)
+        .unwrap();
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(100));
+    controller.user_confirmation_request(&mut stack, at(120), PEER, 111_111);
+    forward_events(&mut stack, &mut security);
+    security.reject_pairing(PEER, IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(130));
+    controller.connection_complete(
+        &mut stack,
+        at(140),
+        Status::AUTHENTICATION_FAILURE,
+        ConnHandle::new(2).unwrap(),
+        PEER,
+        0x01,
+        false,
+    );
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(140));
+
+    security
+        .store_link_key(StoredLinkKey::with_type(
+            PEER,
+            LinkKey::new([0x72; 16]),
+            LinkKeyType::AuthenticatedCombination,
+        ))
+        .unwrap();
+    let h3 = ConnHandle::new(3).unwrap();
+    establish_link(&mut stack, &controller, at(200), h3, PEER);
+    security.on_connected(h3);
+    security.handle_event(&Event::Connected {
+        handle: h3,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    controller.link_key_request(&mut stack, at(210), PEER);
+    forward_events(&mut stack, &mut security);
+
+    let mut sent = Vec::new();
+    for step in 0..50 {
+        sent.extend(service_opcodes(
+            &mut stack,
+            &controller,
+            &mut security,
+            at(300 + step * 100),
+        ));
+    }
+    let replies: Vec<u16> = sent
+        .into_iter()
+        .filter(|opcode| *opcode != op::AUTHENTICATION_REQUESTED)
+        .collect();
+    assert_eq!(replies, [op::LINK_KEY_REQUEST_REPLY]);
+}
+
+#[test]
+fn security_manager_refusal_replaces_a_held_yes() {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+    for automatic in [true, false] {
+        let (controller, mut stack, mut security) = peer_in_deferred_backoff(automatic);
+        let h3 = ConnHandle::new(3).unwrap();
+        establish_link(&mut stack, &controller, at(100), h3, PEER);
+        security.on_connected(h3);
+        security.handle_event(&Event::Connected {
+            handle: h3,
+            addr: PEER,
+            role: bt_core::Role::Central,
+            encryption: EncryptionEnabled::Off,
+        });
+        controller.io_capability_request(&mut stack, at(110), PEER);
+        forward_events(&mut stack, &mut security);
+        let _ = service_opcodes(&mut stack, &controller, &mut security, at(110));
+        controller.user_confirmation_request(&mut stack, at(120), PEER, 111_111);
+        forward_events(&mut stack, &mut security);
+        security.confirm_user_confirmation(PEER, true).unwrap();
+        let _ = service_opcodes(&mut stack, &controller, &mut security, at(130));
+        security.reject_pairing(PEER, IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
+
+        let mut sent = Vec::new();
+        for step in 0..50 {
+            sent.extend(service_opcodes(
+                &mut stack,
+                &controller,
+                &mut security,
+                at(200 + step * 100),
+            ));
+        }
+        let replies: Vec<u16> = sent
+            .into_iter()
+            .filter(|opcode| *opcode != op::AUTHENTICATION_REQUESTED)
+            .collect();
+        let expected = if automatic {
+            op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY
+        } else {
+            op::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY
+        };
+        assert_eq!(replies, [expected], "automatic={automatic}");
+    }
+}
+
+/// When an earlier `Authentication Requested` procedure times out in `Host`
+/// while a fresh controller prompt is open and held in backoff, the held reply
+/// and its deadline must survive `Event::AuthenticationComplete(HOST_TIMEOUT)`.
+#[test]
+fn security_manager_keeps_held_reply_when_authenticate_procedure_times_out() {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+    let controller = FakeController::default();
+    let mut stack = initialized_with(&controller, HostConfig::default(), at(0));
+    let mut security = SecurityManager::new(PinCode::new(b"1234").unwrap());
+    let handle = ConnHandle::new(1).unwrap();
+    establish_link(&mut stack, &controller, at(0), handle, PEER);
+    security.on_connected(handle);
+    security.handle_event(&Event::Connected {
+        handle,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    assert_eq!(
+        service_opcodes(&mut stack, &controller, &mut security, at(0)),
+        [op::AUTHENTICATION_REQUESTED]
+    );
+
+    // Simple Pairing fails while the 30 s `Authenticate` procedure stays pending.
+    controller.simple_pairing_complete(
+        &mut stack,
+        at(29_500),
+        Status::AUTHENTICATION_FAILURE,
+        PEER,
+    );
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(29_500));
+
+    // A fresh prompt arrives during the 1 s backoff.
+    controller.link_key_request(&mut stack, at(29_600), PEER);
+    forward_events(&mut stack, &mut security);
+    assert_eq!(
+        service_opcodes(&mut stack, &controller, &mut security, at(29_600)),
+        []
+    );
+    assert_eq!(security.next_deadline(), Some(at(30_500)));
+
+    // The older `Authenticate` procedure times out with `HOST_TIMEOUT`, leaving
+    // the fresh `LinkKeyRequest` open in `Host`.
+    stack.handle_timeout(at(30_001));
+    forward_events(&mut stack, &mut security);
+    assert_eq!(
+        service_opcodes(&mut stack, &controller, &mut security, at(30_001)),
+        []
+    );
+    assert_eq!(security.next_deadline(), Some(at(32_001)));
+
+    // Once the extended 2 s backoff elapses, the held reply still answers the prompt.
+    assert_eq!(
+        service_opcodes(&mut stack, &controller, &mut security, at(32_001)),
+        [op::LINK_KEY_REQUEST_NEGATIVE_REPLY]
+    );
+    assert_eq!(security.next_deadline(), None);
+}
+
+/// Callers such as the Embassy examples react to `Event::PairingRequest` or
+/// prompt events before forwarding the event to `SecurityManager::handle_event`.
+#[test]
+fn security_manager_preserves_decisions_made_before_handle_event() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut config = HostConfig::default();
+    config.security.pairing_authorization = bt_classic_core::PairingAuthorization::AppDecision;
+    let mut stack = initialized_with(&controller, config, now);
+    let mut security = SecurityManager::new(PinCode::new(b"1234").unwrap());
+    let handle = ConnHandle::new(1).unwrap();
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+
+    controller.io_capability_request(&mut stack, now, PEER);
+    let event = stack.poll_event().expect("pairing request");
+    assert_eq!(event, Event::PairingRequest { addr: PEER });
+    security.accept_pairing(PEER);
+    security.handle_event(&event);
+    security.service(now, &mut stack);
+    assert_eq!(
+        stack.poll_event(),
+        Some(Event::IoCapabilityRequest { addr: PEER }),
+        "accept_pairing before handle_event must release the held prompt"
+    );
+
+    // Calling reject_pairing before handle_event must reject, never accept.
+    for confirmation in [
+        bt_classic_core::UserConfirmationPolicy::Accept,
+        bt_classic_core::UserConfirmationPolicy::Deferred,
+    ] {
+        let controller = FakeController::default();
+        let mut stack = initialized_with(&controller, HostConfig::default(), now);
+        let mut security = SecurityManager::with_policy(SecurityPolicy {
+            user_confirmation: confirmation,
+            ..SecurityPolicy::default()
+        });
+        establish_link(&mut stack, &controller, now, handle, PEER);
+        security.on_connected(handle);
+        let _ = service_opcodes(&mut stack, &controller, &mut security, now);
+
+        controller.user_confirmation_request(&mut stack, now, PEER, 123_456);
+        let event = stack.poll_event().expect("confirmation request");
+        security.reject_pairing(PEER, IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
+        security.handle_event(&event);
+        let sent = service_opcodes(&mut stack, &controller, &mut security, now);
+        assert!(
+            sent.contains(&op::USER_CONFIRMATION_REQUEST_NEGATIVE_REPLY),
+            "confirmation={confirmation:?} sent={sent:x?}"
+        );
+        assert!(
+            !sent.contains(&op::USER_CONFIRMATION_REQUEST_REPLY),
+            "confirmation={confirmation:?} flipped reject to accept: {sent:x?}"
+        );
+    }
+}
+
+/// Controller `Authentication Complete` clears stale `RejectLinkKey` and
+/// `AcceptPairing` actions so they cannot reject a later SSP prompt or bypass
+/// `PairingAuthorization::AppDecision`.
+#[test]
+fn security_manager_authentication_complete_drops_stale_link_key_and_gate_replies() {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+    let (controller, mut stack, mut security) = peer_in_deferred_backoff(true);
+    let handle = ConnHandle::new(2).unwrap();
+    establish_link(&mut stack, &controller, at(50), handle, PEER);
+    security.on_connected(handle);
+    security.handle_event(&Event::Connected {
+        handle,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+
+    // Stale RejectLinkKey held during backoff is dropped when HCI Authentication Complete ends the attempt.
+    controller.link_key_request(&mut stack, at(100), PEER);
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(100));
+    controller.authentication_complete(&mut stack, at(150), Status::AUTHENTICATION_FAILURE, handle);
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(150));
+
+    controller.io_capability_request(&mut stack, at(200), PEER);
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(200));
+    controller.user_confirmation_request(&mut stack, at(250), PEER, 123_456);
+    forward_events(&mut stack, &mut security);
+    security.confirm_user_confirmation(PEER, true).unwrap();
+
+    let mut sent = Vec::new();
+    for step in 0..40 {
+        sent.extend(service_opcodes(
+            &mut stack,
+            &controller,
+            &mut security,
+            at(300 + step * 100),
+        ));
+    }
+    let replies: Vec<u16> = sent
+        .into_iter()
+        .filter(|opcode| *opcode != op::AUTHENTICATION_REQUESTED)
+        .collect();
+    assert_eq!(replies, [op::USER_CONFIRMATION_REQUEST_REPLY]);
+
+    // Stale AcceptPairing held during backoff is dropped on controller Authentication Complete.
+    let controller = FakeController::default();
+    let mut config = HostConfig::default();
+    config.security.pairing_authorization = bt_classic_core::PairingAuthorization::AppDecision;
+    let mut stack = initialized_with(&controller, config, at(0));
+    let mut security = SecurityManager::new(PinCode::new(b"1234").unwrap());
+    let h1 = ConnHandle::new(1).unwrap();
+    establish_link(&mut stack, &controller, at(0), h1, PEER);
+    security.on_connected(h1);
+    security.handle_event(&Event::Connected {
+        handle: h1,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(0));
+    controller.simple_pairing_complete(&mut stack, at(10), Status::AUTHENTICATION_FAILURE, PEER);
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(10));
+
+    controller.pin_code_request(&mut stack, at(100), PEER);
+    let event = stack.poll_event().expect("pairing request");
+    assert_eq!(event, Event::PairingRequest { addr: PEER });
+    security.accept_pairing(PEER);
+    security.handle_event(&event);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(100));
+
+    controller.authentication_complete(&mut stack, at(200), Status::AUTHENTICATION_FAILURE, h1);
+    forward_events(&mut stack, &mut security);
+    for step in 0..40 {
+        let _ = service_opcodes(&mut stack, &controller, &mut security, at(300 + step * 100));
+    }
+
+    // A later legacy PIN prompt must still be gated by PairingRequest.
+    controller.pin_code_request(&mut stack, at(5_000), PEER);
+    assert_eq!(
+        stack.poll_event(),
+        Some(Event::PairingRequest { addr: PEER })
+    );
+}
+
+/// Prompt expiry (`SecurityReplyFailed` with `prompt_available: false`) drops
+/// a queued `SecurityAction::Reject` and disarms `next_deadline()`.
+#[test]
+fn security_manager_drops_held_reject_on_prompt_expiry() {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+    for explicit_reject in [false, true] {
+        let controller = FakeController::default();
+        let config = HostConfig {
+            security_timeout: Duration::from_millis(500),
+            ..HostConfig::default()
+        };
+        let mut stack = initialized_with(&controller, config, at(0));
+        let mut security = SecurityManager::with_policy(SecurityPolicy {
+            user_confirmation: bt_classic_core::UserConfirmationPolicy::Deferred,
+            passkey: bt_classic_core::PasskeyPolicy::Reject,
+            ..SecurityPolicy::default()
+        });
+        let h1 = ConnHandle::new(1).unwrap();
+        establish_link(&mut stack, &controller, at(0), h1, PEER);
+        security.on_connected(h1);
+        security.handle_event(&Event::Connected {
+            handle: h1,
+            addr: PEER,
+            role: bt_core::Role::Central,
+            encryption: EncryptionEnabled::Off,
+        });
+        let _ = service_opcodes(&mut stack, &controller, &mut security, at(0));
+        // End the `t = 0` Authenticate procedure cleanly so `handle_timeout(560)`
+        // expires only the prompt and does not record a second failure.
+        controller.authentication_complete(&mut stack, at(10), Status::AUTHENTICATION_FAILURE, h1);
+        forward_events(&mut stack, &mut security);
+        let _ = service_opcodes(&mut stack, &controller, &mut security, at(10));
+
+        if explicit_reject {
+            controller.user_confirmation_request(&mut stack, at(50), PEER, 111_111);
+            forward_events(&mut stack, &mut security);
+            security.reject_pairing(PEER, IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
+        } else {
+            controller.user_passkey_request(&mut stack, at(50), PEER);
+            forward_events(&mut stack, &mut security);
+        }
+        let _ = service_opcodes(&mut stack, &controller, &mut security, at(50));
+        assert_eq!(security.next_deadline(), Some(at(1_010)));
+
+        // Prompt expires at 550 ms before the 1 s backoff ends at 1010 ms.
+        stack.handle_timeout(at(560));
+        forward_events(&mut stack, &mut security);
+        let _ = service_opcodes(&mut stack, &controller, &mut security, at(560));
+        assert_eq!(
+            security.next_deadline(),
+            None,
+            "explicit_reject={explicit_reject}"
+        );
+        assert_eq!(
+            security.pop_action(),
+            None,
+            "explicit_reject={explicit_reject}"
+        );
+
+        let mut bound = 0usize;
+        while security.poll_notice().is_some() {
+            bound += 1;
+            assert!(bound < POLL_BOUND);
+        }
+        let sent = service_opcodes(&mut stack, &controller, &mut security, at(1_100));
+        assert_eq!(sent, [], "explicit_reject={explicit_reject}");
+        assert_eq!(
+            security.poll_notice(),
+            None,
+            "explicit_reject={explicit_reject}"
+        );
+    }
+}
+
+/// An explicit `accept_pairing`, `confirm_user_confirmation`, or `enter_passkey`
+/// during backoff replaces an earlier held `reject_pairing` for the same peer.
+#[test]
+fn security_manager_explicit_acceptance_replaces_earlier_reject_during_backoff() {
+    let at = |ms: u64| Instant::from_micros(0).wrapping_add(Duration::from_millis(ms));
+
+    // AppDecision: reject_pairing then accept_pairing during backoff.
+    let controller = FakeController::default();
+    let mut config = HostConfig::default();
+    config.security.pairing_authorization = bt_classic_core::PairingAuthorization::AppDecision;
+    let mut stack = initialized_with(&controller, config, at(0));
+    let mut security = SecurityManager::new(PinCode::new(b"1234").unwrap());
+    let h1 = ConnHandle::new(1).unwrap();
+    establish_link(&mut stack, &controller, at(0), h1, PEER);
+    security.on_connected(h1);
+    security.handle_event(&Event::Connected {
+        handle: h1,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(0));
+    controller.authentication_complete(&mut stack, at(10), Status::AUTHENTICATION_FAILURE, h1);
+    forward_events(&mut stack, &mut security);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(10));
+
+    controller.io_capability_request(&mut stack, at(50), PEER);
+    let event = stack.poll_event().expect("pairing request 1");
+    assert_eq!(event, Event::PairingRequest { addr: PEER });
+    security.handle_event(&event);
+    security.reject_pairing(PEER, IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(60));
+
+    controller.io_capability_request(&mut stack, at(70), PEER);
+    let event = stack.poll_event().expect("pairing request 2");
+    assert_eq!(event, Event::PairingRequest { addr: PEER });
+    security.accept_pairing(PEER);
+    security.handle_event(&event);
+
+    security.service(at(1_100), &mut stack);
+    assert_eq!(
+        stack.poll_event(),
+        Some(Event::IoCapabilityRequest { addr: PEER })
+    );
+    assert_eq!(stack.poll_command(), None);
+
+    // Deferred confirmation: reject_pairing then confirm_user_confirmation on a
+    // newer prompt during backoff sends the confirmation reply, not the old reject.
+    let (controller, mut stack, mut security) = peer_in_deferred_backoff(true);
+    let h2 = ConnHandle::new(2).unwrap();
+    establish_link(&mut stack, &controller, at(50), h2, PEER);
+    security.on_connected(h2);
+    security.handle_event(&Event::Connected {
+        handle: h2,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    controller.user_confirmation_request(&mut stack, at(100), PEER, 111_111);
+    forward_events(&mut stack, &mut security);
+    security.reject_pairing(PEER, IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
+    let _ = service_opcodes(&mut stack, &controller, &mut security, at(110));
+
+    controller.user_confirmation_request(&mut stack, at(120), PEER, 222_222);
+    forward_events(&mut stack, &mut security);
+    security.confirm_user_confirmation(PEER, true).unwrap();
+
+    let mut sent = Vec::new();
+    for step in 0..20 {
+        sent.extend(service_opcodes(
+            &mut stack,
+            &controller,
+            &mut security,
+            at(200 + step * 100),
+        ));
+    }
+    let replies: Vec<u16> = sent
+        .into_iter()
+        .filter(|opcode| *opcode != op::AUTHENTICATION_REQUESTED)
+        .collect();
+    assert_eq!(replies, [op::USER_CONFIRMATION_REQUEST_REPLY]);
 }

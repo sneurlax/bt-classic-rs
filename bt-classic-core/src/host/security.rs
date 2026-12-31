@@ -403,6 +403,20 @@ impl<
         Ok(())
     }
 
+    /// Sends a negative reply strictly for an outstanding `Link Key Request`.
+    pub(crate) fn reject_link_key(&mut self, addr: BdAddr) -> Result<(), Error> {
+        self.require_ready()?;
+        self.ensure_security_request(addr, SecurityRequestKind::LinkKey)?;
+        self.enqueue_command(
+            CommandContext::GapSecurity(SecurityReply::Request {
+                addr,
+                kind: SecurityRequestKind::LinkKey,
+            }),
+            Command::LinkKeyRequestNegativeReply(addr),
+        )?;
+        Ok(())
+    }
+
     /// Rejects the outstanding security request for `addr`.
     ///
     /// `reason` is used by the IO capability negative reply; the other negative

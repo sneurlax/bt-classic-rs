@@ -239,7 +239,8 @@ the caller-owned PCM storage for the audio roles.
 The stack registers PSM owners, routes channel-scoped core events by owner,
 drains the shared RFCOMM mux, applies each facade's actions with its owner,
 retries deferred operations, and aggregates deadlines. It exposes typed
-accessors for the composed facades. `disconnect_rfcomm` tears down the one
+accessors for the composed facades. `pending` returns the deferred operations and
+the count of dropped call audio packets. `disconnect_rfcomm` tears down the one
 multiplexer and therefore every RFCOMM profile; A2DP and AVRCP use independent
 L2CAP channels. See the
 [`bt-classic-stack` README](../bt-classic-stack/README.md),

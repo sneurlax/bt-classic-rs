@@ -57,6 +57,8 @@ struct FakeStack {
     accepts: usize,
     rejects: usize,
     disconnects: usize,
+    /// No synchronous link takes a packet while this is set.
+    sco_busy: bool,
     sco_accepts: usize,
     sdp_connect_owners: Vec<OwnerId>,
     sdp_disconnect_owners: Vec<OwnerId>,
@@ -76,6 +78,7 @@ impl FakeStack {
             accepts: 0,
             rejects: 0,
             disconnects: 0,
+            sco_busy: false,
             sco_accepts: 0,
             sdp_connect_owners: Vec::new(),
             sdp_disconnect_owners: Vec::new(),
@@ -226,6 +229,9 @@ impl HostOps for FakeStack {
     }
 
     fn sco_send(&mut self, _handle: ConnHandle, _data: &[u8]) -> Result<(), Error> {
+        if self.sco_busy {
+            return Err(Error::WouldBlock);
+        }
         Ok(())
     }
 
@@ -741,6 +747,43 @@ fn hfp_and_hsp_share_one_rfcomm_session() {
     fixture.stack.service(now, &mut fixture.fake).unwrap();
     assert!(fixture.stack.hfp().unwrap().is_audio_active());
     assert!(!fixture.stack.hsp().unwrap().is_audio_active());
+}
+
+/// The controller takes no call audio. The serial port goes on in every pass,
+/// and the application can see that audio was lost.
+#[test]
+fn stuck_call_audio_does_not_stop_the_other_profiles() {
+    let mut fixture = fixture();
+    let start = bt_core::Instant::ZERO;
+    let audio = bt_classic_core::Event::ScoConnected {
+        handle: ConnHandle::new(2).unwrap(),
+        acl_handle: handle(),
+        addr: bt_core::BdAddr::NULL,
+        link_type: bt_classic_core::ScoLinkType::Sco,
+    };
+    fixture
+        .stack
+        .handle_event(start, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    open_dlc(&mut fixture, HSP_CHANNEL << 1);
+    open_dlc(&mut fixture, SPP_CHANNEL << 1);
+    fixture
+        .stack
+        .handle_event(start, RoutedEvent::new(audio, None))
+        .unwrap();
+
+    fixture.fake.sco_busy = true;
+    let before = fixture.fake.sends;
+    for packet in 0..20 {
+        let now = start.wrapping_add(bt_core::Duration::from_micros(packet * 7_500));
+        fixture.stack.hsp().unwrap().write_pcm(&[0; 60]).unwrap();
+        fixture.stack.spp().unwrap().send(b"serial").unwrap();
+        fixture.stack.handle_timeout(now).unwrap();
+        fixture.stack.service(now, &mut fixture.fake).unwrap();
+    }
+    assert_eq!(fixture.fake.sends, before + 20);
+    assert_ne!(fixture.stack.pending().sco.dropped_sends(), 0);
 }
 
 #[test]

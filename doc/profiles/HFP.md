@@ -184,7 +184,9 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   A transient `WouldBlock` from setup, accept, reject, disconnect, or send is
   queued in submission order and retried on the next service pass; `NotFound`
   from the control operations is treated as already done. A generic `drive`
-  therefore only stops on real errors.
+  therefore only stops on real errors. When eight audio packets wait, the next
+  one drops the oldest, so a controller with a slower clock than the host costs a
+  packet now and then (`PendingSco::dropped_sends`).
 - **HSP peer AT framing:** BTstack's HSP parsers accept one AT line per RFCOMM
   packet. The HSP engine therefore waits for the DLC transmit queue to drain and
   emits one complete line per frame; do not coalesce queued responses.

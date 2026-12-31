@@ -5,8 +5,9 @@ mod support;
 
 use bt_classic_core::{
     Attribute, CodingFormat, EncryptionEnabled, Event, HostConfig, L2capAction, Listening,
-    PacketStatusFlag, PsmPolicy, ScoLinkType, ScoParams, SdpConfig, SecurityRequirements,
-    SecurityState, ServiceRecord, ServiceSet, Value, sdp_services_from_records,
+    PacketStatusFlag, PendingActions, PsmPolicy, ScoLinkType, ScoParams, SdpConfig,
+    SecurityRequirements, SecurityState, ServiceRecord, ServiceSet, Value, drive,
+    sdp_services_from_records,
 };
 use bt_classic_hfp::ServerChannel;
 use bt_classic_hfp::{
@@ -1491,6 +1492,39 @@ fn transmit_underrun_is_reported_once() {
     hands_free.handle_timeout(deadline);
     assert!(hands_free.poll_action().is_none());
     assert!(hands_free.poll_event().is_none());
+}
+
+/// The controller may take no audio for a while, for example because it does not
+/// report completed packets. That costs packets, not the call, and the others
+/// stay in order.
+#[test]
+fn a_controller_that_takes_no_audio_does_not_end_the_call() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    harness.agent.start_audio(harness.pair.now).unwrap();
+    harness.wait_for_audio();
+    let mut pending = PendingActions::new();
+    let mut buffer = [0; 256];
+    let mut sent = Vec::new();
+    for pass in 0..80_i8 {
+        let now = harness.agent.next_deadline().unwrap();
+        // From here on the controller is done with one packet before every pass.
+        if pass >= 20 {
+            let controller = &harness.pair.ca;
+            controller.completed_packets(&mut harness.pair.a, now, harness.sco_handle, 1);
+        }
+        if pass < 60 {
+            harness.agent.write_pcm(&[pass; 60]).unwrap();
+        }
+        harness.agent.handle_timeout(now);
+        drive(&mut harness.agent, &mut harness.pair.a, now, &mut pending).unwrap();
+        if let Some(packet) = harness.pair.a.poll_sco(&mut buffer) {
+            sent.extend(packet.data.last());
+        }
+    }
+    assert!(sent.is_sorted(), "{sent:?}");
+    assert_eq!(sent.last(), Some(&59));
+    assert_eq!(sent.len() + pending.sco.dropped_sends() as usize, 60);
 }
 
 #[test]

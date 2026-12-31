@@ -58,7 +58,9 @@ impl ObexSession<...> {
 - `poll_packet` yields a complete outbound packet borrowed until the next poll.
   `current_packet`/`packet_delivered` let the RFCOMM adapter retry the same
   packet without loss or duplication. `take_disconnect` is only true after the
-  outbound queue has drained, so a final response reaches the peer first.
+  outbound queue has drained, so a final response reaches the peer first. The
+  exception is a DISCONNECT that finds the queue full: its answer takes the
+  place of the last response in the queue.
 - Time comes only from the caller. `Instant::reached` makes deadline checks
   wrap-safe.
 
@@ -97,7 +99,8 @@ one packet, or several coalesced packets. The adapter:
 - appends bytes to a reassembly buffer bounded by the configured OBEX packet
   limit;
 - reads the three-octet big-endian packet length;
-- consumes only complete packets, looping when one event contains several;
+- consumes only complete packets, looping when one event contains several, also
+  behind one that fails;
 - holds partial headers and bodies until more bytes arrive;
 - clears the stream and reports `Error::Malformed` for a length below three,
   above the configured maximum, or beyond the buffer.

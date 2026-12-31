@@ -13,8 +13,9 @@ use bt_classic_core::{
 };
 use bt_classic_obex::{ObexAction, ObexConfig, ObexOperation, ResponseCode, RfcommObexAction};
 use bt_classic_pbap::{
-    ApplicationParameters, ClientEvent, ObjectType, PbapClient, PbapConfig, PbapRequest,
-    PbapRfcommServer, Phonebook, Repository, ServerEvent, SupportedFeatures, pbap_pse_record,
+    ApplicationParameters, ClientEvent, DefaultPbapClient, DefaultPbapRfcommServer, ObjectType,
+    PbapConfig, PbapRequest, Phonebook, Repository, ServerEvent, SupportedFeatures,
+    pbap_pse_record,
 };
 use bt_classic_rfcomm::{
     PSM as RFCOMM_PSM, RfcommConfig, RfcommEvent, RfcommSession, ServerChannel,
@@ -24,8 +25,8 @@ use bt_core::{Instant, Role};
 use support::action_queue::ActionQueue;
 use support::stack::{PEER_A, PEER_B, Pair};
 
-type TestClient = PbapClient<1024, 512, 16, 16, 8>;
-type TestServer = PbapRfcommServer<1024, 512, 16, 16, 8>;
+type TestClient = DefaultPbapClient;
+type TestServer = DefaultPbapRfcommServer;
 type Session = RfcommSession<8, 1024, 1024, 16>;
 
 const SERVER_CHANNEL: u8 = 3;
@@ -53,6 +54,8 @@ struct Harness {
     client_pending: PendingL2cap,
     server_pending: PendingL2cap,
     now: Instant,
+    /// The test answers the request for the phone book.
+    manual: bool,
     client_phonebook: Vec<u8>,
     client_requests: Vec<PbapRequest>,
     connected: bool,
@@ -112,6 +115,7 @@ impl Harness {
             client_pending: PendingL2cap::default(),
             server_pending: PendingL2cap::default(),
             now,
+            manual: false,
             client_phonebook: Vec::new(),
             client_requests: Vec::new(),
             connected: false,
@@ -362,7 +366,7 @@ impl Harness {
             self.server
                 .respond_size(self.now, ObjectType::Phonebook, PHONEBOOK_SIZE)
                 .unwrap();
-        } else {
+        } else if !self.manual {
             self.server
                 .respond_phonebook(
                     self.now,
@@ -424,6 +428,51 @@ fn pbap_pulls_over_rfcomm_with_a_shared_session() {
     harness.client.disconnect(harness.now).unwrap();
     harness.settle();
     assert!(harness.disconnected);
+}
+
+/// In single-response mode the parts follow each other without a request in
+/// between, so an RFCOMM event may hold the end of one packet and the beginning
+/// of the next.
+#[test]
+fn a_long_phone_book_arrives_in_single_response_mode() {
+    let mut harness = Harness::new();
+    harness.manual = true;
+    harness.start();
+    harness
+        .client
+        .pull_phonebook(
+            harness.now,
+            b"/telecom/pb.vcf",
+            &ApplicationParameters::new(),
+        )
+        .unwrap();
+    harness.settle();
+
+    let phonebook: Vec<u8> = (0..20_000).map(|index| (index % 251) as u8).collect();
+    let mut left = phonebook.len();
+    for part in phonebook.chunks(450) {
+        left -= part.len();
+        let code = if left == 0 {
+            ResponseCode::Success
+        } else {
+            ResponseCode::Continue
+        };
+        let send = |harness: &mut Harness| {
+            let length = phonebook.len() as u32;
+            harness
+                .server
+                .respond_phonebook(harness.now, code, length, part, left == 0)
+        };
+        if send(&mut harness).is_err() {
+            // The queue is full.
+            harness.settle();
+            send(&mut harness).unwrap();
+        }
+    }
+    harness.settle();
+
+    assert_eq!(harness.client_requests.len(), 1);
+    assert!(harness.client_phonebook == phonebook);
 }
 
 #[test]

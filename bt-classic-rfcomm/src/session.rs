@@ -430,6 +430,8 @@ pub struct RfcommSession<
     peer_l2cap_mtu: u16,
     local_frame_size: u16,
     server_channels: u32,
+    /// The L2CAP channel that the session has given up and is closing.
+    closing: Option<ChannelId>,
     flow_off: bool,
     /// Whether any channel has been open on this multiplexer.
     channel_opened: bool,
@@ -1853,5 +1855,106 @@ mod tests {
         b.close(13).unwrap();
         assert_eq!(closed(&mut b), [13]);
         assert_eq!(b.close(13), Err(Error::NotFound));
+    }
+
+    fn l2cap_opened(cid: u16) -> Event<'static> {
+        Event::L2capChannelOpened {
+            handle: handle(1),
+            cid: channel(cid),
+            psm: frame::PSM,
+            mtu: 672,
+            direction: ChannelDirection::Outbound,
+        }
+    }
+
+    fn l2cap_closed(cid: u16) -> Event<'static> {
+        Event::L2capChannelClosed {
+            handle: handle(1),
+            cid: channel(cid),
+            psm: frame::PSM,
+            direction: ChannelDirection::Outbound,
+            reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+        }
+    }
+
+    #[test]
+    fn a_refused_l2cap_channel_closes_every_waiting_channel() {
+        let (mut a, _) = sessions(config());
+        for _ in 0..2 {
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            a.connect(Instant::ZERO, handle(1), server(4)).unwrap();
+            let refused = Event::L2capChannelClosed {
+                handle: handle(1),
+                cid: channel(0x40),
+                psm: frame::PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_SECURITY_REASONS,
+            };
+            a.handle_core_event(Instant::ZERO, &refused).unwrap();
+            // DLCI 0 is the multiplexer. The session can be used again.
+            let mut ended = closed(&mut a);
+            ended.sort_unstable();
+            assert_eq!(ended, [0, 6, 8]);
+        }
+    }
+
+    fn drain_session_actions(session: &mut Session) {
+        for _ in 0..64 {
+            if session.poll_action().is_none() {
+                return;
+            }
+        }
+        panic!("actions did not drain");
+    }
+
+    #[test]
+    fn a_silent_peer_closes_every_waiting_channel() {
+        let (mut a, mut b) = sessions(config());
+        b.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(4)).unwrap();
+        open_l2cap(&mut a, &mut b);
+        for _ in 0..64 {
+            let Some(deadline) = a.next_deadline() else {
+                break;
+            };
+            a.handle_timeout(deadline);
+            drain_session_actions(&mut a);
+        }
+        assert!(a.next_deadline().is_none());
+        let mut ended = closed(&mut a);
+        ended.sort_unstable();
+        assert_eq!(ended, [0, 6, 8]);
+    }
+
+    #[test]
+    fn a_new_attempt_survives_the_end_of_a_closed_channel() {
+        let (mut a, _) = sessions(config());
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+            .unwrap();
+        a.disconnect(Instant::ZERO).unwrap();
+        assert_eq!(closed(&mut a), [0, 6]);
+
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+            .unwrap();
+        assert_eq!(closed(&mut a), []);
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x41))
+            .unwrap();
+        assert!(matches!(a.poll_action(), Some(L2capAction::Send { .. })));
+
+        // The peer can still refuse the new attempt.
+        a.disconnect(Instant::ZERO).unwrap();
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x41))
+            .unwrap();
+        closed(&mut a);
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x42))
+            .unwrap();
+        assert_eq!(closed(&mut a), [0, 6]);
     }
 }

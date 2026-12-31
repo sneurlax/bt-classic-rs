@@ -89,6 +89,18 @@ impl<
                 });
             }
         }
+        // A channel still waiting for the multiplexer has no DLC yet, and its
+        // owner waits for an answer all the same.
+        let initiator = self.command_bit();
+        while let Some(server_channel) = self.pending_outbound.pop() {
+            if let Some(handle) = handle {
+                self.emit(EventMeta::Closed {
+                    handle,
+                    dlci: frame::dlci_for(server_channel, initiator),
+                    reason,
+                });
+            }
+        }
     }
 
     pub(super) fn reset_link(&mut self, clear_handle: bool) {
@@ -110,6 +122,7 @@ impl<
         self.rx_backlog.clear();
         self.tx_cursor = 0;
         if clear_handle {
+            self.closing = None;
             self.handle = None;
         }
     }

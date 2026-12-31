@@ -283,14 +283,28 @@ impl<
             L2capEvent::Closed {
                 handle,
                 cid,
+                psm,
+                direction,
                 reason,
-                ..
             } => {
                 if self.handle.is_some() && self.handle != Some(handle) {
                     return Ok(());
                 }
                 if self.cid != Some(cid) {
-                    return Ok(());
+                    // A new attempt may be waiting for its channel already. The
+                    // end of an earlier channel says nothing about it.
+                    if self.closing == Some(cid) {
+                        self.closing = None;
+                        return Ok(());
+                    }
+                    // The session learns its channel identifier when the channel
+                    // opens, so it knows a refused request by the PSM.
+                    let refused = matches!(self.mux_state, MuxState::WaitL2cap)
+                        && psm == frame::PSM
+                        && matches!(direction, ChannelDirection::Outbound);
+                    if !refused {
+                        return Ok(());
+                    }
                 }
                 self.close_all(reason);
                 self.reset_link(false);

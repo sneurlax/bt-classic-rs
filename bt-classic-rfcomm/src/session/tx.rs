@@ -136,6 +136,7 @@ impl<
     }
 
     pub(super) fn queue_disconnect(&mut self, cid: ChannelId) -> Result<(), Error> {
+        self.closing = Some(cid);
         self.queue_action(ActionMeta::Disconnect { cid })
     }
 

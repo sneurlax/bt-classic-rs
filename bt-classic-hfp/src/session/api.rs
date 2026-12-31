@@ -70,6 +70,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             sco_pending: false,
             sco_sample_octets: ScoParams::cvsd().pcm_sample_octets(),
             sco_setup_fallback: false,
+            sco_setups_unanswered: 0,
             control: Deque::new(),
             events: Deque::new(),
             events_dropped: 0,

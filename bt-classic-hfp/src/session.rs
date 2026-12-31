@@ -157,6 +157,8 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     /// Octets of one PCM sample on the requested link.
     sco_sample_octets: usize,
     sco_setup_fallback: bool,
+    /// Requested links whose setup has neither succeeded nor failed yet.
+    sco_setups_unanswered: u8,
     control: Deque<ControlAction, CONTROL_ACTIONS>,
     events: Deque<HfpEvent, EVENTS>,
     events_dropped: u32,

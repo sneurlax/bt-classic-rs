@@ -220,6 +220,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
         params.link_type = link_type;
         self.sco_pending = true;
+        // The initiator owns any retry and fallback for an accepted link.
+        self.sco_setup_fallback = true;
+        self.ag_await = AgAwait::None;
         self.push_control(ControlAction::Accept { handle, params })
     }
 
@@ -236,6 +239,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return;
         }
+        self.sco_setups_unanswered = self.sco_setups_unanswered.saturating_sub(1);
         if link_type == ScoLinkType::Sco && self.selected_codec == AudioCodec::Msbc {
             // An SCO link cannot carry mSBC. Fall back to narrowband speech.
             warn!("hfp", "codec fallback", text("SCO link cannot carry mSBC"));
@@ -266,7 +270,17 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return;
         }
-        if self.try_basic_setup_after_enhanced(status) {
+        self.sco_setups_unanswered = self.sco_setups_unanswered.saturating_sub(1);
+        // A call that ended and started again has a setup of its own, or still
+        // negotiates the codec. The failure then belongs to the earlier call.
+        if self.sco_setups_unanswered > 0 || self.ag_await != AgAwait::None {
+            return;
+        }
+        // The call may have ended while the link was being set up.
+        if self.sco_pending
+            && (self.try_basic_setup_after_enhanced(status)
+                || self.try_narrowband_after_failure(status))
+        {
             return;
         }
         self.sco_pending = false;
@@ -310,6 +324,30 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             }
             Err(_) => false,
         }
+    }
+
+    /// Offers CVSD after the link for the negotiated codec could not be set up.
+    ///
+    /// The Audio Gateway restarts the codec connection when its link fails, and
+    /// tries CVSD before it gives up (HFP 1.6 section 4.11.3).
+    fn try_narrowband_after_failure(&mut self, status: Status) -> bool {
+        if self.role != HfpRole::AudioGateway
+            || !self.slc_established
+            || self.selected_codec == AudioCodec::Cvsd
+            || self
+                .send_u8_report(b"+BCS: ", AudioCodec::Cvsd.id())
+                .is_err()
+        {
+            return false;
+        }
+        warn!(
+            "hfp",
+            "wideband setup failed",
+            u8("status", status.raw()),
+            text("falling back to CVSD")
+        );
+        self.ag_await = AgAwait::Bcs(AudioCodec::Cvsd);
+        true
     }
 
     pub(super) fn on_sco_disconnected(&mut self, handle: ConnHandle, _reason: Status) {

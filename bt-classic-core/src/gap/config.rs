@@ -18,7 +18,8 @@ use bt_core::error::Error;
 /// [`PairingAuthorization::AppDecision`], the first prompt of a pairing attempt
 /// is held and reported as [`crate::Event::PairingRequest`] instead of being
 /// answered, so the application can refuse a bond without changing how every
-/// later stage is handled.
+/// later stage is handled. The application then also decides whether a peer may
+/// replace its bond, see [`crate::SecurityManager::accept_pairing`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum PairingAuthorization {

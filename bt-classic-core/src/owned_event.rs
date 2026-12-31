@@ -361,6 +361,8 @@ pub enum OwnedEvent {
         key_type: LinkKeyType,
         /// Whether either side requested bonding for this pairing.
         bonded: bool,
+        /// Whether the peer keeps the key too, or `None` when unknown.
+        peer_keeps_key: Option<bool>,
         /// The link's security state after recording the key and its type.
         security: SecurityState,
     },
@@ -723,6 +725,7 @@ impl Event<'_> {
                 key,
                 key_type,
                 bonded,
+                peer_keeps_key,
                 security,
             } => OwnedEvent::LinkKeyNotification {
                 handle,
@@ -730,6 +733,7 @@ impl Event<'_> {
                 key,
                 key_type,
                 bonded,
+                peer_keeps_key,
                 security,
             },
             Self::LinkKeyRejected {

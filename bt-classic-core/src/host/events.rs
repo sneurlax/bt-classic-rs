@@ -713,6 +713,7 @@ pub(super) enum EventMeta {
         key: LinkKey,
         key_type: LinkKeyType,
         bonded: bool,
+        peer_keeps_key: Option<bool>,
         security: SecurityState,
     },
     LinkKeyRejected {
@@ -1065,6 +1066,7 @@ impl EventMeta {
                 key,
                 key_type,
                 bonded,
+                peer_keeps_key,
                 security,
             } => Some(Event::LinkKeyNotification {
                 handle,
@@ -1072,6 +1074,7 @@ impl EventMeta {
                 key,
                 key_type,
                 bonded,
+                peer_keeps_key,
                 security,
             }),
             Self::LinkKeyRejected {

@@ -9,13 +9,13 @@ use bt_classic_core::{
     PsmPolicy, SdpConfig, ServiceRecord, ServiceSet, Value, sdp_services_from_records,
 };
 use bt_classic_rfcomm::{
-    PSM, RfcommConfig, RfcommEvent, RfcommSession, ServerChannel,
+    Error, PSM, RfcommConfig, RfcommEvent, RfcommSession, ServerChannel,
     sdp::{l2cap_protocol, rfcomm_protocol, server_channel_from_record},
 };
 use bt_classic_tests::support::{
     pending::PendingL2cap, record::drain_core, rfcomm as shared_rfcomm,
 };
-use bt_core::{ConnHandle, Duration, Instant, Status, well_known};
+use bt_core::{BdAddr, ConnHandle, Duration, Instant, Role, Status, well_known};
 use support::fake_controller::FakeController;
 use support::stack::{Pair, initialized_with};
 
@@ -480,6 +480,191 @@ fn malformed_frames_are_reported_without_panicking() {
     }
     assert!(session.protocol_errors() > 0);
     assert!(session.events_dropped() == 0);
+}
+
+/// Returns a session that sees the events of two ACL links, and their handles.
+fn session_with_two_links() -> (Session, [ConnHandle; 2]) {
+    let mut session = Session::new(config()).unwrap();
+    let links = [1, 2].map(|raw| ConnHandle::new(raw).unwrap());
+    for handle in links {
+        let connected = Event::Connected {
+            handle,
+            addr: BdAddr::new([handle.raw() as u8; 6]),
+            role: Role::Central,
+            encryption: Default::default(),
+        };
+        session
+            .handle_core_event(Instant::ZERO, &connected)
+            .unwrap();
+    }
+    (session, links)
+}
+
+#[test]
+fn only_an_idle_session_moves_to_another_link() {
+    let (mut session, [first, second]) = session_with_two_links();
+    let now = Instant::ZERO;
+    let own = channel(3);
+
+    // Another profile listens on the link.
+    session.listen(now, first, own).unwrap();
+    session.listen(now, first, channel(4)).unwrap();
+    let busy = Err(Error::UnexpectedState);
+    assert_eq!(session.move_to(second, Some(own)), busy);
+    assert_eq!(session.connect(now, second, channel(5)), busy);
+    assert_eq!(session.handle(), Some(first));
+    assert!(session.is_listening(own) && session.is_listening(channel(4)));
+
+    let (mut session, _) = session_with_two_links();
+    session.listen(now, first, own).unwrap();
+    assert_eq!(session.move_to(second, None), busy);
+    session.move_to(second, Some(own)).unwrap();
+    assert_eq!(session.handle(), Some(second));
+    // The new link may have to meet other requirements first.
+    assert!(!session.is_listening(own));
+
+    // The session opens a channel, then it closes that channel.
+    session.connect(now, second, channel(5)).unwrap();
+    assert_eq!(session.move_to(first, None), busy);
+    session.disconnect(now).unwrap();
+    session.move_to(first, None).unwrap();
+    assert_eq!(session.handle(), Some(first));
+
+    // While a multiplexer is closing, another listening server still blocks a move
+    // with `UnexpectedState` instead of `WouldBlock`.
+    let (mut session, [first, second]) = session_with_two_links();
+    session.listen(now, first, own).unwrap();
+    session.listen(now, first, channel(4)).unwrap();
+    let cid = ChannelId::new(0x40).unwrap();
+    let opened = Event::L2capChannelOpened {
+        handle: first,
+        cid,
+        psm: PSM,
+        mtu: 672,
+        direction: ChannelDirection::Inbound,
+    };
+    session.handle_core_event(now, &opened).unwrap();
+    let sabm0 = Event::L2capData {
+        handle: first,
+        cid,
+        data: &[0x03, 0x3f, 0x01, 0x1c],
+    };
+    session.handle_core_event(now, &sabm0).unwrap();
+    session.disconnect(now).unwrap();
+    assert_eq!(session.move_to(second, Some(own)), busy);
+}
+
+#[test]
+fn a_refusal_belongs_to_the_request_on_its_link() {
+    const REASON: Status = Status::REJECTED_DUE_TO_SECURITY_REASONS;
+    const LOOP_BOUND: usize = 10_000;
+    let now = Instant::ZERO;
+    // Answers on two links arrive in any order.
+    for first_answer in [0, 1] {
+        // Whether the application gave up a request on the first link before.
+        for gave_up in [false, true] {
+            let (mut session, links) = session_with_two_links();
+            if gave_up {
+                session.connect(now, links[0], channel(5)).unwrap();
+                for _ in 0..LOOP_BOUND {
+                    if session.poll_action().is_none() {
+                        break;
+                    }
+                }
+                session.disconnect(now).unwrap();
+            }
+            session.connect(now, links[1], channel(5)).unwrap();
+            for _ in 0..LOOP_BOUND {
+                if session.poll_action().is_none() {
+                    break;
+                }
+            }
+            for _ in 0..LOOP_BOUND {
+                if session.poll_event().is_none() {
+                    break;
+                }
+            }
+
+            for answer in [first_answer, 1 - first_answer] {
+                let refused = Event::L2capChannelClosed {
+                    handle: links[answer],
+                    cid: ChannelId::new(0x40 + answer as u16).unwrap(),
+                    psm: PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: REASON,
+                };
+                session.handle_core_event(now, &refused).unwrap();
+                let mut reported = false;
+                for _ in 0..LOOP_BOUND {
+                    let Some(event) = session.poll_event() else {
+                        break;
+                    };
+                    let RfcommEvent::Closed { handle, reason, .. } = event else {
+                        panic!("unexpected event: {event:?}");
+                    };
+                    assert_eq!((handle, reason), (links[1], REASON));
+                    reported = true;
+                }
+                assert_eq!(reported, answer == 1, "{first_answer}, {gave_up}");
+            }
+        }
+    }
+}
+
+/// The application gives up a channel on each link, and asks the first device
+/// again. That device closes its old channel only now.
+#[test]
+fn every_given_up_channel_is_told_from_a_refusal() {
+    const LOOP_BOUND: usize = 10_000;
+    let (mut session, links) = session_with_two_links();
+    let now = Instant::ZERO;
+    let direction = ChannelDirection::Outbound;
+    let opened = |link: usize, cid| Event::L2capChannelOpened {
+        handle: links[link],
+        cid: ChannelId::new(cid).unwrap(),
+        psm: PSM,
+        mtu: 672,
+        direction,
+    };
+    for link in [0, 1] {
+        session.connect(now, links[link], channel(5)).unwrap();
+        for _ in 0..LOOP_BOUND {
+            if session.poll_action().is_none() {
+                break;
+            }
+        }
+        let event = opened(link, 0x40 + link as u16);
+        session.handle_core_event(now, &event).unwrap();
+        session.disconnect(now).unwrap();
+    }
+    session.connect(now, links[0], channel(5)).unwrap();
+    for _ in 0..LOOP_BOUND {
+        if session.poll_action().is_none() {
+            break;
+        }
+    }
+    for _ in 0..LOOP_BOUND {
+        if session.poll_event().is_none() {
+            break;
+        }
+    }
+
+    for link in [1, 0] {
+        let closed = Event::L2capChannelClosed {
+            handle: links[link],
+            cid: ChannelId::new(0x40 + link as u16).unwrap(),
+            psm: PSM,
+            direction,
+            reason: Status::SUCCESS,
+        };
+        session.handle_core_event(now, &closed).unwrap();
+        assert!(session.poll_event().is_none(), "link {link}");
+    }
+    session.handle_core_event(now, &opened(0, 0x42)).unwrap();
+    assert!(
+        session.poll_action().is_some(),
+        "the new channel is not used"
+    );
 }
 
 #[test]

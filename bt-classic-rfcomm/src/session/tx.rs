@@ -135,13 +135,22 @@ impl<
         self.queue_action(ActionMeta::Reject { cid, result })
     }
 
-    pub(super) fn queue_disconnect(&mut self, cid: ChannelId) -> Result<(), Error> {
+    pub(super) fn queue_disconnect(
+        &mut self,
+        handle: Option<ConnHandle>,
+        cid: ChannelId,
+    ) -> Result<(), Error> {
         if let Some(entry) = self.closing.iter_mut().flatten().find(|e| e.cid == cid) {
+            entry.handle = entry.handle.or(handle);
             entry.sent = false;
             return Ok(());
         }
         if let Some(slot) = self.closing.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(ClosingChannel { cid, sent: false });
+            *slot = Some(ClosingChannel {
+                handle,
+                cid,
+                sent: false,
+            });
             return Ok(());
         }
         // Evict the oldest channel whose disconnect was already sent, or the
@@ -154,8 +163,33 @@ impl<
         for index in evict..MAX_CLOSING - 1 {
             self.closing[index] = self.closing[index + 1];
         }
-        self.closing[MAX_CLOSING - 1] = Some(ClosingChannel { cid, sent: false });
+        self.closing[MAX_CLOSING - 1] = Some(ClosingChannel {
+            handle,
+            cid,
+            sent: false,
+        });
         Ok(())
+    }
+
+    pub(super) fn remove_closing_at(&mut self, index: usize) {
+        for i in index..MAX_CLOSING - 1 {
+            self.closing[i] = self.closing[i + 1];
+        }
+        self.closing[MAX_CLOSING - 1] = None;
+    }
+
+    pub(super) fn drop_closing_for_link(&mut self, handle: ConnHandle) {
+        let mut write = 0;
+        for read in 0..MAX_CLOSING {
+            let slot = self.closing[read];
+            if slot.is_some_and(|entry| entry.handle != Some(handle)) {
+                self.closing[write] = slot;
+                write += 1;
+            }
+        }
+        for slot in &mut self.closing[write..] {
+            *slot = None;
+        }
     }
 
     pub(super) fn queue_action(&mut self, action: ActionMeta) -> Result<(), Error> {

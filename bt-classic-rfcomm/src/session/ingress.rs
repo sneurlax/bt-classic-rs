@@ -38,6 +38,17 @@ impl<
             return Ok(());
         }
 
+        if matches!(self.mux_state, MuxState::Closing) {
+            warn!(
+                "rfcomm",
+                "dlc rejected",
+                u8("dlci", frame.dlci),
+                text("multiplexer closing")
+            );
+            self.send_control(frame.dlci, FrameType::Dm, true, self.response_bit())?;
+            return Ok(());
+        }
+
         let Some(server_channel) = ServerChannel::new(frame::server_channel(frame.dlci)) else {
             warn!(
                 "rfcomm",
@@ -278,6 +289,18 @@ impl<
                     "pn rejected",
                     u8("dlci", pn.dlci),
                     text("invalid dlci")
+                );
+                self.send_control(pn.dlci, FrameType::Dm, true, self.response_bit())?;
+            }
+            return Ok(());
+        }
+        if matches!(self.mux_state, MuxState::Closing) {
+            if mcc.command {
+                warn!(
+                    "rfcomm",
+                    "pn rejected",
+                    u8("dlci", pn.dlci),
+                    text("multiplexer closing")
                 );
                 self.send_control(pn.dlci, FrameType::Dm, true, self.response_bit())?;
             }

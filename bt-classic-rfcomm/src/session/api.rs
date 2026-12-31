@@ -15,6 +15,7 @@ impl<
         Ok(Self {
             config,
             now: Instant::ZERO,
+            links: Links::new(),
             handle: None,
             cid: None,
             role: None,
@@ -25,7 +26,7 @@ impl<
             peer_l2cap_mtu: config.l2cap_params.mtu,
             local_frame_size: config.max_frame_size,
             server_channels: 0,
-            abandoned: 0,
+            abandoned: Vec::new(),
             connect_sent: false,
             closing: [None; MAX_CLOSING],
             flow_off: false,
@@ -73,6 +74,12 @@ impl<
     /// Returns the bound ACL connection handle.
     pub const fn handle(&self) -> Option<ConnHandle> {
         self.handle
+    }
+
+    /// Returns the ACL link to `addr`, if it is up.
+    #[must_use]
+    pub fn link(&self, addr: BdAddr) -> Option<Link> {
+        self.links.by_addr(addr)
     }
 
     /// Returns the RFCOMM L2CAP channel identifier, once open.

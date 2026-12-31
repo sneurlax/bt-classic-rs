@@ -46,19 +46,21 @@ impl<
     }
 
     pub(super) fn abort_mux(&mut self, reason: Status) {
+        let handle = self.handle;
         let cid = self.cid;
         self.close_all(reason);
         self.reset_link(false);
         if let Some(cid) = cid {
-            let _ = self.queue_disconnect(cid);
+            let _ = self.queue_disconnect(handle, cid);
         }
     }
 
     pub(super) fn finish_mux_close(&mut self) {
+        let handle = self.handle;
         let cid = self.cid;
         self.reset_link(false);
         if let Some(cid) = cid {
-            let _ = self.queue_disconnect(cid);
+            let _ = self.queue_disconnect(handle, cid);
         }
     }
 
@@ -123,9 +125,10 @@ impl<
         self.rx_backlog.clear();
         self.tx_cursor = 0;
         if clear_handle {
-            self.abandoned = 0;
-            self.closing = [None; MAX_CLOSING];
             self.handle = None;
+            // `listen` was for the link that ended. A profile calls it again
+            // once the next link meets its security requirements.
+            self.server_channels = 0;
         }
     }
 

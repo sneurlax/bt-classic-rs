@@ -56,7 +56,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             | HfPending::Ccwa
             | HfPending::Nrec
             | HfPending::Cmee => self.begin_hf_optional(),
-            HfPending::None | HfPending::User => Ok(()),
+            HfPending::None | HfPending::Audio | HfPending::User => Ok(()),
         };
         if let Err(error) = result {
             self.emit(HfpEvent::Error(error));
@@ -115,6 +115,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 if let Err(error) = self.begin_hf_optional() {
                     self.emit(HfpEvent::Error(error));
                 }
+            }
+            HfPending::Audio => {
+                self.sco_pending = false;
             }
             HfPending::None | HfPending::User => {}
         }

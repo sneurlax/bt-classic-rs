@@ -10,6 +10,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.sco_handle.is_some() || self.sco_pending {
             return Ok(());
         }
+        if !self.security_satisfied() {
+            warn!("hfp", "audio setup refused", text("link security"));
+            return Err(Error::UnexpectedState);
+        }
         let Some(handle) = self.handle else {
             return Err(Error::UnexpectedState);
         };
@@ -45,9 +49,13 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.sco_handle.is_some() || self.sco_pending {
             return Ok(());
         }
+        if !self.security_satisfied() {
+            warn!("hfp", "audio setup refused", text("link security"));
+            return Err(Error::UnexpectedState);
+        }
         self.sco_pending = true;
         if self.codec_negotiation_supported()
-            && let Err(error) = self.send_command(b"AT+BCC", HfPending::User)
+            && let Err(error) = self.send_command(b"AT+BCC", HfPending::Audio)
         {
             self.sco_pending = false;
             return Err(error);
@@ -181,6 +189,16 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.addr.is_some() && self.addr != Some(addr) {
             return Ok(());
         }
+        if !self.security_satisfied() {
+            warn!("hfp", "audio request rejected", text("link security"));
+            if self.role == HfpRole::HandsFree {
+                self.sco_pending = false;
+            }
+            return self.push_control(ControlAction::Reject {
+                handle,
+                reason: HostRejectReason::REJECTED_DUE_TO_SECURITY_REASONS,
+            });
+        }
         if !self.config.accept_sco || self.sco_handle.is_some() {
             warn!(
                 "hfp",
@@ -285,7 +303,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     /// once instead of failing the call. Also used when the controller only
     /// wires its SCO data path for one of the two commands.
     pub(super) fn try_basic_setup_after_enhanced(&mut self, status: Status) -> bool {
-        if self.sco_setup_fallback || status != Status::INVALID_HCI_COMMAND_PARAMETERS {
+        if self.role != HfpRole::AudioGateway
+            || self.sco_setup_fallback
+            || status != Status::INVALID_HCI_COMMAND_PARAMETERS
+            || !self.security_satisfied()
+        {
             return false;
         }
         let Some(handle) = self.handle else {

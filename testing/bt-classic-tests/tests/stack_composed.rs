@@ -63,6 +63,9 @@ struct FakeStack {
     sdp_disconnect_owners: Vec<OwnerId>,
     sdp_search_owners: Vec<OwnerId>,
     sdp_continue_owners: Vec<OwnerId>,
+    sco_rejects: Vec<HostRejectReason>,
+    sco_setups: usize,
+    sent_frames: Vec<Vec<u8>>,
 }
 
 impl FakeStack {
@@ -82,6 +85,9 @@ impl FakeStack {
             sdp_disconnect_owners: Vec::new(),
             sdp_search_owners: Vec::new(),
             sdp_continue_owners: Vec::new(),
+            sco_rejects: Vec::new(),
+            sco_setups: 0,
+            sent_frames: Vec::new(),
         }
     }
 
@@ -216,8 +222,9 @@ impl HostOps for FakeStack {
         Ok(())
     }
 
-    fn l2cap_send(&mut self, _cid: ChannelId, _data: &[u8]) -> Result<(), Error> {
+    fn l2cap_send(&mut self, _cid: ChannelId, data: &[u8]) -> Result<(), Error> {
         self.sends += 1;
+        self.sent_frames.push(data.to_vec());
         Ok(())
     }
 
@@ -236,6 +243,7 @@ impl HostOps for FakeStack {
         _handle: ConnHandle,
         _params: ScoParams,
     ) -> Result<(), Error> {
+        self.sco_setups += 1;
         Ok(())
     }
 
@@ -249,7 +257,8 @@ impl HostOps for FakeStack {
         Ok(())
     }
 
-    fn reject_sco(&mut self, _handle: ConnHandle, _reason: HostRejectReason) -> Result<(), Error> {
+    fn reject_sco(&mut self, _handle: ConnHandle, reason: HostRejectReason) -> Result<(), Error> {
+        self.sco_rejects.push(reason);
         Ok(())
     }
 
@@ -966,6 +975,208 @@ fn deadlines_aggregate_the_session_and_profiles() {
     // profiles has one yet, so the aggregate is the session deadline.
     let aggregate = fixture.stack.next_deadline();
     assert_eq!(aggregate, session_deadline);
+}
+
+/// Voice gateways that require an encrypted link, with an open channel on one.
+fn secured_gateways(server_channel: u8) -> Fixture {
+    let required = SecurityRequirements {
+        authentication: true,
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let mut fixture = fixture_unlistened_with(|config| {
+        let mut hfp = HfpConfig::audio_gateway(channel(HFP_CHANNEL)).with_wideband(true);
+        hfp.security = Some(required);
+        config.hfp = Some(HfpRoleConfig::AudioGateway(hfp));
+        let mut hsp = HspConfig::audio_gateway(channel(HSP_CHANNEL));
+        hsp.security = Some(required);
+        config.hsp = Some(HspRoleConfig::AudioGateway(hsp));
+    });
+    let now = bt_core::Instant::ZERO;
+    fixture.stack.listen(now).unwrap();
+    let up = RoutedEvent::new(connected_event(), None);
+    fixture.stack.handle_event(now, up).unwrap();
+    set_encryption(&mut fixture, EncryptionEnabled::OnAesCcm);
+    open_inbound_mux(&mut fixture);
+    open_dlc(&mut fixture, server_channel << 1);
+    fixture
+}
+
+fn set_encryption(fixture: &mut Fixture, encryption: EncryptionEnabled) {
+    let event = bt_classic_core::Event::EncryptionChanged {
+        handle: handle(),
+        status: Status::SUCCESS,
+        encryption,
+        key_size: Some(16),
+        security: SecurityState {
+            authenticated: true,
+            encryption,
+            key_size: 16,
+            ..SecurityState::NONE
+        },
+    };
+    let event = RoutedEvent::new(event, None);
+    let now = bt_core::Instant::ZERO;
+    fixture.stack.handle_event(now, event).unwrap();
+}
+
+/// The encryption can end while the service level connection is open.
+#[test]
+fn incoming_audio_needs_a_link_that_is_still_secured() {
+    let now = bt_core::Instant::ZERO;
+    for server_channel in [HFP_CHANNEL, HSP_CHANNEL] {
+        let mut fixture = secured_gateways(server_channel);
+        for (encryption, accepts) in [
+            (EncryptionEnabled::Off, 0),
+            (EncryptionEnabled::OnAesCcm, 1),
+        ] {
+            set_encryption(&mut fixture, encryption);
+            let request = bt_classic_core::Event::ScoConnectionRequest {
+                addr: bt_core::BdAddr::NULL,
+                link_type: bt_classic_core::ScoLinkType::Esco,
+            };
+            let request = RoutedEvent::new(request, None);
+            fixture.stack.handle_event(now, request).unwrap();
+            fixture.stack.service(now, &mut fixture.fake).unwrap();
+            assert_eq!(fixture.fake.sco_accepts, accepts);
+            assert_eq!(
+                fixture.fake.sco_rejects,
+                [HostRejectReason::REJECTED_DUE_TO_SECURITY_REASONS]
+            );
+        }
+    }
+}
+
+fn send_at_lines(fixture: &mut Fixture, lines: &[&[u8]]) {
+    let now = bt_core::Instant::ZERO;
+    for line in lines {
+        let sends = fixture.fake.sends;
+        let frame = data_frame(HFP_CHANNEL << 1, line);
+        let event = RoutedEvent::new(l2cap_data(&frame), Some(RFCOMM_OWNER));
+        fixture.stack.handle_event(now, event).unwrap();
+        fixture.stack.service(now, &mut fixture.fake).unwrap();
+        // Every command gets an answer, also a refused one.
+        assert!(fixture.fake.sends > sends || !line.starts_with(b"AT"));
+    }
+}
+
+fn sent_contains(fixture: &Fixture, from: usize, needle: &[u8]) -> bool {
+    fixture.fake.sent_frames[from..]
+        .iter()
+        .any(|frame| frame.windows(needle.len()).any(|window| window == needle))
+}
+
+/// A hands-free unit can make the gateway open the audio link itself.
+#[test]
+fn the_gateway_opens_audio_only_while_the_link_is_secured() {
+    use bt_classic_hfp::CallState;
+
+    type Lines = &'static [&'static [u8]];
+    // The commands before and after the encryption ends.
+    let cases: [(Lines, Lines); 5] = [
+        (&[], &[b"AT+BCC\r", b"AT+BCS=2\r"]),
+        (&[], &[b"ATA\r", b"AT+BCS=2\r"]),
+        (&[b"AT+BCC\r"], &[b"AT+BCS=2\r"]),
+        (&[b"AT+BCC\r"], &[b"OK\r"]),
+        (&[b"AT+BCC\r"], &[b"ERROR\r"]),
+    ];
+    for (index, (before, after)) in cases.into_iter().enumerate() {
+        for ends in [false, true] {
+            let mut fixture = secured_gateways(HFP_CHANNEL);
+            send_at_lines(
+                &mut fixture,
+                &[
+                    b"AT+BRSF=128\r",
+                    b"AT+BAC=1,2\r",
+                    b"AT+CIND=?\r",
+                    b"AT+CIND?\r",
+                    b"AT+CMER=3,0,0,1\r",
+                ],
+            );
+            assert!(fixture.stack.hfp().unwrap().is_connected());
+            send_at_lines(&mut fixture, before);
+            if ends {
+                set_encryption(&mut fixture, EncryptionEnabled::Off);
+            }
+            let sent_before_after = fixture.fake.sent_frames.len();
+            send_at_lines(&mut fixture, after);
+
+            assert_eq!(fixture.fake.sco_setups, usize::from(!ends), "case {index}");
+            if ends && index == 0 {
+                assert!(
+                    sent_contains(&fixture, sent_before_after, b"ERROR"),
+                    "AT+BCC on unsecured link must answer ERROR"
+                );
+                assert!(
+                    !sent_contains(&fixture, sent_before_after, b"\r\nOK\r\n"),
+                    "AT+BCC on unsecured link must not answer OK"
+                );
+            }
+
+            // Audio can start again on a secured link, both via API and via AT+BCC.
+            if ends {
+                let now = bt_core::Instant::ZERO;
+                // Application methods refuse audio on an unsecured link while
+                // answer/set_call_state still publish the call state.
+                if index == 0 {
+                    assert_eq!(
+                        fixture.stack.hfp().unwrap().start_audio(now),
+                        Err(bt_classic_hfp::Error::UnexpectedState)
+                    );
+                    let before_call = fixture.fake.sent_frames.len();
+                    assert_eq!(
+                        fixture.stack.hfp().unwrap().answer(now),
+                        Err(bt_classic_hfp::Error::UnexpectedState)
+                    );
+                    fixture.stack.service(now, &mut fixture.fake).unwrap();
+                    assert!(sent_contains(&fixture, before_call, b"+CIEV: 2,1"));
+
+                    let before_held = fixture.fake.sent_frames.len();
+                    assert_eq!(
+                        fixture
+                            .stack
+                            .hfp()
+                            .unwrap()
+                            .set_call_state(now, CallState::ActiveAndHeld),
+                        Err(bt_classic_hfp::Error::UnexpectedState)
+                    );
+                    fixture.stack.service(now, &mut fixture.fake).unwrap();
+                    assert!(sent_contains(&fixture, before_held, b"+CIEV: 4,"));
+                    assert_eq!(fixture.fake.sco_setups, 0);
+                }
+
+                set_encryption(&mut fixture, EncryptionEnabled::OnAesCcm);
+                if index == 2 {
+                    // Case 2 dropped a pending +BCS offer when encryption ended;
+                    // start_audio must not be stuck behind sco_pending.
+                    fixture.stack.hfp().unwrap().start_audio(now).unwrap();
+                    fixture.stack.service(now, &mut fixture.fake).unwrap();
+                    send_at_lines(&mut fixture, &[b"AT+BCS=2\r"]);
+                } else {
+                    send_at_lines(&mut fixture, &[b"AT+BCC\r", b"AT+BCS=2\r"]);
+                }
+                assert_eq!(fixture.fake.sco_setups, 1, "case {index}");
+
+                // A setup that has begun goes on, so this is no error.
+                set_encryption(&mut fixture, EncryptionEnabled::Off);
+                let hfp = fixture.stack.hfp().unwrap();
+                assert_eq!(hfp.start_audio(now), Ok(()));
+
+                // A failed enhanced setup must not open a legacy SCO fallback
+                // after encryption ended.
+                let failed = RoutedEvent::new(
+                    bt_classic_core::Event::ScoConnectionFailed {
+                        addr: bt_core::BdAddr::NULL,
+                        status: Status::INVALID_HCI_COMMAND_PARAMETERS,
+                    },
+                    None,
+                );
+                fixture.stack.handle_event(now, failed).unwrap();
+                fixture.stack.service(now, &mut fixture.fake).unwrap();
+                assert_eq!(fixture.fake.sco_setups, 1, "case {index}");
+            }
+        }
+    }
 }
 
 #[test]

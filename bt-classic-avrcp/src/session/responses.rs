@@ -103,9 +103,12 @@ impl<
                 }
                 Ok(())
             }
-            AvcMessage::VendorDependent { ctype, pdu, params } => {
-                self.handle_controller_vendor(transaction, ctype, pdu, params)
-            }
+            AvcMessage::VendorDependent {
+                ctype,
+                pdu,
+                packet_type,
+                params,
+            } => self.handle_controller_vendor(transaction, ctype, pdu, packet_type, params),
             AvcMessage::Unknown { .. } => Ok(()),
         }
     }
@@ -115,9 +118,11 @@ impl<
         transaction: u8,
         ctype: Ctype,
         pdu: u8,
+        packet_type: PacketType,
         params: &[u8],
     ) -> Result<(), Error> {
-        let Some(transaction) = self.resolve_response_transaction(transaction, ctype, pdu, params)
+        let Some(transaction) =
+            self.resolve_response_transaction(transaction, ctype, pdu, packet_type, params)
         else {
             warn!(
                 "avrcp",
@@ -144,8 +149,33 @@ impl<
                 return Ok(());
             }
             if ctype == Ctype::Interim || ctype == Ctype::ChangedStable {
+                if pdu != PDU_REGISTER_NOTIFICATION {
+                    return Ok(());
+                }
+                if packet_type != PacketType::Single {
+                    self.malformed_response(transaction, PduError::Malformed)?;
+                    if packet_type == PacketType::Start {
+                        let _ =
+                            self.send_command(self.now, Command::AbortContinuingResponse { pdu });
+                    }
+                    return Ok(());
+                }
                 if pending.deadline.is_some() {
                     self.clear_deadline(transaction);
+                }
+                // A target keeps one registration for each event. An earlier
+                // established one gets no answer any more, so its label is free
+                // again. Keep registrations that are still awaiting INTERIM.
+                for slot in &mut self.pending {
+                    if slot.is_some_and(|other| {
+                        other.transaction != transaction
+                            && other.deadline.is_none()
+                            && matches!(other.kind, PendingKind::Vendor {
+                                notification: Some(registered), ..
+                            } if registered == event)
+                    }) {
+                        *slot = None;
+                    }
                 }
                 debug!("avrcp", "notification received", |line| {
                     line.u8("event", event.as_raw());
@@ -184,11 +214,23 @@ impl<
 
         if ctype == Ctype::Rejected || ctype == Ctype::NotImplemented {
             warn!("avrcp", "command rejected by peer", u8("pdu", pdu));
+            let internal_abort = pending_pdu(pending.kind) == pdu::PDU_ABORT_CONTINUING_RESPONSE;
             self.cancel_transaction(transaction);
+            if internal_abort {
+                return Ok(());
+            }
             return Err(Error::Pdu(PduError::Unsupported));
         }
 
         if pdu != pending_pdu(pending.kind) {
+            return Ok(());
+        }
+
+        if pdu != PDU_GET_ELEMENT_ATTRIBUTES && packet_type != PacketType::Single {
+            self.malformed_response(transaction, PduError::Malformed)?;
+            if packet_type == PacketType::Start && pdu != pdu::PDU_ABORT_CONTINUING_RESPONSE {
+                let _ = self.send_command(self.now, Command::AbortContinuingResponse { pdu });
+            }
             return Ok(());
         }
 
@@ -211,15 +253,34 @@ impl<
                     });
                 }
             }
-            PDU_GET_ELEMENT_ATTRIBUTES => {
-                let parsed = match pdu::parse_element_attributes(params) {
-                    Ok(parsed) => parsed,
-                    Err(error) => return self.malformed_response(transaction, error),
-                };
-                let _ = parsed.count();
-                self.cancel_transaction(transaction);
-                self.store_metadata(params);
-            }
+            PDU_GET_ELEMENT_ATTRIBUTES => match packet_type {
+                PacketType::Start => {
+                    if params.is_empty() {
+                        self.malformed_response(transaction, PduError::Malformed)?;
+                        let _ =
+                            self.send_command(self.now, Command::AbortContinuingResponse { pdu });
+                        return Ok(());
+                    }
+                    // The event borrows a block of one frame, so there is no room
+                    // for the rest. Report what is here and end the exchange.
+                    self.cancel_transaction(transaction);
+                    self.store_metadata(params, true);
+                    let abort = Command::AbortContinuingResponse { pdu };
+                    let _ = self.send_command(self.now, abort);
+                }
+                PacketType::Single => {
+                    let parsed = match pdu::parse_element_attributes(params) {
+                        Ok(parsed) => parsed,
+                        Err(error) => return self.malformed_response(transaction, error),
+                    };
+                    let _ = parsed.count();
+                    self.cancel_transaction(transaction);
+                    self.store_metadata(params, params.len() > METADATA);
+                }
+                PacketType::Continue | PacketType::End => {
+                    return self.malformed_response(transaction, PduError::Malformed);
+                }
+            },
             PDU_GET_PLAY_STATUS => {
                 let info = match pdu::parse_play_status(params) {
                     Ok(info) => info,
@@ -253,11 +314,14 @@ impl<
         Ok(())
     }
 
-    pub(super) fn store_metadata(&mut self, params: &[u8]) {
+    pub(super) fn store_metadata(&mut self, params: &[u8], cut: bool) {
         let block = self.metadata_next;
         self.metadata_next = (self.metadata_next + 1) % MAX_METADATA_BLOCKS;
-        let len = params.len().min(METADATA);
+        let mut len = params.len().min(METADATA);
         self.metadata[block][..len].copy_from_slice(&params[..len]);
+        if cut {
+            len = pdu::cut_element_attributes(&mut self.metadata[block][..len]);
+        }
         if let Some(handle) = self.handle {
             self.emit(QueuedEvent::Metadata {
                 handle,

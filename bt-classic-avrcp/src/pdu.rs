@@ -642,8 +642,8 @@ pub enum Command<'a> {
     },
     /// Read the current player application settings.
     GetCurrentPlayerApplicationSettingValue {
-        /// Requested attribute identifiers.
-        attributes: AttributeIds<'a>,
+        /// Requested attribute identifiers, one octet each.
+        attributes: &'a [u8],
     },
     /// Write player application settings. The slice contains `count` pairs of
     /// `(attribute, value)` octets.
@@ -653,8 +653,8 @@ pub enum Command<'a> {
     },
     /// Read attribute display text.
     GetPlayerApplicationSettingAttributeText {
-        /// Requested attribute identifiers.
-        attributes: AttributeIds<'a>,
+        /// Requested attribute identifiers, one octet each.
+        attributes: &'a [u8],
     },
     /// Read value display text.
     GetPlayerApplicationSettingValueText {
@@ -745,7 +745,7 @@ impl<'a> Command<'a> {
                 })
             }
             PDU_GET_CURRENT_PLAYER_APPLICATION_SETTING_VALUE => {
-                let attributes = count_and_ids(params)?;
+                let attributes = setting_ids(params)?;
                 Ok(Self::GetCurrentPlayerApplicationSettingValue { attributes })
             }
             PDU_SET_PLAYER_APPLICATION_SETTING_VALUE => {
@@ -756,7 +756,7 @@ impl<'a> Command<'a> {
                 Ok(Self::SetPlayerApplicationSettingValue { values: params })
             }
             PDU_GET_PLAYER_APPLICATION_SETTING_ATTRIBUTE_TEXT => {
-                let attributes = count_and_ids(params)?;
+                let attributes = setting_ids(params)?;
                 Ok(Self::GetPlayerApplicationSettingAttributeText { attributes })
             }
             PDU_GET_PLAYER_APPLICATION_SETTING_VALUE_TEXT => {
@@ -896,11 +896,11 @@ impl<'a> Command<'a> {
             Self::ListPlayerApplicationSettingAttributes => put(out, &[]),
             Self::ListPlayerApplicationSettingValues { attribute } => put(out, &[*attribute]),
             Self::GetCurrentPlayerApplicationSettingValue { attributes } => {
-                encode_count_ids(attributes.as_bytes(), out)
+                encode_setting_ids(attributes, out)
             }
             Self::SetPlayerApplicationSettingValue { values } => put(out, values),
             Self::GetPlayerApplicationSettingAttributeText { attributes } => {
-                encode_count_ids(attributes.as_bytes(), out)
+                encode_setting_ids(attributes, out)
             }
             Self::GetPlayerApplicationSettingValueText { attribute, values } => {
                 if values.len() > usize::from(u8::MAX) {
@@ -971,22 +971,19 @@ fn put(out: &mut [u8], data: &[u8]) -> Result<usize, PduError> {
     Ok(writer.written())
 }
 
-fn count_and_ids(params: &[u8]) -> Result<AttributeIds<'_>, PduError> {
-    let count = *params.first().ok_or(PduError::Malformed)? as usize;
-    if params.len() != 1 + count * 4 {
-        return Err(PduError::Malformed);
+/// Parses a count and that many player application setting identifiers. They are
+/// one octet each, unlike the four-octet element attribute identifiers.
+fn setting_ids(params: &[u8]) -> Result<&[u8], PduError> {
+    match params.split_first() {
+        Some((count, ids)) if ids.len() == usize::from(*count) => Ok(ids),
+        _ => Err(PduError::Malformed),
     }
-    Ok(AttributeIds::new(&params[1..]))
 }
 
-fn encode_count_ids(ids: &[u8], out: &mut [u8]) -> Result<usize, PduError> {
-    if !ids.len().is_multiple_of(4) || ids.len() / 4 > usize::from(u8::MAX) {
-        return Err(PduError::InvalidParameter);
-    }
+fn encode_setting_ids(ids: &[u8], out: &mut [u8]) -> Result<usize, PduError> {
+    let count = u8::try_from(ids.len()).map_err(|_| PduError::InvalidParameter)?;
     let mut writer = Writer::new(out);
-    writer
-        .u8((ids.len() / 4) as u8)
-        .map_err(|_| PduError::BufferTooSmall)?;
+    writer.u8(count).map_err(|_| PduError::BufferTooSmall)?;
     writer.bytes(ids).map_err(|_| PduError::BufferTooSmall)?;
     Ok(writer.written())
 }
@@ -1268,6 +1265,73 @@ pub fn encode_play_status_response(
 /// Parses a `GetElementAttributes` response.
 pub fn parse_element_attributes(params: &[u8]) -> Result<ElementAttributes<'_>, PduError> {
     ElementAttributes::parse(params)
+}
+
+/// Octets before the value of an element attribute.
+pub(crate) const ELEMENT_ATTRIBUTE_HEADER_LEN: usize = 8;
+
+/// Cuts the longest values until all of them take at most `room` octets.
+pub(crate) fn cut_longest_values(attributes: &mut [ElementAttribute<'_>], room: usize) {
+    let total = attributes.iter().fold(0usize, |acc, attribute| {
+        acc.saturating_add(attribute.value.len())
+    });
+    if total <= room {
+        return;
+    }
+    let (mut low, mut high) = (0usize, room);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let used = attributes.iter().fold(0usize, |acc, attribute| {
+            acc.saturating_add(attribute.value.len().min(mid))
+        });
+        if used <= room {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    for attribute in attributes {
+        if attribute.value.len() > low {
+            attribute.value = &attribute.value[..whole_characters(&attribute.value[..low])];
+        }
+    }
+}
+
+/// Corrects an attribute list that ends early, in place: the last value it
+/// holds becomes shorter and the count matches. Returns the length to keep.
+pub(crate) fn cut_element_attributes(list: &mut [u8]) -> usize {
+    let Some(&announced) = list.first() else {
+        return 0;
+    };
+    let (mut end, mut count) = (1, 0);
+    while count < announced && list.len() >= end + ELEMENT_ATTRIBUTE_HEADER_LEN {
+        let value = end + ELEMENT_ATTRIBUTE_HEADER_LEN;
+        let charset = u16::from_be_bytes([list[value - 4], list[value - 3]]);
+        let length = usize::from(u16::from_be_bytes([list[value - 2], list[value - 1]]));
+        let kept = if length <= list.len() - value {
+            length
+        } else if charset == 0x006a {
+            whole_characters(&list[value..])
+        } else {
+            list.len() - value
+        };
+        list[value - 2..value].copy_from_slice(&(kept as u16).to_be_bytes());
+        count += 1;
+        end = value + kept;
+        if kept < length {
+            break;
+        }
+    }
+    list[0] = count;
+    end
+}
+
+/// Returns how much of `text` can stay without splitting its last character.
+fn whole_characters(text: &[u8]) -> usize {
+    match core::str::from_utf8(text) {
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        _ => text.len(),
+    }
 }
 
 /// Encodes a `GetElementAttributes` response.
@@ -1700,6 +1764,32 @@ mod tests {
             Command::parse(PDU_REGISTER_NOTIFICATION, &[0x01, 0, 0]),
             Err(PduError::Malformed)
         );
+    }
+
+    #[test]
+    fn player_setting_identifiers_are_one_octet() {
+        // Repeat, shuffle.
+        let params = [2, 2, 3];
+        for (pdu, command) in [
+            (
+                PDU_GET_CURRENT_PLAYER_APPLICATION_SETTING_VALUE,
+                Command::GetCurrentPlayerApplicationSettingValue {
+                    attributes: &[2, 3],
+                },
+            ),
+            (
+                PDU_GET_PLAYER_APPLICATION_SETTING_ATTRIBUTE_TEXT,
+                Command::GetPlayerApplicationSettingAttributeText {
+                    attributes: &[2, 3],
+                },
+            ),
+        ] {
+            let mut out = [0u8; 8];
+            let len = command.encode(&mut out).unwrap();
+            assert_eq!(out[..len], params);
+            assert_eq!(Command::parse(pdu, &params), Ok(command));
+            assert_eq!(Command::parse(pdu, &[2, 2]), Err(PduError::Malformed));
+        }
     }
 
     #[test]

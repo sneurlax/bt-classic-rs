@@ -6,8 +6,8 @@ mod support;
 
 use bt_classic_avrcp::{
     AvrcpConfig, AvrcpController, AvrcpCoverArt, AvrcpCoverArtConfig, AvrcpRole, AvrcpState,
-    AvrcpStatus, AvrcpTarget, CoverArtKind, ElementAttributes, ImageHandle, NotificationEvent,
-    PassthroughOperation, PlayStatus, TargetConfig, avrcp_target_record,
+    AvrcpStatus, AvrcpTarget, CoverArtKind, ElementAttributes, ImageHandle, MetadataConfig,
+    NotificationEvent, PassthroughOperation, PlayStatus, TargetConfig, avrcp_target_record,
     pdu::{
         MEDIA_ATTRIBUTE_ARTIST, MEDIA_ATTRIBUTE_DEFAULT_COVER_ART, MEDIA_ATTRIBUTE_TITLE,
         PDU_GET_TOTAL_NUMBER_OF_ITEMS, PDU_SET_BROWSED_PLAYER, SCOPE_MEDIA_PLAYER,
@@ -29,7 +29,15 @@ const BROWSING_PSM: u16 = 0x001b;
 const COVER_ART_PSM: u16 = 0x1001;
 const TARGET_FEATURES: u16 = 0x0171;
 const COVER_ART_HANDLE: &str = "1234567";
-const IMAGE_CHUNK: usize = 256;
+const COVER_ART_CHUNK: usize = 256;
+const METADATA: MetadataConfig = MetadataConfig {
+    title: b"Title",
+    artist: b"Artist",
+    album: b"Album",
+    genre: b"Rock",
+    track_number: 3,
+    total_tracks: 9,
+};
 const THUMBNAIL: &[u8] = b"\xff\xd8linked-thumbnail\xff\xd9";
 const PROPERTIES: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<image-properties version=\"1.0\">\n<handle>1234567</handle>\n<name>cover.jpg</name>\n<format>JPEG</format>\n<size>700</size>\n<width>300</width>\n<height>300</height>\n<bits-per-pixel>24</bits-per-pixel>\n<encoding>JPEG</encoding>\n</image-properties>";
 
@@ -49,11 +57,13 @@ struct Harness {
     controller_cover: AvrcpCoverArt,
     target_cover: AvrcpCoverArt,
     controller_seen: Vec<Seen>,
+    controller_error: Option<bt_classic_avrcp::Error>,
     target_seen: Vec<Seen>,
     pending_a: PendingL2cap,
     pending_b: PendingL2cap,
     target_image: Vec<u8>,
-    target_image_offset: usize,
+    /// How much of the requested cover-art object the target has sent.
+    target_offset: usize,
     cover_art_properties: Vec<u8>,
     cover_art_image: Vec<u8>,
     cover_art_thumbnail: Vec<u8>,
@@ -112,6 +122,15 @@ impl Harness {
         controller_params: L2capChannelParams,
         target_params: L2capChannelParams,
     ) -> Self {
+        Self::with_metadata(METADATA, srm, controller_params, target_params)
+    }
+
+    fn with_metadata(
+        metadata: MetadataConfig,
+        srm: bool,
+        controller_params: L2capChannelParams,
+        target_params: L2capChannelParams,
+    ) -> Self {
         let target_config = HostConfig {
             sdp: SdpConfig {
                 services: TARGET_DATABASE,
@@ -153,14 +172,7 @@ impl Harness {
         let mut target = AvrcpTarget::new(AvrcpConfig {
             control_params: target_params,
             target: TargetConfig {
-                metadata: bt_classic_avrcp::MetadataConfig {
-                    title: b"Title",
-                    artist: b"Artist",
-                    album: b"Album",
-                    genre: b"Rock",
-                    track_number: 3,
-                    total_tracks: 9,
-                },
+                metadata,
                 play_status: PlayStatus::Playing,
                 track_length_ms: 123_000,
                 track_position_ms: 4_000,
@@ -211,11 +223,12 @@ impl Harness {
             controller_cover,
             target_cover,
             controller_seen: Vec::new(),
+            controller_error: None,
             target_seen: Vec::new(),
             pending_a: PendingL2cap::default(),
             pending_b: PendingL2cap::default(),
             target_image,
-            target_image_offset: 0,
+            target_offset: 0,
             cover_art_properties: Vec::new(),
             cover_art_image: Vec::new(),
             cover_art_thumbnail: Vec::new(),
@@ -265,7 +278,9 @@ impl Harness {
         let now = self.pair.now;
         for event in drain_core(&mut self.pair.a) {
             if let Some(input) = shared_avrcp::input(&event) {
-                let _ = self.controller.handle_core_event(now, &input);
+                if let Err(error) = self.controller.handle_core_event(now, &input) {
+                    self.controller_error = Some(error);
+                }
                 let _ = self.controller_cover.handle_core_event(now, &input);
             }
         }
@@ -307,9 +322,7 @@ impl Harness {
                     srm,
                     ..
                 } => {
-                    if *kind == CoverArtKind::Image {
-                        self.target_image_offset = 0;
-                    }
+                    self.target_offset = 0;
                     self.answer_cover_art(*kind, *srm);
                 }
                 Seen::CoverArtContinue(kind) => self.answer_cover_art(*kind, false),
@@ -319,46 +332,29 @@ impl Harness {
         self.target_seen.extend(target_events);
     }
 
+    /// Sends the next chunk of `kind`, or all that remain with SRM.
     fn answer_cover_art(&mut self, kind: CoverArtKind, srm: bool) {
-        let now = self.pair.now;
-        match kind {
-            CoverArtKind::Properties => self
-                .target_cover
-                .respond_cover_art(now, kind, PROPERTIES.len() as u32, PROPERTIES, true)
-                .unwrap(),
-            CoverArtKind::Thumbnail => self
-                .target_cover
-                .respond_cover_art(now, kind, THUMBNAIL.len() as u32, THUMBNAIL, true)
-                .unwrap(),
-            CoverArtKind::Image => {
-                if srm {
-                    while self.target_image_offset < self.target_image.len() {
-                        self.send_image_chunk();
-                    }
-                } else {
-                    self.send_image_chunk();
-                }
+        let object = match kind {
+            CoverArtKind::Properties => PROPERTIES,
+            CoverArtKind::Image => &self.target_image,
+            CoverArtKind::Thumbnail => THUMBNAIL,
+        };
+        loop {
+            let end = object.len().min(self.target_offset + COVER_ART_CHUNK);
+            self.target_cover
+                .respond_cover_art(
+                    self.pair.now,
+                    kind,
+                    object.len() as u32,
+                    &object[self.target_offset..end],
+                    end == object.len(),
+                )
+                .unwrap();
+            self.target_offset = end;
+            if !srm || end == object.len() {
+                break;
             }
         }
-    }
-
-    fn send_image_chunk(&mut self) {
-        let now = self.pair.now;
-        let remaining = self.target_image.len() - self.target_image_offset;
-        let length = remaining.min(IMAGE_CHUNK);
-        let end = length == remaining;
-        let chunk: Vec<u8> =
-            self.target_image[self.target_image_offset..self.target_image_offset + length].to_vec();
-        self.target_image_offset += length;
-        self.target_cover
-            .respond_cover_art(
-                now,
-                CoverArtKind::Image,
-                self.target_image.len() as u32,
-                &chunk,
-                end,
-            )
-            .unwrap();
     }
 
     fn control_cid(&self) -> ChannelId {
@@ -590,6 +586,55 @@ fn control_commands_round_trip() {
             .iter()
             .any(|event| matches!(event, Seen::SubunitInfo { page: 0 }))
     );
+}
+
+/// The attributes share one AV/C frame. A title that fills it alone must not cost
+/// the controller the whole answer.
+#[test]
+fn a_long_title_is_shortened_and_the_rest_arrives() {
+    static TITLE: [u8; 600] = [b'a'; 600];
+    let basic = L2capChannelParams::basic(DEFAULT_MTU);
+    let metadata = MetadataConfig {
+        title: &TITLE,
+        ..METADATA
+    };
+    let mut harness = Harness::with_metadata(metadata, true, basic, basic);
+    harness
+        .controller
+        .get_element_attributes(harness.pair.now, 0, &[])
+        .unwrap();
+    harness.drive(64);
+
+    let metadata = harness
+        .controller_seen
+        .iter()
+        .find_map(|event| match event {
+            Seen::Metadata(data) => Some(data),
+            _ => None,
+        })
+        .expect("metadata event");
+    let attributes: Vec<_> = ElementAttributes::parse(metadata).unwrap().collect();
+    let value = |id| {
+        let attribute = attributes.iter().find(|attribute| attribute.id == id);
+        attribute.expect("requested attribute").value
+    };
+    assert!((300..600).contains(&value(MEDIA_ATTRIBUTE_TITLE).len()));
+    assert_eq!(value(MEDIA_ATTRIBUTE_ARTIST), b"Artist");
+}
+
+#[test]
+fn player_application_settings_query_round_trips() {
+    let mut harness = Harness::new();
+    let now = harness.pair.now;
+    harness
+        .controller
+        .get_current_player_application_settings(now, &[1, 2])
+        .unwrap();
+    harness.drive(64);
+    assert_eq!(harness.controller_error, None);
+    assert_eq!(harness.controller.next_deadline(), None);
+    assert_eq!(harness.controller.protocol_errors(), 0);
+    assert_eq!(harness.target.protocol_errors(), 0);
 }
 
 #[test]
@@ -1165,17 +1210,25 @@ fn cover_art_falls_back_to_get_continuation_without_srm() {
     let handle = ImageHandle::new(COVER_ART_HANDLE).unwrap();
     harness
         .controller_cover
+        .get_cover_art_properties(now, handle)
+        .unwrap();
+    harness.drive(512);
+    harness
+        .controller_cover
         .get_cover_art_image(now, handle, None)
         .unwrap();
     harness.drive(2048);
 
+    assert_eq!(harness.cover_art_properties, PROPERTIES);
     assert_eq!(harness.cover_art_image, harness.target_image);
-    assert!(
-        harness
-            .target_seen
-            .iter()
-            .any(|event| matches!(event, Seen::CoverArtContinue(CoverArtKind::Image)))
-    );
+    for kind in [CoverArtKind::Properties, CoverArtKind::Image] {
+        assert!(
+            harness
+                .target_seen
+                .iter()
+                .any(|event| matches!(event, Seen::CoverArtContinue(seen) if *seen == kind))
+        );
+    }
 }
 
 #[test]
@@ -1194,4 +1247,24 @@ fn cover_art_facade_checks_its_role() {
         controller.respond_cover_art(now, CoverArtKind::Properties, 0, &[], true),
         Err(bt_classic_avrcp::Error::UnexpectedState)
     );
+}
+
+/// A controller may register for an event again before it changed. The target
+/// answers only the last registration.
+#[test]
+fn registering_twice_does_not_use_up_the_transaction_labels() {
+    let mut harness = Harness::new();
+    let now = harness.pair.now;
+    for round in 0..40 {
+        for _ in 0..2 {
+            harness
+                .controller
+                .register_notification(now, NotificationEvent::TrackChanged, 0)
+                .unwrap();
+            harness.drive(4);
+        }
+        harness.target.notify_track_changed(now, round + 1).unwrap();
+        harness.drive(4);
+    }
+    harness.controller.get_play_status(now).unwrap();
 }

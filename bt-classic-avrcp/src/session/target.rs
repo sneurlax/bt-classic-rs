@@ -46,7 +46,15 @@ impl<
                 self.control
                     .enqueue(transaction, MessageType::Response, &encoded[..len])
             }
-            AvcMessage::VendorDependent { pdu, params, .. } => {
+            AvcMessage::VendorDependent {
+                pdu,
+                packet_type,
+                params,
+                ..
+            } => {
+                if packet_type != PacketType::Single {
+                    return self.respond_rejected(transaction, pdu, AvrcpStatus::InvalidCommand);
+                }
                 self.handle_target_vendor(transaction, pdu, params)
             }
             AvcMessage::Unknown { .. } => {
@@ -233,8 +241,15 @@ impl<
             count += 1;
         }
 
+        let frame_limit = CONTROL_MESSAGE.min(avc::MAX_FRAME_LEN);
+        let max_count = frame_limit.saturating_sub(avc::VENDOR_HEADER_LEN + 1)
+            / pdu::ELEMENT_ATTRIBUTE_HEADER_LEN;
+        let attributes = &mut attributes[..count.min(max_count)];
+        let overhead =
+            avc::VENDOR_HEADER_LEN + 1 + pdu::ELEMENT_ATTRIBUTE_HEADER_LEN * attributes.len();
+        pdu::cut_longest_values(attributes, frame_limit.saturating_sub(overhead));
         let mut response = [0u8; CONTROL_MESSAGE];
-        let len = pdu::encode_element_attributes_response(&attributes[..count], &mut response)?;
+        let len = pdu::encode_element_attributes_response(attributes, &mut response)?;
         self.respond_implemented(transaction, PDU_GET_ELEMENT_ATTRIBUTES, &response[..len])
     }
 
@@ -292,25 +307,14 @@ impl<
                 AvrcpStatus::InvalidParameter,
             );
         }
-        if !self.registrations.iter().any(|r| r.is_some()) {
-            // keep the array usable even after a previous controller reset
-        }
-        let mut stored = false;
-        for slot in &mut self.registrations {
-            if slot.is_none() {
-                *slot = Some(Registration { event, transaction });
-                stored = true;
-                break;
-            }
-            if let Some(registration) = slot
-                && registration.event == event
-                && registration.transaction == transaction
-            {
-                stored = true;
-                break;
-            }
-        }
-        if !stored {
+        // One registration per event: a controller that registers again gets its
+        // answer under the new label.
+        let slot = self
+            .registrations
+            .iter()
+            .position(|slot| slot.is_some_and(|registration| registration.event == event))
+            .or_else(|| self.registrations.iter().position(Option::is_none));
+        let Some(slot) = slot else {
             warn!(
                 "avrcp",
                 "notification registration rejected",
@@ -322,7 +326,8 @@ impl<
                 PDU_REGISTER_NOTIFICATION,
                 AvrcpStatus::InternalError,
             );
-        }
+        };
+        self.registrations[slot] = Some(Registration { event, transaction });
         debug!(
             "avrcp",
             "notification registered",

@@ -119,9 +119,14 @@ For an AVRCP Target (TG):
   before the identifier; continue and end packets carry neither. Do not model
   the packet type as a separate octet.
 - **AVRCP control frames:** a vendor-dependent PDU is
-  `ctype, subunit address, 0x00, company 0x001958, PDU ID, reserved, parameter
+  `ctype, subunit address, 0x00, company 0x001958, PDU ID, packet type, parameter
   length, parameters`. Passthrough uses opcode `0x7C` and a two-octet operand
   list. The AV/C payload is inside AVCTP; do not prepend another AVCTP header.
+- **AVRCP fragments:** the packet type in a vendor-dependent PDU (single, start,
+  continue, end) is separate from the AVCTP one. An AV/C frame ends at 512
+  octets, so BlueZ and Android split longer element attributes. Metadata events
+  borrow one frame, so the controller reports what the first fragment holds and
+  sends AbortContinuingResponse; the target cuts long text to one frame.
 - **AV/C header:** ctype is the low nibble of the first octet; the high nibble
   is reserved zero. A panel command uses subunit address `0x48` (PANEL, ID 0),
   not `0x4F` (ID 7 is the broadcast/ignore address). In a passthrough operand,
@@ -154,6 +159,12 @@ For an AVRCP Target (TG):
   `browsing_params` to `L2capChannelParams::enhanced_retransmission` and secure
   the ACL link before starting AVRCP when interoperating with BTstack. Keep the
   PSM policy's accepted modes in sync for an inbound browsing channel.
+- **AVRCP receive MTU:** peers fill the MTU they are offered, Android with whole
+  folder pages. The facades therefore offer no more than `CONTROL_MESSAGE` or
+  `BROWSING_MESSAGE` plus the AVCTP header, whatever `control_params` and
+  `browsing_params` ask for. For larger pages raise the buffer, not the MTU. The
+  browsing MTU does not go below the 335 octets that AVRCP requires, although the
+  256-octet buffer of `SmallBufferProfile` holds less.
 - **AVRCP notifications:** a registered notification keeps the original
   transaction label. The target sends the initial value with ctype `INTERIM`
   and later changes with `CHANGED_STABLE` on the same label. Do not allocate a

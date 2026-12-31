@@ -27,9 +27,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 let action = self.control.pop_front()?;
                 Some(match action {
                     ControlAction::Setup { handle, params } => {
+                        self.sco_cmd_sent = true;
                         HfpAction::SetupSco { handle, params }
                     }
                     ControlAction::Accept { handle, params } => {
+                        self.sco_cmd_sent = true;
                         HfpAction::AcceptSco { handle, params }
                     }
                     ControlAction::Reject { handle, reason } => {

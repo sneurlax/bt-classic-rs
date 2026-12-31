@@ -3,9 +3,9 @@
 
 use bt_classic_core::{
     ActionSource, DefaultHost, EncryptionEnabled, Event, HostConfig, OwnerId, PendingActions,
-    Profile, SdpConfig, ServiceSet, drive,
+    Profile, ScoLinkType, SdpConfig, ServiceSet, drive,
 };
-use bt_core::{BdAddr, ConnHandle, Duration, Instant, Role, Status};
+use bt_core::{BdAddr, ClassOfDevice, ConnHandle, Duration, Instant, Role, Status, hci::codes::op};
 
 use super::{
     fake_controller::FakeController,
@@ -18,6 +18,8 @@ pub const LOCAL: BdAddr = BdAddr::new([9; 6]);
 pub const PEERS: [BdAddr; 2] = [BdAddr::new([1; 6]), BdAddr::new([2; 6])];
 
 const CONNECTION_REQUEST: u8 = 0x02;
+/// The handle that the local controller gives to a voice link.
+const VOICE: u16 = 0x101;
 
 /// The handle that both ends use for the link to a peer.
 pub fn handle(peer: usize) -> ConnHandle {
@@ -40,6 +42,7 @@ impl<F: Profile + ActionSource> Node<F> {
                 services,
                 ..SdpConfig::default()
             },
+            accept_incoming_sco: true,
             ..HostConfig::default()
         };
         let mut host = Box::new(initialized_with(&controller, config, Instant::ZERO));
@@ -133,6 +136,77 @@ impl<F: Profile + ActionSource, P: Profile + ActionSource> Net<F, P> {
         self.local.secure(self.now, handle(peer));
         self.peers[peer].secure(self.now, handle(peer));
         self.settle();
+    }
+
+    /// The peer asks for a voice link. Returns whether the local device accepts.
+    pub fn request_audio(&mut self, peer: usize) -> bool {
+        let (now, local) = (self.now, &mut self.local);
+        local.controller.connection_request(
+            &mut local.host,
+            now,
+            PEERS[peer],
+            ClassOfDevice::UNSPECIFIED,
+            ScoLinkType::Esco.to_hci(),
+        );
+        local.service(now);
+        self.sent(op::ENHANCED_ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST)
+    }
+
+    /// Delivers a peer's incoming voice link request to the local host and
+    /// facade without polling the facade's actions yet.
+    pub fn deliver_audio_request(&mut self, peer: usize) {
+        let (now, local) = (self.now, &mut self.local);
+        local.controller.connection_request(
+            &mut local.host,
+            now,
+            PEERS[peer],
+            ClassOfDevice::UNSPECIFIED,
+            ScoLinkType::Esco.to_hci(),
+        );
+        while let Some(event) = local.host.poll_event() {
+            let _ = local.facade.handle_core_event(now, &event);
+        }
+    }
+
+    /// The local controller reports the result of the voice link with `peer`.
+    pub fn complete_audio(&mut self, peer: usize, status: Status) {
+        let (now, local) = (self.now, &mut self.local);
+        local.controller.synchronous_connection_complete(
+            &mut local.host,
+            now,
+            status,
+            ConnHandle::new(VOICE).unwrap(),
+            PEERS[peer],
+            ScoLinkType::Esco.to_hci(),
+            0x0c,
+            0x04,
+            60,
+            60,
+            0x02,
+        );
+        local.service(now);
+    }
+
+    /// Returns whether the local host has closed the voice link.
+    pub fn ends_audio(&mut self) -> bool {
+        self.sent(op::DISCONNECT)
+    }
+
+    /// Returns whether the local host has rejected an incoming voice request.
+    pub fn rejects_audio(&mut self) -> bool {
+        self.sent(op::REJECT_SYNCHRONOUS_CONNECTION_REQUEST)
+    }
+
+    /// Accepts the waiting commands. Returns whether this one is among them.
+    fn sent(&mut self, opcode: u16) -> bool {
+        let Node {
+            host, controller, ..
+        } = &mut self.local;
+        let commands = controller.poll_commands(host);
+        for command in &commands {
+            controller.command_status(host, self.now, command.opcode, Status::SUCCESS);
+        }
+        commands.iter().any(|command| command.opcode == opcode)
     }
 
     /// Runs one service pass on every host and delivers the packets.

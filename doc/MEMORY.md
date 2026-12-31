@@ -49,32 +49,32 @@ Per-unit costs:
 
 | Type | Bytes | Dominant cost |
 |---|---:|---|
-| `A2dpSource` | 7,008 | SBC encoder 2,432 + AVDTP 2,824 + media buffer; PCM ring is caller-provided |
-| `A2dpSink` | 5,552 | SBC decoder 1,632 + AVDTP 2,824; PCM ring is caller-provided |
-| `RfcommSession` | 14,944 | 8 × 1,024-B DLC TX + 1,024 RX backlog + 2,453 action scratch |
-| `Spp` | 11,152 | RFCOMM 2 × 1,024-B DLC TX + 1,024 RX backlog + event queue |
-| `HfpHandsFree` / `HfpAudioGateway` | 12,336 | RFCOMM + SBC 4,064 + AT TX 512; PCM rings are caller-provided |
-| `HspHeadset` / `HspAudioGateway` | 6,512 | RFCOMM + AT TX 128; PCM rings are caller-provided |
+| `A2dpSource` | 17,392 | SBC encoder 2,432 + AVDTP 2,824 + media buffer; PCM ring is caller-provided |
+| `A2dpSink` | 21,616 | SBC decoder 1,632 + AVDTP 2,824; PCM ring is caller-provided |
+| `RfcommSession` | 15,168 | 8 × 1,024-B DLC TX + 1,024 RX backlog + 2,453 action scratch |
+| `Spp` | 11,472 | RFCOMM 2 × 1,024-B DLC TX + 1,024 RX backlog + event queue |
+| `HfpHandsFree` / `HfpAudioGateway` | 22,632 | RFCOMM + SBC 4,064 + AT TX 512; PCM rings are caller-provided |
+| `HspHeadset` / `HspAudioGateway` | 16,800 | RFCOMM + AT TX 128; PCM rings are caller-provided |
 | `HfpCore` / `HspCore` | engine only | The composed stack holds one core per configured profile plus one shared `RfcommSession`; PCM pairs are caller-provided |
-| `AvrcpController` / `AvrcpTarget` | 9,072 | metadata 2 × 512 + two AVCTP channels; no cover-art state |
-| `AvrcpTarget` with `SmallBufferProfile` | 5,072 | 256-B messages, 336-B packets, 256-B metadata |
+| `AvrcpController` / `AvrcpTarget` | 9,416 | metadata 2 × 512 + two AVCTP channels; no cover-art state |
+| `AvrcpTarget` with `SmallBufferProfile` | 5,416 | 256-B messages, 336-B packets, 256-B metadata |
 | `AvrcpCoverArt` | 7,904 | 8 × 512-B event bodies + 4 × 512-B out packets |
 | `AvrcpCoverArt` with `SmallCoverArtProfile` | 2,624 | 4 × 256-B event bodies + 2 × 256-B out packets |
 | `ObexSession` | 7,552 | 8 × 512-B event bodies + 4 × 512-B out packets |
 | `ObexL2capTransport` | 304 | L2CAP policy/lifecycle only; no session |
 | `ObexRfcommTransport` | 656 | Reassembly buffer and RFCOMM policy only; no session |
 | `DualBearer` | 968 | Two transports plus active-bearer state; no session |
-| `BipClient` | 6,944 | `ObexSession` + `SdpProbe` |
+| `BipClient` | 8,328 | `ObexSession` + `SdpProbe` |
 | `BipServer` | 6,832 | `ObexSession` |
-| `PbapClient` | 8,784 | One `ObexSession` + two transports + `SdpProbe` |
+| `PbapClient` | 9,104 | One `ObexSession` + two transports + `SdpProbe` |
 | `PbapServer` (dual) | 8,528 | One `ObexSession` + `DualBearer` + profile state |
 | `PbapL2capServer` | 7,864 | One `ObexSession` + L2CAP transport |
 | `PbapRfcommServer` | 8,216 | One `ObexSession` + RFCOMM transport |
-| `MapClient` | 8,784 | One `ObexSession` + two transports + `SdpProbe` |
+| `MapClient` | 9,112 | One `ObexSession` + two transports + `SdpProbe` |
 | `MapServer` (dual) | 8,528 | One `ObexSession` + `DualBearer` + profile state |
 | `MapL2capServer` | 7,864 | One `ObexSession` + L2CAP transport |
 | `MapRfcommServer` | 8,216 | One `ObexSession` + RFCOMM transport |
-| `MapNotificationClient` | 8,648 | One `ObexSession` + two transports + `SdpProbe` |
+| `MapNotificationClient` | 8,976 | One `ObexSession` + two transports + `SdpProbe` |
 | `MapNotificationServer` (dual) | 8,528 | One `ObexSession` + `DualBearer` + profile state |
 | `MapNotificationL2capServer` | 7,864 | One `ObexSession` + L2CAP transport |
 | `MapNotificationRfcommServer` | 8,216 | One `ObexSession` + RFCOMM transport |
@@ -142,7 +142,7 @@ are the lengths of the slices passed to the facade:
 | Variant | Bytes |
 |---|---:|
 | `Host<1, 4, 256, 256, 8, 64>` | 16,080 (vs 37,320) |
-| `HfpHandsFree<60, 8>` | 12,016 (vs 12,336) |
+| `HfpHandsFree<60, 8>` | 22,312 (vs 22,632) |
 | `HidHost<2, 128, 128, 8, 8, 2>` | 2,720 (vs 5,976) |
 | `ObexSession<256, 256, 8, 2>` | 2,648 (vs 7,552) |
 

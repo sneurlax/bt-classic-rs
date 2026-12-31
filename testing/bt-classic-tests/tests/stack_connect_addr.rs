@@ -4,11 +4,11 @@
 mod support;
 
 use bt_classic_core::{
-    ActionSource, EncryptionEnabled, Event, L2capAction, ListeningProfile, SecurityRequirements,
-    ServiceRecord, ServiceSet, sdp_services_from_records,
+    ActionSource, EncryptionEnabled, Event, L2capAction, ListeningProfile, ScoLinkType,
+    SecurityRequirements, ServiceRecord, ServiceSet, sdp_services_from_records,
 };
 use bt_classic_hfp::{
-    DefaultHfpAudioGateway, DefaultHfpHandsFree, HfpConfig, HfpEvent, HfpFacade,
+    DefaultHfpAudioGateway, DefaultHfpHandsFree, HfpConfig, HfpEvent, HfpFacade, PhoneNumber,
     hfp_audio_gateway_record, hfp_hands_free_record,
 };
 use bt_classic_hsp::{
@@ -173,6 +173,43 @@ client!(
         };
         DefaultHspHeadset::new(config, pcm_u8()).unwrap()
     }
+);
+
+/// A client that also has a voice link.
+trait Voice: Client {
+    fn has_audio(&self) -> bool;
+    /// The handles of the reported `AudioDisconnected` events.
+    fn ended_audio(&mut self) -> Vec<ConnHandle>;
+}
+
+macro_rules! voice {
+    ($($facade:ty => $event:ident),*) => {
+        $(impl Voice for $facade {
+            fn has_audio(&self) -> bool {
+                self.is_audio_active()
+            }
+
+            fn ended_audio(&mut self) -> Vec<ConnHandle> {
+                let mut handles = Vec::new();
+                for _ in 0..LOOP_BOUND {
+                    let Some(event) = self.poll_event() else {
+                        break;
+                    };
+                    if let $event::AudioDisconnected { handle } = event {
+                        handles.push(handle);
+                    }
+                }
+                handles
+            }
+        })*
+    };
+}
+
+voice!(
+    DefaultHfpAudioGateway<'static> => HfpEvent,
+    DefaultHfpHandsFree<'static> => HfpEvent,
+    DefaultHspAudioGateway<'static> => HspEvent,
+    DefaultHspHeadset<'static> => HspEvent
 );
 
 /// Runs a generic check for each pair of a facade and the facade of its peer.
@@ -454,6 +491,272 @@ fn a_closed_serial_port_can_change_the_device() {
         assert!(connect(&mut net, NAMED), "peer closes: {peer_closes}");
         net.settle();
         assert!(is_up_with(&net, NAMED), "peer closes: {peer_closes}");
+    }
+}
+
+/// The voice link of the other device came up while the request was waiting.
+fn reports_the_end_of_the_audio<F: Voice, P: Client>() {
+    let mut facade = F::create(None);
+    let connected = |peer: usize| Event::Connected {
+        handle: handle(peer),
+        addr: PEERS[peer],
+        role: Role::Central,
+        encryption: EncryptionEnabled::Off,
+    };
+    let audio = Event::ScoConnected {
+        handle: ConnHandle::new(9).unwrap(),
+        acl_handle: handle(OTHER),
+        addr: PEERS[OTHER],
+        link_type: ScoLinkType::Esco,
+    };
+    let now = Instant::ZERO;
+    assert!(facade.handle_core_event(now, &connected(OTHER)).is_ok());
+    assert!(facade.start(now, PEERS[NAMED]));
+    assert!(facade.handle_core_event(now, &audio).is_ok());
+    assert!(facade.has_audio(), "{}", F::NAME);
+
+    assert!(facade.handle_core_event(now, &connected(NAMED)).is_ok());
+    assert!(!facade.has_audio(), "{}: still has audio", F::NAME);
+    assert_eq!(facade.ended_audio(), [handle(OTHER)], "{}", F::NAME);
+}
+
+#[test]
+fn a_client_that_moves_reports_the_end_of_the_audio() {
+    for_each_voice_client!(reports_the_end_of_the_audio);
+}
+
+/// The voice link of the other device is up when the named device comes, or it
+/// fails after that.
+fn gives_the_audio_to_the_named_device<F: Voice, P: Client>(up: bool) {
+    let mut net = net::<F, P>(None);
+    listen(&mut net);
+    net.link_up(OTHER);
+    assert!(connect(&mut net, NAMED));
+    assert!(net.request_audio(OTHER), "{}", F::NAME);
+    if up {
+        net.complete_audio(OTHER, Status::SUCCESS);
+    }
+
+    net.link_up(NAMED);
+    assert!(is_up_with(&net, NAMED), "{}", F::NAME);
+    assert_eq!(net.ends_audio(), up, "{}: closes the voice link", F::NAME);
+    if !up {
+        net.complete_audio(OTHER, Status::CONNECTION_TIMEOUT);
+    }
+    assert!(net.request_audio(NAMED), "{}: refused the audio", F::NAME);
+}
+
+#[test]
+fn the_named_device_can_have_audio_after_another_one() {
+    for_each_voice_client!(gives_the_audio_to_the_named_device, true);
+}
+
+#[test]
+fn the_named_device_can_have_audio_after_a_failed_request() {
+    for_each_voice_client!(gives_the_audio_to_the_named_device, false);
+}
+
+/// An in-flight SCO accept on the old device completes after the profile has
+/// moved to the named device: the late voice link is disconnected instead of
+/// leaking, and the named device can still open audio.
+fn closes_late_audio_from_old_device<F: Voice, P: Client>() {
+    let mut net = net::<F, P>(None);
+    listen(&mut net);
+    net.link_up(OTHER);
+    assert!(connect(&mut net, NAMED));
+    assert!(net.request_audio(OTHER), "{}", F::NAME);
+
+    net.link_up(NAMED);
+    assert!(is_up_with(&net, NAMED), "{}", F::NAME);
+    assert!(!net.ends_audio(), "{}", F::NAME);
+
+    net.complete_audio(OTHER, Status::SUCCESS);
+    assert!(
+        net.ends_audio(),
+        "{}: late SCO link from old device was not closed",
+        F::NAME
+    );
+    assert!(!net.local.facade.has_audio(), "{}", F::NAME);
+    assert!(net.request_audio(NAMED), "{}: refused the audio", F::NAME);
+}
+
+#[test]
+fn the_named_device_can_have_audio_after_a_late_connected_request() {
+    for_each_voice_client!(closes_late_audio_from_old_device);
+}
+
+/// An unpolled SCO accept queued for the old device is converted to a reject on
+/// move (instead of accepting the old handle) and does not poison returning to
+/// that device later.
+fn rejects_unpolled_audio_accept_on_move<F: Voice, P: Client>() {
+    let mut net = net::<F, P>(None);
+    listen(&mut net);
+    net.link_up(OTHER);
+    assert!(connect(&mut net, NAMED));
+    // Deliver a real SCO request for OTHER to host and facade without polling
+    // actions yet.
+    net.deliver_audio_request(OTHER);
+    // Move to NAMED before polling: the queued AcceptSco for OTHER must turn
+    // into RejectSco (no AcceptSco sent and no abandoned_sco recorded).
+    let connected_named = Event::Connected {
+        handle: handle(NAMED),
+        addr: PEERS[NAMED],
+        role: Role::Central,
+        encryption: EncryptionEnabled::Off,
+    };
+    assert!(
+        net.local
+            .facade
+            .handle_core_event(net.now, &connected_named)
+            .is_ok()
+    );
+    net.step();
+    assert!(
+        net.rejects_audio(),
+        "{}: unpolled incoming SCO was not rejected on move",
+        F::NAME
+    );
+    assert!(
+        !net.local.facade.has_audio(),
+        "{}: unexpectedly active audio",
+        F::NAME
+    );
+    // Move back to OTHER: because no HCI setup/accept was ever sent, a new
+    // legitimate SCO on OTHER is NOT disconnected as an abandoned link.
+    net.complete_audio(OTHER, Status::REJECTED_DUE_TO_LIMITED_RESOURCES);
+    change_to(&mut net, OTHER);
+    net.settle();
+    assert!(
+        is_up_with(&net, OTHER),
+        "{}: did not return to OTHER",
+        F::NAME
+    );
+    let voice_event = Event::ScoConnected {
+        handle: ConnHandle::new(0x102).unwrap(),
+        acl_handle: handle(OTHER),
+        addr: PEERS[OTHER],
+        link_type: ScoLinkType::Esco,
+    };
+    assert!(
+        net.local
+            .facade
+            .handle_core_event(net.now, &voice_event)
+            .is_ok()
+    );
+    net.step();
+    assert!(
+        net.local.facade.has_audio(),
+        "{}: legitimate SCO on return was dropped",
+        F::NAME
+    );
+    assert!(
+        !net.ends_audio(),
+        "{}: unexpected disconnect on return",
+        F::NAME
+    );
+}
+
+#[test]
+fn unpolled_audio_accept_is_dropped_on_move() {
+    for_each_voice_client!(rejects_unpolled_audio_accept_on_move);
+}
+
+/// Switching devices via `disconnect()` + `connect(NAMED)` while a SCO accept
+/// is already in flight on `OTHER` still records the abandoned SCO and closes
+/// the late `ScoConnected` event.
+fn disconnect_then_connect_closes_late_audio<F: Voice, P: Client>() {
+    let mut net = net::<F, P>(None);
+    listen(&mut net);
+    net.link_up(OTHER);
+    net.link_up(NAMED);
+    assert!(net.request_audio(OTHER), "{}", F::NAME);
+
+    // Standard peer-switch sequence: disconnect first, then connect to NAMED.
+    change_to(&mut net, NAMED);
+    net.settle();
+    assert!(is_up_with(&net, NAMED), "{}", F::NAME);
+    assert!(!net.ends_audio(), "{}", F::NAME);
+
+    net.complete_audio(OTHER, Status::SUCCESS);
+    assert!(
+        net.ends_audio(),
+        "{}: late SCO after disconnect()+connect() was not closed",
+        F::NAME
+    );
+    assert!(!net.local.facade.has_audio(), "{}", F::NAME);
+    assert!(
+        net.request_audio(NAMED),
+        "{}: refused audio on NAMED",
+        F::NAME
+    );
+}
+
+#[test]
+fn disconnect_then_connect_closes_late_audio_from_old_device() {
+    for_each_voice_client!(disconnect_then_connect_closes_late_audio);
+}
+
+/// Moving across two peers with in-flight SCO requests retains both abandoned
+/// entries, and peer volume gains reset on a move.
+#[test]
+fn overlapping_abandoned_sco_and_peer_gains_reset_on_move() {
+    let mut net = net::<DefaultHfpHandsFree, DefaultHfpAudioGateway>(None);
+    net.link_up(OTHER);
+    net.link_up(NAMED);
+    change_to(&mut net, OTHER);
+    net.settle();
+    let now = net.now;
+    net.peers[OTHER].facade.set_speaker_gain(now, 3).unwrap();
+    net.peers[OTHER].facade.set_microphone_gain(now, 4).unwrap();
+    net.settle();
+    assert_eq!(net.local.facade.peer_gains(), (3, 4));
+
+    // In-flight SCO on OTHER, then move to NAMED with in-flight SCO on NAMED,
+    // then disconnect back to idle: both late ScoConnected events must close.
+    assert!(net.request_audio(OTHER));
+    change_to(&mut net, NAMED);
+    net.settle();
+    assert_eq!(
+        net.local.facade.peer_gains(),
+        (
+            HfpConfig::hands_free().speaker_gain,
+            HfpConfig::hands_free().microphone_gain
+        )
+    );
+    assert!(net.request_audio(NAMED));
+    net.local.facade.stop(net.now);
+    net.step();
+
+    net.complete_audio(OTHER, Status::SUCCESS);
+    assert!(net.ends_audio(), "first abandoned SCO was not closed");
+    net.complete_audio(NAMED, Status::SUCCESS);
+    assert!(net.ends_audio(), "second abandoned SCO was not closed");
+}
+
+/// A hands-free unit asks every gateway for the number of a caller.
+#[test]
+fn the_next_gateway_reports_the_number_of_a_caller() {
+    let mut net = net::<DefaultHfpHandsFree, DefaultHfpAudioGateway>(None);
+    net.link_up(OTHER);
+    net.link_up(NAMED);
+    for peer in [OTHER, NAMED] {
+        change_to(&mut net, peer);
+        net.settle();
+        let now = net.now;
+        let number = PhoneNumber::from_bytes(b"5551234").unwrap();
+        let gateway = &mut net.peers[peer].facade;
+        gateway.incoming_call(now, Some(number)).unwrap();
+        net.settle();
+        let mut reported = false;
+        for _ in 0..LOOP_BOUND {
+            let Some(event) = net.local.facade.poll_event() else {
+                break;
+            };
+            if matches!(event, HfpEvent::Clip { .. }) {
+                reported = true;
+            }
+        }
+        assert!(reported, "gateway {peer}");
     }
 }
 

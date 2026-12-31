@@ -158,11 +158,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.encoder.reset();
         self.decoder.reset();
 
-        let audio = self.sco_handle.take();
-        if let Some(sco) = audio {
-            let _ = self.push_control(ControlAction::Disconnect { handle: sco });
-            self.emit(HfpEvent::AudioDisconnected { handle });
-        }
+        self.abandon_audio();
 
         if self.session_active || refused {
             info!(

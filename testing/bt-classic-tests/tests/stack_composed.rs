@@ -63,6 +63,7 @@ struct FakeStack {
     rejects: usize,
     disconnects: usize,
     sco_accepts: usize,
+    sco_disconnects: Vec<ConnHandle>,
     sdp_connect_owners: Vec<OwnerId>,
     sdp_disconnect_owners: Vec<OwnerId>,
     sdp_search_owners: Vec<OwnerId>,
@@ -84,6 +85,7 @@ impl FakeStack {
             rejects: 0,
             disconnects: 0,
             sco_accepts: 0,
+            sco_disconnects: Vec::new(),
             sdp_connect_owners: Vec::new(),
             sdp_disconnect_owners: Vec::new(),
             sdp_search_owners: Vec::new(),
@@ -263,7 +265,8 @@ impl HostOps for FakeStack {
         Ok(())
     }
 
-    fn disconnect_sco(&mut self, _handle: ConnHandle) -> Result<(), Error> {
+    fn disconnect_sco(&mut self, handle: ConnHandle) -> Result<(), Error> {
+        self.sco_disconnects.push(handle);
         Ok(())
     }
 }
@@ -2134,4 +2137,124 @@ fn obex_rfcomm_listener_blocks_move_and_tolerates_stale_listen() {
             .connect_channel(now, SECOND, channel(6)),
         Ok(())
     );
+}
+
+#[test]
+fn composed_stack_routes_late_sco_for_abandoned_hfp_link_when_active_audio_is_none() {
+    let now = bt_core::Instant::ZERO;
+    let mut fixture = two_link_fixture(true, None);
+    // Open an inbound RFCOMM multiplexer and HFP DLC on FIRST so active_audio
+    // becomes Some(Slot::Hfp).
+    fixture.fake.channel_owner = Some(RFCOMM_OWNER);
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capChannelOpened {
+                    handle: handle(),
+                    cid: cid(),
+                    psm: bt_classic_rfcomm::PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Inbound,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    let sabm0 = control_frame(0, true, frame::control(frame::FrameType::Sabm, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(l2cap_data(&sabm0), Some(RFCOMM_OWNER)),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    open_dlc(&mut fixture, (HFP_CHANNEL << 1) | 1);
+
+    // Peer requests SCO on FIRST; service() polls AcceptSco (setting sco_cmd_sent).
+    let sco_req = bt_classic_core::Event::ScoConnectionRequest {
+        addr: FIRST,
+        link_type: bt_classic_core::ScoLinkType::Esco,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(sco_req.clone(), None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.sco_accepts, 1);
+
+    // Close HFP's DLC on FIRST: active_audio becomes None and HFP records FIRST
+    // in abandoned_sco.
+    close_dlc(&mut fixture, (HFP_CHANNEL << 1) | 1);
+
+    // Late ScoConnected arrives for FIRST while active_audio is None:
+    // ComposedStack must still route it to HFP via tracks_sco_event so HFP
+    // emits DisconnectSco instead of leaking the voice link.
+    let sco_handle = ConnHandle::new(0x105).unwrap();
+    let late_sco = bt_classic_core::Event::ScoConnected {
+        handle: sco_handle,
+        acl_handle: handle(),
+        addr: FIRST,
+        link_type: bt_classic_core::ScoLinkType::Esco,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(late_sco, None))
+        .unwrap();
+    fixture.fake.sco_disconnects.clear();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(
+        fixture.fake.sco_disconnects,
+        vec![sco_handle],
+        "expected DisconnectSco for abandoned HFP voice link"
+    );
+
+    // Same-link dual-audio case: HFP abandons an in-flight SCO on FIRST and
+    // closes its DLC, then HSP opens its DLC on the same link FIRST
+    // (active_audio = Some(Slot::Hsp)). The late ScoConnected on FIRST must go
+    // only to HFP (which disconnects it), not to HSP.
+    open_dlc(&mut fixture, (HFP_CHANNEL << 1) | 1);
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(sco_req.clone(), None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.sco_accepts, 2);
+    close_dlc(&mut fixture, (HFP_CHANNEL << 1) | 1);
+    open_dlc(&mut fixture, (HSP_CHANNEL << 1) | 1);
+    for _ in 0..10_000 {
+        if fixture.stack.hsp().unwrap().poll_event().is_none() {
+            break;
+        }
+    }
+
+    let sco_handle2 = ConnHandle::new(0x106).unwrap();
+    let late_sco2 = bt_classic_core::Event::ScoConnected {
+        handle: sco_handle2,
+        acl_handle: handle(),
+        addr: FIRST,
+        link_type: bt_classic_core::ScoLinkType::Esco,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(late_sco2, None))
+        .unwrap();
+    fixture.fake.sco_disconnects.clear();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(
+        fixture.fake.sco_disconnects,
+        vec![sco_handle2],
+        "expected HFP to disconnect late abandoned SCO on shared link"
+    );
+    for _ in 0..10_000 {
+        let Some(event) = fixture.stack.hsp().unwrap().poll_event() else {
+            break;
+        };
+        assert!(
+            !matches!(event, bt_classic_hsp::HspEvent::AudioConnected { .. }),
+            "HSP must not adopt HFP's abandoned SCO: {event:?}"
+        );
+    }
 }

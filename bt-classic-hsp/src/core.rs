@@ -104,6 +104,13 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HspCore<'a, SCO_PACKET, E
         self.engine.poll_event()
     }
 
+    /// Returns whether `event` is a synchronous-link event owned by this core's
+    /// active, in-flight, or abandoned voice link.
+    #[must_use]
+    pub fn tracks_sco_event(&self, event: &Event<'_>) -> bool {
+        self.engine.tracks_sco_event(event)
+    }
+
     /// Flushes queued AT lines into `rfcomm`, and starts a `connect` that waits
     /// if the link of its device is up.
     pub fn flush<const D: usize, const T: usize, const R: usize, const E: usize>(

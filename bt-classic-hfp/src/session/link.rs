@@ -90,6 +90,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.handle != Some(link.handle) {
             if let Some(old_handle) = self.handle {
                 self.discovery.abort(old_handle);
+                self.abandon_audio();
+                self.reset_peer();
             }
             self.handle = Some(link.handle);
             self.addr = Some(link.addr);
@@ -110,6 +112,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.target_link.is_some_and(|link| link.handle == acl) {
             self.target_link = None;
         }
+        self.abandoned_sco.retain(|(h, _)| *h != acl);
+        self.control.retain(
+            |action| !matches!(action, ControlAction::Reject { handle, .. } if *handle == acl),
+        );
         if self.handle != Some(acl) {
             return Ok(());
         }
@@ -352,9 +358,6 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.target_link = None;
             self.deferred_channel = None;
         }
-        self.dlci = None;
-        self.requested = None;
-        self.sco_handle = None;
         self.state = if self.target.is_some() {
             HfpState::WaitingForLink
         } else {
@@ -362,6 +365,20 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         };
         self.awaiting_security = false;
         self.security = SecurityState::NONE;
+        self.reset_peer();
+        self.control.retain(|action| {
+            matches!(
+                action,
+                ControlAction::Disconnect { .. } | ControlAction::Reject { .. }
+            )
+        });
+    }
+
+    /// Forgets what belongs to the device of the current link.
+    fn reset_peer(&mut self) {
+        self.dlci = None;
+        self.requested = None;
+        self.sco_handle = None;
         self.session_active = false;
         self.slc_established = false;
         self.peer_features = 0;
@@ -379,6 +396,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.hf_optional_nrec = false;
         self.hf_optional_cmee = false;
         self.ag_await = AgAwait::None;
+        self.peer_speaker_gain = self.config.speaker_gain;
+        self.peer_microphone_gain = self.config.microphone_gain;
         self.selected_codec = AudioCodec::Cvsd;
         self.at.reset();
         self.at_tx.clear();
@@ -390,7 +409,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.tx_underrun_reported = false;
         self.rx_underrun_reported = false;
         self.sco_pending = false;
+        self.sco_cmd_sent = false;
         self.sco_setup_fallback = false;
-        self.control.clear();
     }
 }

@@ -136,9 +136,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }
-        if self.sco_handle.is_some() {
-            self.stop_audio()?;
-        }
+        self.abandon_audio();
         let result = rfcomm.disconnect(now);
         self.requested = None;
         self.dlci = None;

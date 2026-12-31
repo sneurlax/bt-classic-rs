@@ -839,9 +839,29 @@ impl<
         {
             let sco = is_sco_event(&routed.event);
             #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
+            let hfp_tracks = sco
+                && routed.is_for(HFP_OWNER)
+                && self
+                    .hfp
+                    .as_ref()
+                    .is_some_and(|hfp| hfp.tracks_sco_event(&routed.event));
+            #[cfg(not(any(feature = "hfp-ag", feature = "hfp-hf")))]
+            let hfp_tracks = false;
+            #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
+            let hsp_tracks = sco
+                && routed.is_for(HSP_OWNER)
+                && self
+                    .hsp
+                    .as_ref()
+                    .is_some_and(|hsp| hsp.tracks_sco_event(&routed.event));
+            #[cfg(not(any(feature = "hsp-ag", feature = "hsp-hs")))]
+            let hsp_tracks = false;
+            #[cfg(any(feature = "hfp-ag", feature = "hfp-hf"))]
             if routed.is_for(HFP_OWNER)
-                && (!sco || matches!(self.active_audio, Some(Slot::Hfp)))
                 && let Some(hfp) = self.hfp.as_mut()
+                && (!sco
+                    || hfp_tracks
+                    || (!hsp_tracks && matches!(self.active_audio, Some(Slot::Hfp))))
             {
                 note_error(
                     &mut error,
@@ -850,8 +870,10 @@ impl<
             }
             #[cfg(any(feature = "hsp-ag", feature = "hsp-hs"))]
             if routed.is_for(HSP_OWNER)
-                && (!sco || matches!(self.active_audio, Some(Slot::Hsp)))
                 && let Some(hsp) = self.hsp.as_mut()
+                && (!sco
+                    || hsp_tracks
+                    || (!hfp_tracks && matches!(self.active_audio, Some(Slot::Hsp))))
             {
                 note_error(
                     &mut error,

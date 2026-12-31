@@ -329,17 +329,12 @@ SCO/eSCO support belongs to the core. Profiles use it as follows:
 - **SCO buffering:** `SCO_MTU` is a `Host` const generic that bounds both the
   per-link TX queue and the RX buffer. `poll_sco` does not fragment, so the
   caller's output buffer must hold a complete `max_sco_packet()` payload.
-- **SCO packet lengths:** once a link is established, `sco_send` also caps the
-  payload at the link's negotiated `TX_Packet_Length` (`ScoInfo`), rejecting a
-  larger buffer with `Error::InvalidParameter`, and `handle_sco_data` drops an
-  inbound payload larger than the negotiated `RX_Packet_Length` (counting it in
-  `sco_protocol_errors`). A negotiated length of zero disables that direction's
-  check. For SCO links the controller should report `0` for both lengths
-  (Vol 4 Part E §7.7.35) and does not report which HV1/HV2/HV3 packet was
-  selected, so the profile owns SCO packet sizing: it must match the negotiated
-  packet type and `Voice_Setting` (the HCI payload is in the host input format,
-  not necessarily the over-air frame size). In that case the core only enforces
-  `SCO_MTU`.
+- **SCO packet lengths:** the negotiated `TX_Packet_Length` and
+  `RX_Packet_Length` (`ScoInfo`) are the eSCO payload on the air (Vol 4 Part E
+  §7.7.35) and do not bound an HCI packet. The HCI payload is in the host input
+  format, and one HCI packet may cover several eSCO intervals (§5.4.3). The
+  profile owns the packet sizing; the core enforces `SCO_MTU` and the
+  controller's `Synchronous_Data_Packet_Length` (§7.4.5).
 - **SCO flow control:** `Write Synchronous Flow Control Enable` is sent
   whenever `HostConfig::sco_over_hci` is set, because it controls whether the
   controller reports completions for the synchronous packets the host sends
@@ -500,9 +495,10 @@ SCO/eSCO support belongs to the core. Profiles use it as follows:
   controller rejects the command with `Invalid HCI Command Parameters`
   (`0x12`). The legacy `Setup Synchronous Connection` fallback carries the same
   mask in its own `Packet_Type` field. The T1 mask (`0x03c8`, 8 ms) is what the
-  kernel tries only when the peer lacks 2M eSCO, and it can settle on an EV3
-  link whose 30-octet payload cannot carry a 60-octet mSBC packet, which looks
-  like a working link with silent audio.
+  kernel tries only when the peer lacks 2M eSCO. The link then uses EV3, which
+  HFP requires for mSBC (HFP 1.6 section 5.7.4, "safe settings"): each 60-octet
+  mSBC packet takes two 30-octet eSCO payloads, and the host still sends it
+  whole.
 - **Enhanced vs. legacy synchronous setup:** `HfpConfig::sco_msbc` uses
   `ScoParams::transparent_esco`, i.e. `Enhanced Setup Synchronous Connection`,
   because that is what the kernel sends whenever the controller advertises the
@@ -536,8 +532,9 @@ SCO/eSCO support belongs to the core. Profiles use it as follows:
   received packet-status octet; host-to-controller packets do not.
 - **Bose QC35 II refuses legacy SCO:** `Setup Synchronous Connection` with the
   HV3 packet type is rejected with `Connection Failed to be Established`
-  (`0x3E`), so `audio_source --cvsd` never opens a link with that headset and
-  cannot be used to bisect the wideband path against it. The same headset
+  (`0x3E`). Builds that asked for HV3 only never opened a link with
+  `audio_source --cvsd`, so it could not be used to bisect the wideband path
+  against that headset. CVSD over eSCO has not been tried with it. The headset
   accepts a transparent eSCO link through the legacy command (packet-type mask
   `0x0380`; older builds sent the reserved voice setting `0x0303`, the current
   encoding is `0x0063`).

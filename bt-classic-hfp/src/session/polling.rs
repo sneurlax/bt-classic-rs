@@ -13,6 +13,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         &'b mut self,
         rfcomm: &'b mut RfcommSession<D, T, R, E>,
     ) -> Option<HfpAction<'b>> {
+        self.sco_submitted = ScoSubmitted::None;
         match self.next_action_kind(rfcomm)? {
             ActionKind::Control => {
                 let action = self.control.pop_front()?;
@@ -22,6 +23,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 {
                     self.sco_sample_octets = params.pcm_sample_octets();
                 }
+                self.sco_submitted = match action {
+                    ControlAction::Setup { .. } => ScoSubmitted::Setup,
+                    ControlAction::Accept { .. } => ScoSubmitted::Accept,
+                    _ => ScoSubmitted::None,
+                };
                 Some(match action {
                     ControlAction::Setup { handle, params } => {
                         HfpAction::SetupSco { handle, params }
@@ -39,6 +45,43 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             ActionKind::Audio => self.take_audio(),
             ActionKind::Rfcomm => rfcomm.poll_action().map(HfpAction::L2cap),
         }
+    }
+
+    pub(crate) const fn is_audio_pending(&self) -> bool {
+        self.sco_pending || self.sco_cancelled
+    }
+
+    /// Ends the audio procedure when the stack refused to start its link.
+    ///
+    /// Without a synchronous link there is no completion event to wait for. Any
+    /// other refused action returns its error to the caller.
+    pub(crate) fn action_refused(&mut self, error: bt_core::Error) -> Result<(), bt_core::Error> {
+        let submitted = core::mem::replace(&mut self.sco_submitted, ScoSubmitted::None);
+        if submitted == ScoSubmitted::None {
+            return Err(error);
+        }
+        if submitted == ScoSubmitted::Setup {
+            self.sco_setups_unanswered = self.sco_setups_unanswered.saturating_sub(1);
+        }
+        let has_queued = self.control.iter().any(|action| {
+            matches!(
+                action,
+                ControlAction::Setup { .. } | ControlAction::Accept { .. }
+            )
+        });
+        let cancelled = core::mem::take(&mut self.sco_cancelled);
+        self.sco_pending = has_queued;
+        self.sco_reused = false;
+        if !has_queued {
+            self.sco_fallback = None;
+        }
+        self.ag_await = AgAwait::None;
+        if cancelled && !has_queued {
+            return Ok(());
+        }
+        warn!("hfp", "audio setup refused by the stack");
+        self.emit(HfpEvent::Error(Error::Core(error)));
+        Ok(())
     }
 
     /// Returns whether [`Self::poll_action`] would produce an action.

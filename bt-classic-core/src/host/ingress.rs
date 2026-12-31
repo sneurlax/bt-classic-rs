@@ -456,18 +456,14 @@ impl<
     /// [`Event::ScoData`]. Unknown handles are ignored and counted
     /// in [`Self::sco_protocol_errors`]. A payload larger than the host's
     /// effective synchronous payload limit (`SCO_MTU`, capped at the 255-octet
-    /// one-octet HCI length maximum) is dropped, and one larger than the
-    /// link's negotiated RX
-    /// packet length (`rx_packet_length`, when non-zero) is dropped; both are
-    /// counted in [`Self::sco_protocol_errors`] and return `Ok(())`. If the link's previous RX
-    /// packet has not been consumed yet, the new packet is dropped and reported
-    /// with [`Event::ScoRxOverrun`].
+    /// one-octet HCI length maximum) is dropped, counted in
+    /// [`Self::sco_protocol_errors`], and returns `Ok(())`. If the link's
+    /// previous RX packet has not been consumed yet, the new packet is dropped
+    /// and reported with [`Event::ScoRxOverrun`].
     ///
-    /// For SCO links the controller reports `rx_packet_length == 0`
-    /// (Vol 4 Part E §7.7.35) and does not report the selected HV1/HV2/HV3
-    /// packet type, so only `SCO_MTU` bounds the inbound payload; the profile
-    /// owns validating the payload against the negotiated SCO packet/voice
-    /// format.
+    /// The `rx_packet_length` in [`ScoInfo`] does not bound the payload, because
+    /// it is the eSCO payload on the air (Vol 4 Part E §7.7.35). The profile owns
+    /// validating the payload against the voice format.
     pub fn handle_sco_data(
         &mut self,
         now: Instant,
@@ -506,10 +502,10 @@ impl<
             return Ok(());
         }
 
-        let Some((full, rx_packet_length)) = self
+        let Some(full) = self
             .sco
             .link(handle)
-            .map(|link| (link.rx.is_some() || link.rx_queued, link.rx_packet_length))
+            .map(|link| link.rx.is_some() || link.rx_queued)
         else {
             warn!(
                 "hci",
@@ -519,21 +515,6 @@ impl<
             self.sco.protocol_errors = self.sco.protocol_errors.saturating_add(1);
             return Ok(());
         };
-
-        if rx_packet_length != 0 && data.len() > usize::from(rx_packet_length) {
-            // A well-formed controller packet that exceeds the payload length
-            // negotiated for this direction is not valid audio; drop it instead
-            // of surfacing it to the profile.
-            warn!(
-                "hci",
-                "sco packet exceeds negotiated rx length",
-                u16("handle", handle.raw()),
-                u16("len", data.len().min(u16::MAX as usize) as u16),
-                u16("limit", rx_packet_length)
-            );
-            self.sco.protocol_errors = self.sco.protocol_errors.saturating_add(1);
-            return Ok(());
-        }
 
         if full {
             warn!("hci", "sco receive overrun", u16("handle", handle.raw()));
@@ -765,7 +746,9 @@ impl<
                     });
                 } else {
                     // The application never decided before the accept
-                    // timeout; reject with a permitted Host Reject code.
+                    // timeout; reject with a permitted Host Reject code and
+                    // report the failure so profiles do not wait for a
+                    // completion event that will not arrive.
                     let _ = self.enqueue_command(
                         CommandContext::ScoReject { addr: pending.addr },
                         Command::RejectSynchronousConnectionRequest {
@@ -773,6 +756,10 @@ impl<
                             reason: HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
                         },
                     );
+                    self.push_event(EventMeta::ScoConnectionFailed {
+                        addr: pending.addr,
+                        status: Status::CONNECTION_ACCEPT_TIMEOUT_EXCEEDED,
+                    });
                 }
             } else {
                 index += 1;

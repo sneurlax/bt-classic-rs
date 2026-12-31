@@ -59,7 +59,10 @@ struct FakeStack {
     disconnects: usize,
     /// No synchronous link takes a packet while this is set.
     sco_busy: bool,
+    sco_setup_result: Result<(), Error>,
     sco_accepts: usize,
+    sco_setups: usize,
+    sco_disconnects: usize,
     sdp_connect_owners: Vec<OwnerId>,
     sdp_disconnect_owners: Vec<OwnerId>,
     sdp_search_owners: Vec<OwnerId>,
@@ -79,7 +82,10 @@ impl FakeStack {
             rejects: 0,
             disconnects: 0,
             sco_busy: false,
+            sco_setup_result: Ok(()),
             sco_accepts: 0,
+            sco_setups: 0,
+            sco_disconnects: 0,
             sdp_connect_owners: Vec::new(),
             sdp_disconnect_owners: Vec::new(),
             sdp_search_owners: Vec::new(),
@@ -241,6 +247,8 @@ impl HostOps for FakeStack {
         _handle: ConnHandle,
         _params: ScoParams,
     ) -> Result<(), Error> {
+        self.sco_setup_result?;
+        self.sco_setups += 1;
         Ok(())
     }
 
@@ -259,6 +267,7 @@ impl HostOps for FakeStack {
     }
 
     fn disconnect_sco(&mut self, _handle: ConnHandle) -> Result<(), Error> {
+        self.sco_disconnects += 1;
         Ok(())
     }
 }
@@ -997,4 +1006,196 @@ fn avrcp_events_do_not_touch_the_a2dp_source() {
         fixture.stack.a2dp_source().unwrap().state(),
         bt_classic_a2dp::SourceState::Idle
     );
+}
+
+/// Opens the service connection of a voice profile in the gateway role and starts
+/// its audio.
+fn start_voice_audio(fixture: &mut Fixture, server_channel: u8) {
+    let now = bt_core::Instant::ZERO;
+    let dlci = server_channel << 1;
+    open_dlc(fixture, dlci);
+    if server_channel == HFP_CHANNEL {
+        let cmer = data_frame(dlci, b"AT+CMER=3,0,0,1\r");
+        fixture
+            .stack
+            .handle_event(now, RoutedEvent::new(l2cap_data(&cmer), Some(RFCOMM_OWNER)))
+            .unwrap();
+        fixture.stack.hfp().unwrap().start_audio(now).unwrap();
+    } else {
+        fixture.stack.hsp().unwrap().answer(now).unwrap();
+    }
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+}
+
+fn close_dlc(fixture: &mut Fixture, server_channel: u8) {
+    let now = bt_core::Instant::ZERO;
+    let control = frame::control(frame::FrameType::Disc, true);
+    let disc = control_frame(server_channel << 1, true, control);
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(l2cap_data(&disc), Some(RFCOMM_OWNER)))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+}
+
+fn audio_link_comes_up(fixture: &mut Fixture) {
+    let now = bt_core::Instant::ZERO;
+    let event = bt_classic_core::Event::ScoConnected {
+        handle: ConnHandle::new(0x100).unwrap(),
+        acl_handle: handle(),
+        addr: bt_core::BdAddr::NULL,
+        link_type: bt_classic_core::ScoLinkType::Sco,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(event, None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+}
+
+/// HCI cannot cancel a synchronous setup. A link that comes up after its service
+/// connection has ended is closed, and the next call has audio.
+#[test]
+fn an_audio_link_that_outlives_its_service_connection_is_closed() {
+    for server_channel in [HFP_CHANNEL, HSP_CHANNEL] {
+        let mut fixture = fixture();
+        fixture
+            .stack
+            .handle_event(
+                bt_core::Instant::ZERO,
+                RoutedEvent::new(connected_event(), None),
+            )
+            .unwrap();
+        open_inbound_mux(&mut fixture);
+        start_voice_audio(&mut fixture, server_channel);
+        assert_eq!(fixture.fake.sco_setups, 1);
+
+        close_dlc(&mut fixture, server_channel);
+        audio_link_comes_up(&mut fixture);
+        assert_eq!(fixture.fake.sco_disconnects, 1);
+
+        start_voice_audio(&mut fixture, server_channel);
+        assert_eq!(fixture.fake.sco_setups, 2);
+    }
+}
+
+#[test]
+fn the_first_voice_profile_keeps_the_audio_when_another_channel_closes() {
+    let mut fixture = fixture();
+    fixture
+        .stack
+        .handle_event(
+            bt_core::Instant::ZERO,
+            RoutedEvent::new(connected_event(), None),
+        )
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    start_voice_audio(&mut fixture, HSP_CHANNEL);
+    open_dlc(&mut fixture, HFP_CHANNEL << 1);
+    open_dlc(&mut fixture, SPP_CHANNEL << 1);
+    close_dlc(&mut fixture, SPP_CHANNEL);
+    audio_link_comes_up(&mut fixture);
+    assert!(fixture.stack.hsp().unwrap().is_audio_active());
+}
+
+#[test]
+fn a_deferred_hsp_setup_does_not_block_disconnecting_cancelled_hfp_audio() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    start_voice_audio(&mut fixture, HFP_CHANNEL);
+    assert_eq!(fixture.fake.sco_setups, 1);
+
+    // HFP's service connection closes while its setup is in flight, and HSP
+    // starts audio while the host still reports WouldBlock for the new setup.
+    close_dlc(&mut fixture, HFP_CHANNEL);
+    fixture.fake.sco_setup_result = Err(Error::WouldBlock);
+    start_voice_audio(&mut fixture, HSP_CHANNEL);
+    assert_eq!(fixture.fake.sco_setups, 1);
+    assert!(!fixture.stack.pending().is_empty());
+
+    // When HFP's cancelled setup completes, HFP queues DisconnectSco; it must
+    // go out immediately instead of deadlocking behind HSP's deferred setup.
+    audio_link_comes_up(&mut fixture);
+    assert_eq!(fixture.fake.sco_disconnects, 1);
+    assert!(!fixture.stack.hfp().unwrap().is_audio_active());
+
+    // Once the link is gone, HSP's deferred setup runs on the next service pass.
+    fixture.fake.sco_setup_result = Ok(());
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.sco_setups, 2);
+    assert!(fixture.stack.pending().is_empty());
+}
+
+#[test]
+fn a_refused_setup_on_a_closed_profile_hands_audio_to_the_other_profile() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    open_dlc(&mut fixture, HFP_CHANNEL << 1);
+    let cmer = data_frame(HFP_CHANNEL << 1, b"AT+CMER=3,0,0,1\r");
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(l2cap_data(&cmer), Some(RFCOMM_OWNER)))
+        .unwrap();
+    open_dlc(&mut fixture, HSP_CHANNEL << 1);
+
+    // Queue HFP's SetupSco without servicing yet, then close HFP's DLC and
+    // have the stack refuse the queued SetupSco synchronously.
+    fixture.stack.hfp().unwrap().start_audio(now).unwrap();
+    fixture.fake.sco_setup_result = Err(Error::InsufficientSecurity);
+    close_dlc(&mut fixture, HFP_CHANNEL);
+    assert!(!fixture.stack.hfp().unwrap().is_audio_pending());
+
+    // Active audio ownership must have moved to HSP so HSP gets the link.
+    fixture.fake.sco_setup_result = Ok(());
+    fixture.stack.hsp().unwrap().answer(now).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    audio_link_comes_up(&mut fixture);
+    assert!(fixture.stack.hsp().unwrap().is_audio_active());
+    assert!(!fixture.stack.hfp().unwrap().is_audio_active());
+}
+
+#[test]
+fn incoming_audio_request_routes_to_connected_profile_over_cancelled_one() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    start_voice_audio(&mut fixture, HFP_CHANNEL);
+    open_dlc(&mut fixture, HSP_CHANNEL << 1);
+    close_dlc(&mut fixture, HFP_CHANNEL);
+
+    // HFP has no DLC and only waits for its cancelled setup; an incoming
+    // synchronous request must go to the connected HSP profile instead.
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::ScoConnectionRequest {
+                    addr: bt_core::BdAddr::NULL,
+                    link_type: bt_classic_core::ScoLinkType::Sco,
+                },
+                None,
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.sco_accepts, 1);
+
+    audio_link_comes_up(&mut fixture);
+    assert!(fixture.stack.hsp().unwrap().is_audio_active());
+    assert!(!fixture.stack.hfp().unwrap().is_audio_active());
 }

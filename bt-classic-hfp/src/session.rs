@@ -3,8 +3,9 @@
 use bt_core::{debug, info, warn};
 
 use bt_classic_core::{
-    ChannelDirection, EscoParams, Event, L2capEvent, LinkEvent, PacketStatusFlag, ScoLinkType,
-    ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ChannelDirection, EscoParams, Event, L2capEvent, LinkEvent, PacketStatusFlag,
+    RetransmissionEffort, ScoLinkType, ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe,
+    sdp::SdpProbeOutcome,
 };
 use bt_classic_rfcomm::{MAX_DATA_EVENT, RfcommEvent, RfcommSession, ServerChannel};
 use bt_classic_sbc::msbc::{MSBC_PACKET_LEN, MSBC_PCM_SAMPLES, MsbcDecoder, MsbcEncoder};
@@ -80,6 +81,14 @@ enum RfcommStep {
     Error(bt_classic_rfcomm::Error),
 }
 
+/// Whether the last polled control action requested a synchronous link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScoSubmitted {
+    None,
+    Setup,
+    Accept,
+}
+
 /// The command the Hands-Free unit is waiting for a result on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HfPending {
@@ -94,6 +103,7 @@ enum HfPending {
     Ccwa,
     Nrec,
     Cmee,
+    Bcc,
     User,
 }
 
@@ -156,7 +166,19 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     sco_pending: bool,
     /// Octets of one PCM sample on the requested link.
     sco_sample_octets: usize,
+    /// The last polled action asked for a synchronous link.
+    sco_submitted: ScoSubmitted,
+    /// The audio was stopped while its link was still being set up. The link is
+    /// closed if it comes up, unless the audio is started again first.
+    sco_cancelled: bool,
+    /// The current call adopted a setup started by an earlier cancelled call.
+    /// If that setup fails, the current call starts a fresh one of its own.
+    sco_reused: bool,
     sco_setup_fallback: bool,
+    /// Requested links whose setup has neither succeeded nor failed yet.
+    sco_setups_unanswered: u8,
+    /// What to ask for next if the requested CVSD link fails.
+    sco_fallback: Option<ScoParams>,
     control: Deque<ControlAction, CONTROL_ACTIONS>,
     events: Deque<HfpEvent, EVENTS>,
     events_dropped: u32,

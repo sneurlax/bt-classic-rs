@@ -103,6 +103,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if let Some(sco) = audio {
             let _ = self.push_control(ControlAction::Disconnect { handle: sco });
             self.emit(HspEvent::AudioDisconnected { handle });
+        } else {
+            self.sco_cancelled = self.sco_pending;
         }
 
         if self.session_active {

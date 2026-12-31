@@ -133,6 +133,9 @@ pub struct HspConfig {
     /// RFCOMM multiplexer, frame, credit, and timer configuration.
     pub rfcomm: RfcommConfig,
     /// SCO/eSCO parameters used for outbound and accepted audio links.
+    ///
+    /// The default asks for eSCO. When that fails, the facade goes on with
+    /// [`ScoParams::cvsd_fallback`].
     pub sco: ScoParams,
     /// Link security required before SDP or RFCOMM starts.
     pub security: Option<SecurityRequirements>,
@@ -155,7 +158,7 @@ impl Default for HspConfig {
     fn default() -> Self {
         Self {
             rfcomm: RfcommConfig::default(),
-            sco: ScoParams::cvsd(),
+            sco: ScoParams::cvsd_basic_esco(),
             security: None,
             server_channel: ServerChannel::new(3).unwrap(),
             speaker_gain: 8,
@@ -603,6 +606,10 @@ macro_rules! impl_hsp_facade {
 
             fn poll_action(&mut self) -> Option<HspAction<'_>> {
                 <Self as HspFacade>::poll_action(self)
+            }
+
+            fn action_refused(&mut self, error: CoreError) -> Result<(), CoreError> {
+                self.engine.action_refused(error)
             }
         }
 

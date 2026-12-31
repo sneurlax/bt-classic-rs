@@ -91,6 +91,23 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HspCore<'a, SCO_PACKET, E
         self.engine.poll_action(rfcomm)
     }
 
+    /// Returns whether a synchronous link is being set up.
+    ///
+    /// The profile needs the synchronous events until that has ended, also after
+    /// its service connection is gone, to close a link that is no longer wanted.
+    #[must_use]
+    pub const fn is_audio_pending(&self) -> bool {
+        self.engine.is_audio_pending()
+    }
+
+    /// Takes the error of the last polled action.
+    ///
+    /// A refused synchronous setup or accept ends the audio procedure with
+    /// [`HspEvent::Error`]. Any other error is returned.
+    pub fn action_refused(&mut self, error: bt_core::Error) -> Result<(), bt_core::Error> {
+        self.engine.action_refused(error)
+    }
+
     /// Returns the next application event.
     pub fn poll_event(&mut self) -> Option<HspEvent> {
         self.engine.poll_event()

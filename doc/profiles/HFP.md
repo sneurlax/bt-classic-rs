@@ -215,15 +215,29 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   section 4.11.1, BlueZ, BTstack, and Zephyr do. The Audio Gateway then selects
   a codec with the `+BCS: <id>` unsolicited result, and the Hands-Free unit
   confirms with `AT+BCS=<id>` before the gateway opens eSCO. The Hands-Free
-  unit may request setup with `AT+BCC`. An unsupported `+BCS` offer makes the
-  unit re-send `AT+BAC`. Some Hands-Free units also send `AT+BAC` themselves
-  (Bose headsets do), so the gateway keeps accepting one; do not drop that
-  path, and do not remove the gateway's own advertisement: a unit that needs
+  unit may request setup with `AT+BCC`, or without codec negotiation opens a
+  CVSD link itself. An unsupported `+BCS` offer makes the unit re-send `AT+BAC`.
+  Some Hands-Free units also send `AT+BAC` themselves (Bose headsets do), so the
+  gateway keeps accepting one; do not drop that path, and do not remove the
+  gateway's own advertisement: a unit that needs
   the Audio Gateway's list keeps its narrowband audio path and plays noise
   when the host then sends mSBC frames over a transparent eSCO link.
+- **Narrowband link type:** the HFP and HSP facades ask for eSCO first
+  (`ScoParams::cvsd_basic_esco()`), then for eSCO with the safe settings S1, then
+  for SCO, as HFP 1.6 section 5.7.1 describes. Asking for SCO alone is not
+  enough: a link with AES-CCM encryption allows no SCO packet, and some headsets
+  refuse HV3. An accepted request leaves latency and retransmissions to the
+  initiator.
 - **HFP incoming eSCO:** when accepting an incoming eSCO request, use the codec
   selected by the `+BCS`/`AT+BCS` exchange. Re-deriving it from the peer's
   advertised codec list falls back to CVSD after a successful mSBC negotiation.
+- **Outcome of an audio setup:** a facade ignores further audio requests until
+  the synchronous setup completes, so every way it can end has to reach the
+  facade. A setup the stack refuses, for example SCO packet types on an AES-CCM
+  link, has no completion event: `ActionSource::action_refused` reports it as
+  `HfpEvent::Error` or `HspEvent::Error`. HCI cannot cancel a setup, so a link
+  that comes up after the call has ended is closed, or used if audio was
+  requested again.
 - **HFP PCM format:** `write_pcm`/`read_pcm` use 8-bit samples and are intended
   for CVSD. mSBC is 16 kHz and needs `write_pcm_i16`/`read_pcm_i16`; the ring
   stores signed 16-bit samples for both codecs. A CVSD packet of 60 octets has 30
@@ -243,7 +257,9 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   first comma-separated field; some units append the 3GPP service class (for
   example `AT+CCWA=1,1`).
 - **HFP SCO fallback:** an SCO link cannot carry mSBC. If the negotiated codec
-  is mSBC but the link comes up as SCO, the profile falls back to CVSD.
+  is mSBC but the link comes up as SCO, the profile falls back to CVSD. If the
+  mSBC link cannot be set up at all, the Audio Gateway offers `+BCS: 1` and sets
+  up a CVSD link before it reports an error (HFP 1.6 section 4.11.3).
 - **HFP AT framing:** responses and unsolicited results use `<CR><LF>` framing;
   AT commands end with a lone `<CR>`. The Audio Gateway emits one complete AT
   line per RFCOMM frame and never appends a second line behind a frame that is

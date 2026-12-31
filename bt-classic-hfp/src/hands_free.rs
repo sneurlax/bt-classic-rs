@@ -89,9 +89,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpHandsFree<'a, SCO_PACK
         self.engine.set_microphone_gain(now, gain)
     }
 
-    /// Requests an audio connection with `AT+BCC`.
+    /// Requests an audio connection.
     ///
-    /// The Audio Gateway owns the actual SCO/eSCO setup.
+    /// With codec negotiation this sends `AT+BCC` and the Audio Gateway sets up
+    /// the link. Without it the Hands-Free unit sets up a CVSD link itself.
     pub fn start_audio(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.start_audio(now)
     }

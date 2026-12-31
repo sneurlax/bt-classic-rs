@@ -15,8 +15,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     }
 
     pub(super) fn push_control(&mut self, action: ControlAction) -> Result<(), Error> {
+        let setup = matches!(action, ControlAction::Setup { .. });
         self.control
             .push_back(action)
-            .map_err(|_| Error::NoResources)
+            .map_err(|_| Error::NoResources)?;
+        self.sco_setups_unanswered = self.sco_setups_unanswered.saturating_add(u8::from(setup));
+        Ok(())
     }
 }

@@ -511,8 +511,7 @@ impl<
                     self.handle = Some(handle);
                 }
             }
-            Some(LinkEvent::Disconnected { .. }) => {
-                self.discovery.reset();
+            Some(LinkEvent::Disconnected { handle, .. }) if self.handle == Some(handle) => {
                 self.handle = None;
                 self.folder = None;
                 self.pending_folder_step = false;
@@ -524,6 +523,9 @@ impl<
                 self.state = ClientState::WaitingForSecurity;
             }
             _ => {}
+        }
+        if let Some(LinkEvent::Disconnected { handle, .. }) = event.link() {
+            self.discovery.link_down(handle);
         }
         if let Some(l2cap) = event.l2cap() {
             match l2cap {
@@ -548,12 +550,9 @@ impl<
                         .discovery
                         .on_channel_closed(handle, cid, psm, direction)
                         .is_err();
-                    if closed_early {
-                        self.discovery.reset();
-                        if self.state == ClientState::Discovering {
-                            self.state = ClientState::Idle;
-                            self.set_error(Error::NotFound);
-                        }
+                    if closed_early && self.state == ClientState::Discovering {
+                        self.state = ClientState::Idle;
+                        self.set_error(Error::NotFound);
                     }
                 }
                 _ => {}

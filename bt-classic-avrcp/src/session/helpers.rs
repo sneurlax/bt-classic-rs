@@ -82,7 +82,6 @@ impl<
     }
 
     pub(super) fn reset_link(&mut self) {
-        self.discovery.reset();
         self.handle = None;
         self.addr = None;
         self.state = AvrcpState::Idle;

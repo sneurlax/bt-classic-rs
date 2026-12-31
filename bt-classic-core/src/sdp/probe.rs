@@ -212,7 +212,13 @@ impl<T: Copy, C: Copy> SdpProbe<T, C> {
         self.discovery.abort(handle);
     }
 
-    /// Resets discovery without queueing an action, for a link that went down.
+    /// Forgets the link `handle`, which went down, as described for
+    /// [`Discovery::link_down`].
+    pub fn link_down(&mut self, handle: ConnHandle) {
+        self.discovery.link_down(handle);
+    }
+
+    /// Resets discovery on every link without queueing an action.
     pub fn reset(&mut self) {
         self.discovery.reset();
     }

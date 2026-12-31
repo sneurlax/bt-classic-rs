@@ -420,6 +420,11 @@ impl<T: Copy> ObexDiscovery<T> {
         self.inner.abort(handle);
     }
 
+    /// Forgets the connection `handle`, which went down.
+    pub fn link_down(&mut self, handle: ConnHandle) {
+        self.inner.link_down(handle);
+    }
+
     /// Resets discovery without queueing an action.
     pub fn reset(&mut self) {
         self.inner.reset();

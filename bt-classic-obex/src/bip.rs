@@ -580,9 +580,11 @@ impl<
         self.now = now;
         self.transport
             .handle_core_event(&mut self.core, now, event)?;
-        if matches!(event.link(), Some(LinkEvent::Disconnected { .. })) {
-            self.discovery.reset();
-            self.handle = None;
+        if let Some(LinkEvent::Disconnected { handle, .. }) = event.link() {
+            if self.handle == Some(handle) {
+                self.handle = None;
+            }
+            self.discovery.link_down(handle);
         }
         match event.l2cap() {
             Some(L2capEvent::Opened {
@@ -607,7 +609,6 @@ impl<
                     .on_channel_closed(handle, cid, psm, direction)
                     .is_err();
                 if closed_early {
-                    self.discovery.reset();
                     self.error = Some(Error::NotFound);
                 }
             }
@@ -1092,6 +1093,7 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bt_classic_core::{ChannelDirection, ChannelId};
 
     #[test]
     fn image_handle_is_bounded_ascii() {
@@ -1139,6 +1141,34 @@ mod tests {
         assert_eq!(properties.width, Some(300));
         assert_eq!(properties.height, Some(300));
         assert_eq!(properties.bits_per_pixel, Some(24));
+    }
+
+    /// The client stops a search and starts the next one before the peer answers.
+    /// The second request waits behind the first one, which the peer refuses.
+    #[test]
+    fn a_refusal_takes_back_the_search_that_waits() {
+        let (now, handle) = (Instant::ZERO, ConnHandle::new(1).unwrap());
+        let mut client = crate::DefaultBipClient::new(BipClientConfig::default()).unwrap();
+        for _ in 0..2 {
+            client.disconnect(now).unwrap();
+            client.connect(now, handle).unwrap();
+            assert!(matches!(
+                client.poll_action(),
+                Some(L2capAction::SdpConnect { .. })
+            ));
+        }
+        let refused = Event::L2capChannelClosed {
+            handle,
+            cid: ChannelId::new(0x40).unwrap(),
+            psm: SDP_PSM,
+            direction: ChannelDirection::Outbound,
+            reason: Status::REJECTED_DUE_TO_LIMITED_RESOURCES,
+        };
+        client.handle_core_event(now, &refused).unwrap();
+        assert!(matches!(
+            client.poll_action(),
+            Some(L2capAction::SdpDisconnect { .. })
+        ));
     }
 
     #[test]

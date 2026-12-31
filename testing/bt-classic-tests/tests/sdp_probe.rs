@@ -309,6 +309,35 @@ fn a_probe_can_stop_and_restart_at_any_point_of_a_discovery() {
     }
 }
 
+/// A probe is started and stopped twice before the peer answers. The second
+/// request waits behind the first one, which the peer refuses.
+#[test]
+fn a_refusal_ends_every_stopped_search() {
+    let mut pair = server_pair();
+    let handle = pair.handle;
+    let mut air = VecDeque::new();
+    let mut probe = SdpProbe::new(DESCRIPTOR);
+    let mut pending = PendingActions::new();
+    let mut result = None;
+
+    probe.start(handle).unwrap();
+    step(&mut pair, &mut air, &mut probe, &mut pending, &mut result);
+    let (_, (link, pb, request)) = air.pop_front().unwrap();
+    assert_eq!(request[2..5], [1, 0, 0x02], "an L2CAP connection request");
+    probe.abort(handle);
+    probe.start(handle).unwrap();
+    step(&mut pair, &mut air, &mut probe, &mut pending, &mut result);
+    probe.abort(handle);
+
+    let (identifier, cid) = (request[5], [request[10], request[11]]);
+    let mut refusal = vec![12, 0, 1, 0, 0x03, identifier, 8, 0, 0, 0];
+    refusal.extend(cid);
+    refusal.extend([0x04, 0, 0, 0]);
+    air.push_back((false, (link, pb, refusal)));
+    settle_steps(&mut pair, &mut air, &mut probe, &mut pending, &mut result);
+    assert_eq!(pair.a.sdp_owner(handle), None);
+}
+
 /// The channel table is full, so the first search gets no channel and no event
 /// that says so. The next one works once there is room again.
 #[test]

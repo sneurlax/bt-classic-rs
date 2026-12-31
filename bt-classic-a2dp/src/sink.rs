@@ -938,10 +938,11 @@ impl<'a> A2dpSink<'a> {
                     return Ok(());
                 }
                 LinkEvent::Disconnected { handle, reason } => {
+                    self.discovery.link_down(handle);
                     if self.handle == Some(handle) || self.handle.is_none() {
                         let _ = self.avdtp.handle_core_event(now, event);
                         self.drain_avdtp();
-                        self.reset_link();
+                        self.clear_connection_state();
                         self.emit(A2dpEvent::Disconnected { handle, reason });
                     }
                     return Ok(());
@@ -1439,8 +1440,12 @@ impl<'a> A2dpSink<'a> {
             avdtp::Event::ProtocolError { error } => self.fail(Error::Malformed(error)),
             avdtp::Event::Disconnected { .. } => {
                 // The facade emits `Disconnected` once from the ACL link event;
-                // the session has already reset its own state.
-                self.reset_link();
+                // the session has already reset its own state. Abort any active
+                // SDP discovery so a later link can still run one.
+                if let Some(handle) = self.handle {
+                    self.discovery.abort(handle);
+                }
+                self.clear_connection_state();
             }
             _ => {}
         }
@@ -2237,11 +2242,6 @@ impl<'a> A2dpSink<'a> {
         self.initiated = false;
         self.remote_record = None;
         self.state = self.resting_state();
-    }
-
-    fn reset_link(&mut self) {
-        self.discovery.reset();
-        self.clear_connection_state();
     }
 
     /// Returns the state the sink rests in when no stream is active.
@@ -3582,6 +3582,48 @@ mod tests {
         assert!(matches!(
             sink.poll_event(),
             Some(A2dpEvent::Error(Error::Sdp(_)))
+        ));
+    }
+
+    #[test]
+    fn avdtp_disconnect_aborts_active_discovery_so_next_link_can_discover() {
+        let mut sink = sink_with::<16>(SinkConfig::default());
+        sink.listen(Instant::ZERO).unwrap();
+        let first = ConnHandle::new(1).unwrap();
+        let second = ConnHandle::new(2).unwrap();
+        sink.handle_core_event(
+            Instant::ZERO,
+            &Event::Connected {
+                handle: first,
+                addr: BdAddr::new([1, 0, 0, 0, 0, 0]),
+                role: bt_core::Role::Peripheral,
+                encryption: Default::default(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            sink.poll_action(),
+            Some(L2capAction::SdpConnect { handle }) if handle == first
+        ));
+        sink.handle_avdtp_event(avdtp::Event::Disconnected {
+            handle: first,
+            reason: bt_core::Status::REMOTE_USER_TERMINATED_CONNECTION,
+        });
+        assert!(!sink.discovery.is_active());
+
+        sink.handle_core_event(
+            Instant::ZERO,
+            &Event::Connected {
+                handle: second,
+                addr: BdAddr::new([2, 0, 0, 0, 0, 0]),
+                role: bt_core::Role::Peripheral,
+                encryption: Default::default(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            sink.poll_action(),
+            Some(L2capAction::SdpConnect { handle }) if handle == second
         ));
     }
 

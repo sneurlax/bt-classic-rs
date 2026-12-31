@@ -1,8 +1,9 @@
 mod support;
 
 use bt_classic_core::{
-    ChannelId, ChannelState, DefaultHost, EncryptionEnabled, Event, HostConfig, L2capAction,
-    L2capChannelParams, OwnerId, PendingActions, PsmPolicy, RX_OVERRUN_LIMIT, SecurityRequirements,
+    ChannelDirection, ChannelId, ChannelState, DefaultHost, EncryptionEnabled, Event, HostConfig,
+    L2capAction, L2capChannelParams, OwnerId, PendingActions, PsmPolicy, RX_OVERRUN_LIMIT,
+    SecurityRequirements,
 };
 use bt_core::{ConnHandle, Error, Instant, PbFlag, Status};
 use support::{
@@ -392,6 +393,95 @@ fn outbound_connect_rejects_an_invalid_psm() {
     assert!(
         stack.poll_acl(&mut [0u8; 64]).is_none(),
         "an invalid PSM must not produce a Connection Request"
+    );
+}
+
+/// A device that never pairs can hold every channel of the host. A profile that
+/// connects meanwhile sees a refused connection, while a disconnected handle
+/// emits no synthetic close event.
+#[test]
+fn a_connect_that_finds_no_free_channel_is_reported_to_its_owner() {
+    const OWNER: OwnerId = OwnerId::new(7);
+    let mut pair = LinkPair::with_configs(672, HostConfig::default(), HostConfig::default());
+    let (now, handle) = (pair.now, pair.handle);
+    let psm = bt_classic_core::Psm::new(PSM).unwrap();
+    let policy = PsmPolicy::accepting(672);
+    pair.a.register_psm(psm, policy).unwrap();
+    pair.b.register_psm(psm, policy).unwrap();
+    for _ in 0..DefaultHost::L2CAP_CHANNEL_CAPACITY {
+        pair.b.l2cap_connect(now, handle, psm).unwrap();
+        pair.pump();
+    }
+    drain(&mut pair.a);
+
+    let mut pending = PendingActions::new();
+    let params = L2capChannelParams::basic(672);
+    pending
+        .l2cap
+        .connect_for(&mut pair.a, now, handle, PSM, params, OWNER)
+        .unwrap();
+    pending
+        .sdp
+        .connect_for(&mut pair.a, now, handle, OWNER)
+        .unwrap();
+    assert!(pending.is_empty());
+
+    let in_use: Vec<_> = pair
+        .a
+        .l2cap_channels()
+        .map(|channel| channel.local_cid)
+        .collect();
+    for failed in [PSM, 0x0001] {
+        let routed = pair.a.poll_routed_event().unwrap();
+        assert_eq!(routed.owner, Some(OWNER));
+        let Event::L2capChannelClosed {
+            handle: link,
+            cid,
+            psm,
+            direction,
+            reason,
+        } = routed.event
+        else {
+            panic!("{:?}", routed.event);
+        };
+        assert_eq!((link, psm), (handle, failed));
+        assert_eq!(direction, ChannelDirection::Outbound);
+        assert_eq!(reason, Status::MEMORY_CAPACITY_EXCEEDED);
+        assert!(!in_use.contains(&cid));
+    }
+    assert!(pair.a.poll_event().is_none());
+
+    // An unowned connect on a PSM owned by a facade inherits the PSM owner.
+    const PSM_OWNER: OwnerId = OwnerId::new(11);
+    let owned_psm = bt_classic_core::Psm::new(0x1005).unwrap();
+    pair.a
+        .register_psm_for(owned_psm, PSM_OWNER, policy)
+        .unwrap();
+    pending
+        .l2cap
+        .connect(&mut pair.a, now, handle, owned_psm.get(), params)
+        .unwrap();
+    let inherited = pair.a.poll_routed_event().unwrap();
+    assert_eq!(inherited.owner, Some(PSM_OWNER));
+    assert!(matches!(
+        inherited.event,
+        Event::L2capChannelClosed {
+            handle: link,
+            psm,
+            direction: ChannelDirection::Outbound,
+            reason: Status::MEMORY_CAPACITY_EXCEEDED,
+            ..
+        } if link == handle && psm == owned_psm.get()
+    ));
+
+    // A direct report for a handle that is not connected does nothing, and
+    // `sdp_connect_for` still returns `NotFound` for an unconnected handle.
+    let missing = ConnHandle::new(0x0099).unwrap();
+    pair.a.l2cap_connect_failed(missing, psm, OWNER);
+    assert!(pair.a.poll_event().is_none());
+    assert_eq!(
+        pair.a.sdp_connect_for(now, missing, OWNER),
+        Err(Error::NotFound)
     );
 }
 

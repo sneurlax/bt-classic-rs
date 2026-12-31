@@ -553,6 +553,13 @@ step(now) {
   use them. The `audio_source` example hit this after an AVRCP SDP failure,
   when the AVRCP control-channel connect was deferred while the SDP channel was
   still closing.
+- **No free channel:** another device can hold every L2CAP channel, even if it
+  never pairs. A connect that finds no free channel, or no place in its connect
+  queue, is not an error: its owner gets `L2capChannelClosed` with the reason
+  `MEMORY_CAPACITY_EXCEEDED`, as if the peer had refused the connection. An
+  application that retries after that failure must wait on a backoff timer
+  instead of reconnecting immediately in the failure handler, which would keep
+  the async runner looping without pausing.
 - **PSM registration requires `Ready`:** `Host::register_psm` calls
   `require_ready` and returns `Error::NotInitialized` before initialization
   completes. Register PSMs from `Application::service` after the `Event::Ready`

@@ -38,6 +38,12 @@ impl<
         if self.sdp.has_client(handle) {
             return Err(Error::WouldBlock);
         }
+        if self.gap.connection(handle).is_none() {
+            return Err(Error::NotFound);
+        }
+        if !self.sdp.has_free_client_slot() {
+            return Err(Error::NoResources);
+        }
         let cid = self.l2cap.connect(handle, SDP_PSM, now)?;
         if owner != OwnerId::UNOWNED
             && let Err(error) = self.l2cap.set_channel_owner(cid, owner)

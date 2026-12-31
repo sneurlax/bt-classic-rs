@@ -201,6 +201,15 @@ impl HostOps for FakeStack {
         Ok(cid())
     }
 
+    fn l2cap_connect_failed(
+        &mut self,
+        _handle: ConnHandle,
+        _psm: bt_classic_core::Psm,
+        _owner: OwnerId,
+    ) {
+        unreachable!()
+    }
+
     fn l2cap_accept_with_params(
         &mut self,
         _cid: ChannelId,

@@ -756,6 +756,11 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
     }
 
     #[must_use]
+    pub(crate) fn has_free_client_slot(&self) -> bool {
+        self.clients.iter().any(Option::is_none) || self.clients.len() < MAX_CONNECTIONS
+    }
+
+    #[must_use]
     pub(crate) fn has_client(&self, handle: ConnHandle) -> bool {
         self.client_index(handle).is_some()
     }

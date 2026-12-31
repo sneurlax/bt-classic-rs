@@ -26,7 +26,8 @@
 //! PCM is 8 kHz, 8-bit mono. A Headset or Audio Gateway consumes captured
 //! samples with [`HspFacade::write_pcm`] and reads received samples with
 //! [`HspFacade::read_pcm`]. The controller performs CVSD coding; the profile
-//! only buffers and paces the HCI payload.
+//! buffers and paces the samples, and converts them to the sample size of the
+//! voice setting.
 //!
 //! # Related crates
 //!
@@ -76,11 +77,10 @@ pub type Rfcomm = RfcommSession<8, 1024, 1024, 16>;
 /// suggested length: 1024 samples is 128 ms of 8 kHz audio.
 pub const DEFAULT_PCM_SAMPLES: usize = 1024;
 
-/// Default number of samples carried by one SCO packet.
+/// Default number of octets carried by one SCO packet.
 ///
-/// Sixty samples are 7.5 ms at 8 kHz, which matches the common HV3 payload
-/// size. The profile clamps this to the PCM ring and to the
-/// `SCO_PACKET` capacity of the facade.
+/// Sixty octets are 30 samples, or 3.75 ms at 8 kHz. The profile clamps this to
+/// the PCM ring and to the `SCO_PACKET` capacity of the facade.
 pub const DEFAULT_SCO_PACKET: usize = 60;
 
 /// Default application event queue capacity.
@@ -144,7 +144,7 @@ pub struct HspConfig {
     pub microphone_gain: u8,
     /// Accept inbound SCO/eSCO requests automatically.
     pub accept_sco: bool,
-    /// Samples carried by one SCO packet. The profile clamps this to the
+    /// Octets carried by one SCO packet. The profile clamps this to the
     /// facade's `SCO_PACKET` capacity.
     pub sco_packet_len: u16,
     /// Maximum SDP response size requested during discovery.

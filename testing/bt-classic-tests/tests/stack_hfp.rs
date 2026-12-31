@@ -1288,6 +1288,52 @@ fn ringback_audio_stays_open_until_the_call_ends() {
 }
 
 #[test]
+fn reconnecting_on_the_same_link_enables_caller_id_again() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    harness.hands_free.disconnect(harness.pair.now).unwrap();
+    harness.drive();
+    assert!(!harness.agent.is_connected());
+
+    harness.at_trace.clear();
+    harness
+        .hands_free
+        .connect(harness.pair.now, PEER_B)
+        .unwrap();
+    harness.wait_for_slc();
+    for command in [&b"AT+CLIP=1"[..], b"AT+CCWA=1", b"AT+NREC=0", b"AT+CMEE=1"] {
+        assert!(
+            harness.at_position(AtOrigin::HandsFree, command).is_some(),
+            "{:?} is missing",
+            String::from_utf8_lossy(command)
+        );
+    }
+}
+
+/// HFP 1.6 section 4.23: the request for caller ID ends with the connection.
+#[test]
+fn the_gateway_forgets_the_caller_id_request_with_the_connection() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let number = PhoneNumber::from_bytes(b"+331234").unwrap();
+    harness.agent.clip(now, number).unwrap();
+    harness.hands_free.disconnect(now).unwrap();
+    harness.drive();
+
+    // This time the gateway does not get the request.
+    harness.suppress_agent_input = Some(b"AT+CLIP=1".to_vec());
+    harness.at_trace.clear();
+    harness.hands_free.connect(now, PEER_B).unwrap();
+    harness.drive_until_line(AtOrigin::HandsFree, b"AT+CLIP=1");
+    assert!(harness.agent.is_connected());
+    assert_eq!(
+        harness.agent.clip(now, number),
+        Err(bt_classic_hfp::Error::UnexpectedState)
+    );
+}
+
+#[test]
 fn security_is_required_before_discovery() {
     let mut config = HfpConfig::hands_free();
     config.security = Some(SecurityRequirements::encrypted());

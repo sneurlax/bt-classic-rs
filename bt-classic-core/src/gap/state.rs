@@ -512,6 +512,45 @@ impl DeviceEntry {
     }
 }
 
+/// Security state accumulated for a pending link before `Connection Complete`
+/// arrives (for example when `SecurityConfig::authentication` triggers pairing
+/// during `Create Connection`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreConnectionSecurity {
+    pub addr: BdAddr,
+    pub security: SecurityState,
+    pub local_io_capability: Option<IoCapabilities>,
+    pub local_authentication_requirements: Option<AuthenticationRequirements>,
+    pub local_oob_data_present: Option<OobDataPresent>,
+    pub remote_io_capability: Option<u8>,
+    pub remote_oob_data_present: bool,
+    pub remote_authentication_requirements: AuthenticationRequirements,
+}
+
+impl PreConnectionSecurity {
+    pub const fn new(addr: BdAddr) -> Self {
+        Self {
+            addr,
+            security: SecurityState::NONE,
+            local_io_capability: None,
+            local_authentication_requirements: None,
+            local_oob_data_present: None,
+            remote_io_capability: None,
+            remote_oob_data_present: false,
+            remote_authentication_requirements: AuthenticationRequirements::NONE,
+        }
+    }
+
+    pub fn clear_pairing_attempt(&mut self) {
+        self.local_io_capability = None;
+        self.local_authentication_requirements = None;
+        self.local_oob_data_present = None;
+        self.remote_io_capability = None;
+        self.remote_oob_data_present = false;
+        self.remote_authentication_requirements = AuthenticationRequirements::NONE;
+    }
+}
+
 /// GAP state owned by a [`crate::Host`].
 pub(crate) struct GapState<
     const MAX_CONNECTIONS: usize,
@@ -527,6 +566,7 @@ pub(crate) struct GapState<
     /// much later.
     pub cancelled_connects: Vec<PendingConnect, MAX_CONNECTIONS>,
     pub pending_incoming: Vec<PendingIncoming, MAX_CONNECTIONS>,
+    pub pre_connection_security: Vec<PreConnectionSecurity, MAX_CONNECTIONS>,
     pub pending_remote_name: Option<PendingRemoteName>,
     pub remote_name_result: RemoteNameResult,
     pub pending_security: Vec<PendingSecurityRequest, MAX_PENDING_SECURITY>,
@@ -550,6 +590,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_DEVICES: usize>
             pending_connects: Vec::new(),
             cancelled_connects: Vec::new(),
             pending_incoming: Vec::new(),
+            pre_connection_security: Vec::new(),
             pending_remote_name: None,
             remote_name_result: RemoteNameResult::new(),
             pending_security: Vec::new(),
@@ -672,11 +713,79 @@ impl<const MAX_CONNECTIONS: usize, const MAX_DEVICES: usize>
         let mut index = 0;
         while index < self.cancelled_connects.len() {
             if Instant::reached(now, self.cancelled_connects[index].deadline) {
-                let _ = self.cancelled_connects.swap_remove(index);
+                let expired = self.cancelled_connects.swap_remove(index);
+                if !self.has_pending_link(expired.addr) {
+                    let _ = self.take_pre_connection_security(expired.addr);
+                }
             } else {
                 index += 1;
             }
         }
+    }
+
+    #[must_use]
+    pub fn has_pending_link(&self, addr: BdAddr) -> bool {
+        self.pending_connects.iter().any(|p| p.addr == addr)
+            || self.cancelled_connects.iter().any(|p| p.addr == addr)
+            || self.pending_incoming.iter().any(|p| p.addr == addr)
+    }
+
+    pub fn pre_connection_security(&self, addr: BdAddr) -> Option<&PreConnectionSecurity> {
+        if !self.has_pending_link(addr) {
+            return None;
+        }
+        self.pre_connection_security
+            .iter()
+            .find(|entry| entry.addr == addr)
+    }
+
+    pub fn pre_connection_security_mut(
+        &mut self,
+        addr: BdAddr,
+    ) -> Option<&mut PreConnectionSecurity> {
+        if !self.has_pending_link(addr) {
+            return None;
+        }
+        self.pre_connection_security
+            .iter_mut()
+            .find(|entry| entry.addr == addr)
+    }
+
+    pub fn pre_connection_security_mut_or_insert(
+        &mut self,
+        addr: BdAddr,
+    ) -> Option<&mut PreConnectionSecurity> {
+        if !self.has_pending_link(addr) {
+            return None;
+        }
+        let mut index = 0;
+        while index < self.pre_connection_security.len() {
+            let entry_addr = self.pre_connection_security[index].addr;
+            if !self.has_pending_link(entry_addr) {
+                let _ = self.pre_connection_security.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        if let Some(index) = self
+            .pre_connection_security
+            .iter()
+            .position(|entry| entry.addr == addr)
+        {
+            return self.pre_connection_security.get_mut(index);
+        }
+        self.pre_connection_security
+            .push(PreConnectionSecurity::new(addr))
+            .ok()?;
+        self.pre_connection_security.last_mut()
+    }
+
+    pub fn take_pre_connection_security(&mut self, addr: BdAddr) -> Option<PreConnectionSecurity> {
+        let index = self
+            .pre_connection_security
+            .iter()
+            .position(|entry| entry.addr == addr)?;
+        Some(self.pre_connection_security.swap_remove(index))
     }
 
     // ---- security requests ----

@@ -309,6 +309,9 @@ pub fn print_security_notice(notice: &SecurityNotice) {
         } => {
             println!("security action {action:?} for {addr:?} failed: {error:?}");
         }
+        SecurityNotice::PairingRefused { addr } => {
+            println!("refused to pair {addr} again: it has a bond, see SecurityManager::forget");
+        }
         SecurityNotice::AuthenticatedUnencrypted { handle, ready } => {
             println!(
                 "link {handle:?} is authenticated without encryption (ready: {ready}); \

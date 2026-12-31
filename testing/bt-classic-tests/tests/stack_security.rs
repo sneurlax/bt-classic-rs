@@ -9,7 +9,7 @@ use bt_classic_core::{
 use bt_core::{
     AuthenticationRequirements, BdAddr, ClassOfDevice, ConnHandle, Duration, Error, Instant,
     IoCapabilities, IoCapabilityNegativeReplyReason, LinkKey, LinkKeyType, Passkey, PbFlag,
-    PinCode, Status, hci::codes::op,
+    PinCode, Role, Status, hci::codes::op,
 };
 use support::{
     fake_controller::FakeController,
@@ -102,6 +102,7 @@ fn link_key_request_before_connection_is_answered_and_notified() {
                     key: reported,
                     key_type,
                     bonded,
+                    peer_keeps_key: None,
                     security: SecurityState::NONE,
                 }
             );
@@ -705,6 +706,101 @@ fn security_manager_returns_a_link_key_that_meets_the_level() {
     let packet = encode(&command);
     assert_eq!(&packet[3..9], &PEER.octets());
     assert_eq!(&packet[9..25], key.as_bytes());
+}
+
+/// Hands the events of `stack` to `security` and lets it answer.
+fn serve(stack: &mut DefaultHost, security: &mut SecurityManager, now: Instant) {
+    for _ in 0..100 {
+        let Some(event) = stack.poll_event() else {
+            security.service(now, stack);
+            return;
+        };
+        if let Event::Connected { handle, .. } = event {
+            security.on_connected(handle);
+        }
+        security.handle_event(&event);
+    }
+    panic!("the events do not end");
+}
+
+/// A device without Secure Simple Pairing connects again and still has the key
+/// from its PIN pairing. The controller asks for the key before the host knows
+/// the features of the device, which can even arrive after the encryption.
+#[test]
+fn security_manager_reconnects_a_bonded_peer_without_ssp() {
+    let psm = bt_classic_core::Psm::new(0x0003).unwrap();
+    for features_follow in [op::LINK_KEY_REQUEST_REPLY, op::READ_ENCRYPTION_KEY_SIZE] {
+        let now = Instant::from_micros(0);
+        let controller = FakeController::default();
+        let mut stack = initialized_with(&controller, HostConfig::default(), now);
+        stack
+            .register_psm(
+                psm,
+                PsmPolicy::accepting(672)
+                    .with_security(SecurityRequirements::at_level(SecurityLevel::Level2)),
+            )
+            .unwrap();
+        let handle = ConnHandle::new(16).unwrap();
+        let bond =
+            StoredLinkKey::with_type(PEER, LinkKey::new([0x5a; 16]), LinkKeyType::Combination);
+        let mut security = SecurityManager::new(PinCode::DEFAULT);
+        security.store_link_key(bond).unwrap();
+
+        stack.connect(now, PEER).unwrap();
+        for _ in 0..30 {
+            serve(&mut stack, &mut security, now);
+            let Some(command) = stack.poll_command() else {
+                break;
+            };
+            let opcode = command.opcode();
+            let status = Status::SUCCESS;
+            match opcode {
+                op::ROLE_DISCOVERY => {
+                    controller.role_discovery_complete(&mut stack, now, handle, Role::Central);
+                }
+                op::READ_ENCRYPTION_KEY_SIZE => {
+                    let [low, high] = handle.raw().to_le_bytes();
+                    controller.command_complete(&mut stack, now, opcode, &[0, low, high, 16]);
+                }
+                op::LINK_KEY_REQUEST_REPLY => {
+                    assert_eq!(&encode(&command)[9..25], bond.key.as_bytes());
+                    controller.command_complete(&mut stack, now, opcode, &[0]);
+                    controller.authentication_complete(&mut stack, now, status, handle);
+                }
+                _ => controller.command_status(&mut stack, now, opcode, status),
+            }
+            match opcode {
+                op::CREATE_CONNECTION => {
+                    controller
+                        .connection_complete(&mut stack, now, status, handle, PEER, 0x01, false);
+                }
+                op::AUTHENTICATION_REQUESTED => controller.link_key_request(&mut stack, now, PEER),
+                op::SET_CONNECTION_ENCRYPTION => {
+                    let cipher = EncryptionEnabled::On;
+                    controller.encryption_change(&mut stack, now, status, handle, cipher);
+                }
+                _ => {}
+            }
+            if opcode == features_follow {
+                if features_follow == op::READ_ENCRYPTION_KEY_SIZE {
+                    // Before features arrive, L2CAP must already accept a
+                    // Level 2 channel on the legacy Combination key once ready.
+                    serve(&mut stack, &mut security, now);
+                    assert!(security.is_ready(), "{:?}", security.stage());
+                    assert!(stack.l2cap_connect(now, handle, psm).is_ok());
+                }
+                let features = [0x11; 8];
+                controller.read_remote_supported_features_complete(
+                    &mut stack, now, status, handle, features,
+                );
+            }
+        }
+        assert!(security.is_ready(), "{:?}", security.stage());
+        assert_eq!(security.link_key(PEER).unwrap().key, bond.key);
+        if features_follow == op::LINK_KEY_REQUEST_REPLY {
+            assert!(stack.l2cap_connect(now, handle, psm).is_ok());
+        }
+    }
 }
 
 #[test]
@@ -2356,6 +2452,7 @@ fn security_manager_answers_two_reconnecting_peers_with_their_own_keys() {
         Some(
             StoredLinkKey::with_type(PEER, first_key, LinkKeyType::AuthenticatedCombination)
                 .with_bonded(false)
+                .with_peer_keeps_key(Some(false))
         )
     );
     assert_eq!(
@@ -2363,6 +2460,7 @@ fn security_manager_answers_two_reconnecting_peers_with_their_own_keys() {
         Some(
             StoredLinkKey::with_type(PEER_TWO, second_key, LinkKeyType::AuthenticatedCombination)
                 .with_bonded(false)
+                .with_peer_keeps_key(Some(false))
         )
     );
 
@@ -2639,4 +2737,719 @@ fn security_manager_reinitiates_authentication_after_a_non_bonded_failure() {
     security.service(later, &mut stack);
     assert_eq!(poll_one(&mut stack).opcode(), op::AUTHENTICATION_REQUESTED);
     assert_eq!(security.stage(), SecurityStage::Authenticating);
+}
+
+/// Connects `PEER`, which has just failed to pair and has to wait for a second,
+/// and `PEER_TWO`, which is bonded.
+fn failed_and_bonded_peer(
+    controller: &FakeController,
+    now: Instant,
+) -> (DefaultHost, SecurityManager) {
+    let mut stack = initialized_with(controller, HostConfig::default(), now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    security
+        .store_link_key(StoredLinkKey::with_type(
+            PEER_TWO,
+            LinkKey::new([0x72; 16]),
+            LinkKeyType::AuthenticatedCombination,
+        ))
+        .unwrap();
+    let handles = [31, 32].map(|raw| ConnHandle::new(raw).unwrap());
+    establish_link(&mut stack, controller, now, handles[0], PEER);
+    establish_link(&mut stack, controller, now, handles[1], PEER_TWO);
+    security.on_connected(handles[0]);
+    controller.simple_pairing_complete(&mut stack, now, Status::AUTHENTICATION_FAILURE, PEER);
+    serve(&mut stack, &mut security, now);
+    assert!(security.failed());
+    (stack, security)
+}
+
+/// A peer that has to wait asks again and again. That neither delays the answer
+/// to a bonded peer nor uses up the queue.
+#[test]
+fn security_manager_answers_a_bonded_peer_while_another_one_waits() {
+    let controller = FakeController::default();
+    let mut now = Instant::from_micros(0);
+    let (mut stack, mut security) = failed_and_bonded_peer(&controller, now);
+    for _ in 0..20 {
+        controller.link_key_request(&mut stack, now, PEER);
+        serve(&mut stack, &mut security, now);
+        assert_eq!(stack.poll_command(), None);
+    }
+    controller.link_key_request(&mut stack, now, PEER_TWO);
+    for (opcode, peer) in [
+        (op::LINK_KEY_REQUEST_REPLY, PEER_TWO),
+        (op::LINK_KEY_REQUEST_NEGATIVE_REPLY, PEER),
+    ] {
+        serve(&mut stack, &mut security, now);
+        let command = poll_one(&mut stack);
+        assert_eq!(command.opcode(), opcode);
+        assert_eq!(&encode(&command)[3..9], &peer.octets());
+        controller.command_status(&mut stack, now, opcode, Status::SUCCESS);
+        serve(&mut stack, &mut security, now);
+        assert_eq!(stack.poll_command(), None);
+        now = now.wrapping_add(Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn security_manager_keeps_the_order_of_waiting_actions() {
+    use bt_classic_core::SecurityAction;
+
+    let controller = FakeController::default();
+    let now = Instant::from_micros(0);
+    let (mut stack, mut security) = failed_and_bonded_peer(&controller, now);
+    controller.link_key_request(&mut stack, now, PEER);
+    controller.link_key_request(&mut stack, now, PEER_TWO);
+    for _ in 0..2 {
+        security.handle_event(&stack.poll_event().expect("link key request"));
+    }
+    security.disconnect(
+        ConnHandle::new(32).unwrap(),
+        bt_core::DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    // The host is busy with an answer that the application gave by itself.
+    let key = LinkKey::new([0x72; 16]);
+    stack.reply_link_key(PEER_TWO, &key, None).unwrap();
+    security.service(now, &mut stack);
+
+    let waiting = [(); 4].map(|()| security.pop_action());
+    assert!(
+        matches!(
+            waiting,
+            [
+                Some(SecurityAction::RejectLinkKey { addr: PEER, .. }),
+                Some(SecurityAction::ReplyLinkKey { addr: PEER_TWO, .. }),
+                Some(SecurityAction::Disconnect { .. }),
+                None,
+            ]
+        ),
+        "{waiting:?}"
+    );
+}
+
+/// Lets `security` answer the open prompt and returns the opcode of its answer.
+fn answer(
+    stack: &mut DefaultHost,
+    controller: &FakeController,
+    security: &mut SecurityManager,
+    now: Instant,
+) -> u16 {
+    for _ in 0..10 {
+        serve(stack, security, now);
+        let opcode = poll_one(stack).opcode();
+        if opcode != op::AUTHENTICATION_REQUESTED {
+            controller.command_complete(stack, now, opcode, &[0]);
+            return opcode;
+        }
+        controller.command_status(stack, now, opcode, Status::SUCCESS);
+    }
+    panic!("no answer");
+}
+
+/// `PEER` pairs with Just Works and these authentication requirements. Returns
+/// whether `security` agreed.
+fn just_works(
+    stack: &mut DefaultHost,
+    controller: &FakeController,
+    security: &mut SecurityManager,
+    requirements: u8,
+    key: &LinkKey,
+) -> bool {
+    let now = Instant::from_micros(0);
+    controller.io_capability_request(stack, now, PEER);
+    let opcode = answer(stack, controller, security, now);
+    assert_eq!(opcode, op::IO_CAPABILITY_REQUEST_REPLY);
+    controller.io_capability_response(stack, now, PEER, 0x03, 0x00, requirements);
+    controller.user_confirmation_request(stack, now, PEER, 123_456);
+    let agreed = answer(stack, controller, security, now) == op::USER_CONFIRMATION_REQUEST_REPLY;
+    let status = if agreed {
+        Status::SUCCESS
+    } else {
+        Status::AUTHENTICATION_FAILURE
+    };
+    controller.simple_pairing_complete(stack, now, status, PEER);
+    if agreed {
+        let key_type = LinkKeyType::UnauthenticatedCombination;
+        controller.link_key_notification(stack, now, PEER, key, key_type);
+    }
+    serve(stack, security, now);
+    agreed
+}
+
+/// A device pairs, comes back without its key and pairs again. Its bond stays
+/// when both sides asked for bonding, until the application forgets it. A device
+/// that did not ask for bonding keeps no key and has to pair every time.
+#[test]
+fn security_manager_keeps_a_bond_when_its_address_pairs_again() {
+    const NONE: u8 = 0x00;
+    const DEDICATED: u8 = 0x02;
+    const GENERAL: u8 = 0x04;
+    let now = Instant::from_micros(0);
+    let keys = [1, 2, 3].map(|octet| LinkKey::new([octet; 16]));
+    for (ours, theirs, kept) in [
+        (GENERAL, GENERAL, true),
+        (GENERAL, DEDICATED, true),
+        (DEDICATED, GENERAL, true),
+        (GENERAL, NONE, false),
+        (NONE, GENERAL, false),
+        (NONE, NONE, false),
+    ] {
+        let controller = FakeController::default();
+        let mut config = HostConfig::default();
+        config.security.authentication_requirements = AuthenticationRequirements::from_hci(ours);
+        let mut stack = initialized_with(&controller, config, now);
+        let mut security = SecurityManager::new(PinCode::DEFAULT);
+        let handle = ConnHandle::new(16).unwrap();
+        for (key, agrees) in [(&keys[0], true), (&keys[1], !kept)] {
+            establish_link(&mut stack, &controller, now, handle, PEER);
+            security.on_connected(handle);
+            let agreed = just_works(&mut stack, &controller, &mut security, theirs, key);
+            assert_eq!(agreed, agrees, "{ours} {theirs}");
+            if agreed {
+                let reason = Status::REMOTE_USER_TERMINATED_CONNECTION;
+                controller.disconnection_complete(&mut stack, now, Status::SUCCESS, handle, reason);
+                serve(&mut stack, &mut security, now);
+            }
+        }
+        if !kept {
+            continue;
+        }
+        assert_eq!(security.link_key(PEER).unwrap().key, keys[0]);
+        let refused = SecurityNotice::PairingRefused { addr: PEER };
+        assert!((0..16).any(|_| security.poll_notice() == Some(refused)));
+
+        // The user agrees. The device pairs on the same link without a wait.
+        security.forget(PEER);
+        security.retry_authentication().unwrap();
+        let agreed = just_works(&mut stack, &controller, &mut security, theirs, &keys[2]);
+        assert!(agreed);
+        assert_eq!(security.link_key(PEER).unwrap().key, keys[2]);
+    }
+}
+
+/// With `HostConfig::default()` our side asks for no bonding, so a PIN pairing
+/// emits `peer_keeps_key: Some(false)` and reconnecting with an untagged key
+/// never promotes it to `Some(true)`. A stranger with a PIN device therefore
+/// cannot lock out the real headset.
+#[test]
+fn default_host_config_never_locks_an_address_with_a_pin_pairing() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut stack = initialized_with(&controller, HostConfig::default(), now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    let handle = ConnHandle::new(16).unwrap();
+    let headset_key = LinkKey::new([0x11; 16]);
+    let stranger_key = LinkKey::new([0x22; 16]);
+    let headset_key2 = LinkKey::new([0x33; 16]);
+
+    // Real headset pairs via SSP while our host uses default NO_BONDING.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert!(just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x04,
+        &headset_key
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(false));
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Stranger pairs with a PIN and then reconnects and encrypts with it.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    controller.pin_code_request(&mut stack, now, PEER);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::PIN_CODE_REQUEST_REPLY
+    );
+    controller.link_key_notification(
+        &mut stack,
+        now,
+        PEER,
+        &stranger_key,
+        LinkKeyType::Combination,
+    );
+    serve(&mut stack, &mut security, now);
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(false));
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Reconnect and encrypt with a restored `peer_keeps_key: None` key too:
+    // because `HostConfig::default()` asks for no bonding, it stays `None`.
+    let other = BdAddr::new([0x44, 0x33, 0x22, 0x11, 0x00, 0x55]);
+    security
+        .store_link_key(StoredLinkKey::with_type(
+            other,
+            stranger_key,
+            LinkKeyType::UnauthenticatedCombination,
+        ))
+        .unwrap();
+    establish_link(&mut stack, &controller, now, handle, other);
+    security.on_connected(handle);
+    serve(&mut stack, &mut security, now);
+    controller.link_key_request(&mut stack, now, other);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::LINK_KEY_REQUEST_REPLY
+    );
+    controller.authentication_complete(&mut stack, now, Status::SUCCESS, handle);
+    controller.encryption_change_v2(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        EncryptionEnabled::OnAesCcm,
+        16,
+    );
+    serve(&mut stack, &mut security, now);
+    assert_eq!(security.link_key(other).unwrap().peer_keeps_key, None);
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Real headset comes back and pairs again without refusal.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert!(just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x04,
+        &headset_key2
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().key, headset_key2);
+}
+
+/// Replacing an unprotected bond without user confirmation keeps the address
+/// open so a stranger cannot take over the address of a non-bonding peer.
+/// Approving a deferred prompt locks the new bond once the user confirms.
+#[test]
+fn contested_unprotected_address_stays_open_until_approved() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut config = HostConfig::default();
+    config.security.authentication_requirements = AuthenticationRequirements::GENERAL_BONDING;
+    let mut stack = initialized_with(&controller, config, now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    let handle = ConnHandle::new(16).unwrap();
+    let headset_key = LinkKey::new([0x11; 16]);
+    let stranger_key = LinkKey::new([0x22; 16]);
+    let headset_key2 = LinkKey::new([0x33; 16]);
+    let approved_key = LinkKey::new([0x44; 16]);
+
+    // Real headset asks for no bonding -> stored with `Some(false)`.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert!(just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x00,
+        &headset_key
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(false));
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Stranger pairs with general bonding -> replaces key, stays `Some(false)`.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert!(just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x04,
+        &stranger_key
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(false));
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Real headset returns without key and can pair again.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert!(just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x00,
+        &headset_key2
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().key, headset_key2);
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // With Deferred user confirmation, an explicit yes promotes the replaced
+    // bond to `Some(true)`.
+    let mut policy = security.policy();
+    policy.user_confirmation = bt_classic_core::UserConfirmationPolicy::Deferred;
+    security.set_policy(policy);
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    controller.io_capability_request(&mut stack, now, PEER);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::IO_CAPABILITY_REQUEST_REPLY
+    );
+    controller.io_capability_response(&mut stack, now, PEER, 0x01, 0x00, 0x04);
+    controller.user_confirmation_request(&mut stack, now, PEER, 654_321);
+    serve(&mut stack, &mut security, now);
+    security.confirm_user_confirmation(PEER, true).unwrap();
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::USER_CONFIRMATION_REQUEST_REPLY
+    );
+    controller.simple_pairing_complete(&mut stack, now, Status::SUCCESS, PEER);
+    controller.link_key_notification(
+        &mut stack,
+        now,
+        PEER,
+        &approved_key,
+        LinkKeyType::AuthenticatedCombination,
+    );
+    serve(&mut stack, &mut security, now);
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(true));
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Now an automatic reply refuses a stranger without the key.
+    policy.user_confirmation = bt_classic_core::UserConfirmationPolicy::Accept;
+    security.set_policy(policy);
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert!(!just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x04,
+        &stranger_key
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().key, approved_key);
+}
+
+/// Peers such as BlueZ and Android never keep a debug combination key even when
+/// both sides requested bonding, so the host reports `peer_keeps_key: Some(false)`
+/// and the peer can pair again at Level 1.
+#[test]
+fn debug_combination_key_is_never_kept_as_a_protected_bond() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut config = HostConfig::default();
+    config.security.authentication_requirements = AuthenticationRequirements::GENERAL_BONDING;
+    let mut stack = initialized_with(&controller, config, now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT).with_level(SecurityLevel::Level1);
+    let handle = ConnHandle::new(16).unwrap();
+    let key1 = LinkKey::new([0x11; 16]);
+    let key2 = LinkKey::new([0x22; 16]);
+
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    controller.io_capability_request(&mut stack, now, PEER);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::IO_CAPABILITY_REQUEST_REPLY
+    );
+    controller.io_capability_response(&mut stack, now, PEER, 0x03, 0x00, 0x04);
+    controller.user_confirmation_request(&mut stack, now, PEER, 123_456);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::USER_CONFIRMATION_REQUEST_REPLY
+    );
+    controller.simple_pairing_complete(&mut stack, now, Status::SUCCESS, PEER);
+    controller.link_key_notification(&mut stack, now, PEER, &key1, LinkKeyType::DebugCombination);
+    serve(&mut stack, &mut security, now);
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(false));
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Peer returns without the debug key and pairs again without refusal.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert!(just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x04,
+        &key2
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().key, key2);
+}
+
+/// `service()` syncs both `PairingAuthorization::AppDecision` and
+/// `SecurityConfig::bondable` from the host, and `ChangedCombination` emits
+/// `peer_keeps_key: None` even under `HostConfig::default()`.
+#[test]
+fn service_syncs_app_decision_and_non_bondable_and_changed_key_keeps_none() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+
+    // AppDecision synced by service() without a prior PairingRequest event.
+    let mut config = HostConfig::default();
+    config.security.pairing_authorization = bt_classic_core::PairingAuthorization::AppDecision;
+    let mut stack = initialized_with(&controller, config, now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    let key = LinkKey::new([0x5a; 16]);
+    security
+        .store_link_key(
+            StoredLinkKey::with_type(PEER, key, LinkKeyType::AuthenticatedCombination)
+                .with_peer_keeps_key(Some(true)),
+        )
+        .unwrap();
+    security.service(now, &mut stack);
+    security.handle_event(&Event::UserConfirmationRequest {
+        addr: PEER,
+        numeric_value: 123_456,
+    });
+    assert_eq!(
+        security.pop_action(),
+        Some(bt_classic_core::SecurityAction::ReplyUserConfirmation {
+            addr: PEER,
+            accept: true,
+        })
+    );
+
+    // Non-bondable mode suppresses local_bonds even when GENERAL_BONDING is set.
+    let mut config = HostConfig::default();
+    config.security.bondable = false;
+    config.security.authentication_requirements = AuthenticationRequirements::GENERAL_BONDING;
+    let mut stack = initialized_with(&controller, config, now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    let handle = ConnHandle::new(16).unwrap();
+    security
+        .store_link_key(StoredLinkKey::with_type(
+            PEER,
+            key,
+            LinkKeyType::UnauthenticatedCombination,
+        ))
+        .unwrap();
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    serve(&mut stack, &mut security, now);
+    controller.link_key_request(&mut stack, now, PEER);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::LINK_KEY_REQUEST_REPLY
+    );
+    controller.authentication_complete(&mut stack, now, Status::SUCCESS, handle);
+    controller.encryption_change_v2(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        EncryptionEnabled::OnAesCcm,
+        16,
+    );
+    serve(&mut stack, &mut security, now);
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, None);
+
+    // ChangedCombination emits peer_keeps_key: None even under HostConfig::default().
+    let mut stack = initialized_with(&controller, HostConfig::default(), now);
+    controller.link_key_notification(&mut stack, now, PEER, &key, LinkKeyType::ChangedCombination);
+    assert!(matches!(
+        stack.poll_event(),
+        Some(Event::LinkKeyNotification {
+            peer_keeps_key: None,
+            ..
+        })
+    ));
+}
+
+/// With GENERAL_BONDING, a PIN pairing starts as `peer_keeps_key: None`, turns
+/// into `Some(true)` once the peer encrypts a later link with it, and then
+/// refuses a stranger without the key.
+#[test]
+fn pin_pairing_with_general_bonding_protects_after_first_reuse() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut config = HostConfig::default();
+    config.security.authentication_requirements = AuthenticationRequirements::GENERAL_BONDING;
+    let mut stack = initialized_with(&controller, config, now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    let handle = ConnHandle::new(16).unwrap();
+    let key = LinkKey::new([0x31; 16]);
+
+    // First connection: PIN pairing emits peer_keeps_key: None.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    controller.pin_code_request(&mut stack, now, PEER);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::PIN_CODE_REQUEST_REPLY
+    );
+    controller.link_key_notification(&mut stack, now, PEER, &key, LinkKeyType::Combination);
+    serve(&mut stack, &mut security, now);
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, None);
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Second connection: legacy peer encrypts with the stored key -> Some(true).
+    stack.connect(now, PEER).unwrap();
+    let _ = poll_one(&mut stack);
+    controller.command_status(&mut stack, now, op::CREATE_CONNECTION, Status::SUCCESS);
+    controller.connection_complete(&mut stack, now, Status::SUCCESS, handle, PEER, 0x01, false);
+    while let Some(cmd) = stack.poll_command() {
+        if cmd.opcode() == op::ROLE_DISCOVERY {
+            controller.role_discovery_complete(&mut stack, now, handle, Role::Central);
+        } else {
+            controller.command_status(&mut stack, now, cmd.opcode(), Status::SUCCESS);
+        }
+    }
+    serve(&mut stack, &mut security, now);
+    security.on_connected(handle);
+    serve(&mut stack, &mut security, now);
+    controller.link_key_request(&mut stack, now, PEER);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::LINK_KEY_REQUEST_REPLY
+    );
+    controller.authentication_complete(&mut stack, now, Status::SUCCESS, handle);
+    controller.encryption_change_v2(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        EncryptionEnabled::OnE0,
+        16,
+    );
+    serve(&mut stack, &mut security, now);
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(true));
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Third connection: stranger without the key gets refused on PIN.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    controller.pin_code_request(&mut stack, now, PEER);
+    assert_eq!(
+        answer(&mut stack, &controller, &mut security, now),
+        op::PIN_CODE_REQUEST_NEGATIVE_REPLY
+    );
+}
+
+/// Pre-connection SSP (`SecurityConfig::authentication = true`) preserves the
+/// peer's `NO_BONDING` flag and `bonded` state across `Connection Complete` so
+/// a non-bonding peer is not promoted to `Some(true)` on its first link.
+#[test]
+fn pre_connection_ssp_keeps_peer_no_bonding_flag() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut config = HostConfig::default();
+    config.security.authentication = true;
+    config.security.authentication_requirements = AuthenticationRequirements::GENERAL_BONDING;
+    let mut stack = initialized_with(&controller, config, now);
+    let mut security = SecurityManager::new(PinCode::DEFAULT);
+    let handle = ConnHandle::new(16).unwrap();
+    let key1 = LinkKey::new([0x41; 16]);
+    let key2 = LinkKey::new([0x42; 16]);
+
+    // Outbound connect triggers SSP before Connection Complete.
+    stack.connect(now, PEER).unwrap();
+    let cmd = poll_one(&mut stack);
+    assert_eq!(cmd.opcode(), op::CREATE_CONNECTION);
+    controller.command_status(&mut stack, now, op::CREATE_CONNECTION, Status::SUCCESS);
+    assert!(just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x00,
+        &key1
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(false));
+
+    // Connection Complete + Encryption on that same first link keep Some(false).
+    controller.connection_complete(&mut stack, now, Status::SUCCESS, handle, PEER, 0x01, false);
+    serve(&mut stack, &mut security, now);
+    security.on_connected(handle);
+    controller.encryption_change_v2(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        EncryptionEnabled::OnAesCcm,
+        16,
+    );
+    serve(&mut stack, &mut security, now);
+    assert_eq!(security.link_key(PEER).unwrap().peer_keeps_key, Some(false));
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        handle,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    serve(&mut stack, &mut security, now);
+
+    // Second connection: the non-bonding peer pairs again without refusal.
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    assert!(just_works(
+        &mut stack,
+        &controller,
+        &mut security,
+        0x00,
+        &key2
+    ));
+    assert_eq!(security.link_key(PEER).unwrap().key, key2);
 }

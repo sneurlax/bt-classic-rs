@@ -523,12 +523,16 @@ Request` from that peer's own entry (Vol 4 Part E §7.7.24, Vol 3 Part C §6.5).
 `bonded` is true when either side's `Authentication_Requirements` requested
 dedicated or general bonding; application-seeded keys default to bonded. The
 store retains up to `MAX_STORED_LINK_KEYS` (8) peers; a new peer evicts the
-least-recently used non-bonded entry first, so a transient pairing cannot evict
-a persisted bond, and falls back to the least-recently used bond only when every
-entry is bonded. Re-pairing or re-seeding an existing peer refreshes its
-recency. The
+least-recently used non-bonded entry first, then the least-recently used entry
+whose peer is not known to keep the key (`peer_keeps_key != Some(true)`), and
+finally the least-recently used kept bond when every stored entry is one.
+Re-pairing or re-seeding an existing peer refreshes its recency. The
 key is offered only when `link_key_meets_level` accepts its type for the active
-level and the peer's `remote_supports_ssp` column. The active level is the
+level and the peer's `remote_supports_ssp` column. The controller can ask for
+the key before the host has read the peer's features. While they are unknown, a
+`Combination` key counts as the key of a non-SSP peer, because only a pairing
+without SSP yields that type. Readiness follows the same rule, since the features
+can also arrive after the encryption. The active level is the
 configured `SecurityLevel`, raised by the most recent `Event::SecurityRequired`
 requirements (a MITM requirement implies Level 3) only when that request's
 address matches the tracked link; requirements learned for one peer never
@@ -558,6 +562,8 @@ authentication/link key or after 5 minutes without another failure. The manager
 learns the peer address from `Event::Connected` (for a tracked handle),
 `Event::SecurityRequired`, and `AuthenticationComplete`/`LinkKeyNotification`,
 so forward those events to it for the backoff to apply across reconnections.
+Replies to other peers do not wait while the host has room for their prompts
+(8 at a time).
 
 `SecurityManager::store_link_key(StoredLinkKey::new(addr, key))` seeds a key
 with an unknown type, so it only satisfies Level 0/1 (the levels that do not
@@ -571,6 +577,45 @@ the type it replaces, matching `SecurityState`, and refreshes the manager's
 snapshot and stage through the event's `SecurityState` so a downgraded key can
 move a ready link to `Failed` and an upgraded key can recover
 `Failure`/unready states.
+
+Any device can use the address of a bonded one, and an automatic reply asks
+nobody. `UserConfirmationPolicy::Accept`, `PasskeyPolicy::Fixed` and the PIN
+therefore refuse a pairing that would replace a bond which the peer keeps too
+and which is good enough for the configured level. `StoredLinkKey::peer_keeps_key`
+tells whether the peer keeps it:
+
+- After Secure Simple Pairing it is `Some(true)` when both sides requested
+  bonding (except for a `DebugCombination` key, which peers such as BlueZ and
+  Android do not store), and `Some(false)` when one of them did not. That side
+  may drop the key with the link, so it can always pair again.
+  `HostConfig::default()` requests no bonding, so pairings emit `Some(false)`
+  (including PIN pairings) and `service` does not promote restored `None` keys
+  while the host asks for no bonding; set
+  `SecurityConfig::authentication_requirements` to bond.
+- After a pairing with a PIN while our side requests bonding, and for
+  `StoredLinkKey::new` and `with_type`, it is `None`. It becomes `Some(true)`
+  for a bonded entry when our side requests bonding and the peer has encrypted
+  a later link with the key. To protect a restored bond from the start, save the
+  field with the key and restore it with `with_peer_keeps_key`.
+- A pairing that replaces a stored key of the same address stores `Some(false)`
+  unless the user approved a deferred prompt, the application decides
+  (`AppDecision`), or the peer first proved a kept bond on the tracked link. A
+  contested address therefore stays open until `forget(addr)`, rather than
+  locking out the original device.
+
+The manager reports the refusal as `SecurityNotice::PairingRefused { addr }`. The
+peer has lost its key, or another device uses its address. Ask the user. To let
+the peer pair, call `forget(addr)`, which also ends its backoff (and turns a
+queued refusal into the configured positive reply if it has not been sent yet),
+and then `retry_authentication()` once the failed attempt has completed if the
+link is still up. The manager refuses nothing
+when the peer has shown on the tracked link that it has the key, or with
+`PairingAuthorization::AppDecision`, where the application decides about each
+`Event::PairingRequest`; `link_key(addr)` tells whether the peer has a bond. A
+peer whose bond is good enough for the configured level can also be refused when
+it opens a stricter service first. A displayed passkey
+(`SecurityNotice::UserPasskeyNotification`) needs no reply, so a pairing with one
+replaces the bond.
 
 Vol 4 Part E §7.7.24 states that the host is responsible for remembering the
 key type before a link-key change. A reused stored bond does not produce a new

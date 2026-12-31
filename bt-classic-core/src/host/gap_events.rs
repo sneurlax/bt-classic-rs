@@ -268,6 +268,7 @@ impl<
         } else {
             None
         };
+        let pre_security = self.gap.take_pre_connection_security(addr);
 
         if !status.is_success() {
             warn!(
@@ -373,14 +374,14 @@ impl<
             return Ok(());
         }
 
-        let security = SecurityState {
-            encryption,
-            // The Connection Complete event carries no key size. The key size
-            // stays unknown until the automatic `Read Encryption Key Size`
-            // query queued below or a v2 Encryption Change reports it.
-            key_size: 0,
-            ..SecurityState::NONE
-        };
+        let mut security = pre_security
+            .map(|pre| pre.security)
+            .unwrap_or(SecurityState::NONE);
+        security.encryption = encryption;
+        // The Connection Complete event carries no key size. The key size
+        // stays unknown until the automatic `Read Encryption Key Size`
+        // query queued below or a v2 Encryption Change reports it.
+        security.key_size = 0;
         let connection = Connection {
             handle,
             addr,
@@ -389,12 +390,15 @@ impl<
             security,
             security_procedure: None,
             pairing_authorized: false,
-            local_io_capability: None,
-            local_authentication_requirements: None,
-            local_oob_data_present: None,
-            remote_io_capability: None,
-            remote_oob_data_present: false,
-            remote_authentication_requirements: AuthenticationRequirements::NONE,
+            local_io_capability: pre_security.and_then(|pre| pre.local_io_capability),
+            local_authentication_requirements: pre_security
+                .and_then(|pre| pre.local_authentication_requirements),
+            local_oob_data_present: pre_security.and_then(|pre| pre.local_oob_data_present),
+            remote_io_capability: pre_security.and_then(|pre| pre.remote_io_capability),
+            remote_oob_data_present: pre_security.is_some_and(|pre| pre.remote_oob_data_present),
+            remote_authentication_requirements: pre_security
+                .map(|pre| pre.remote_authentication_requirements)
+                .unwrap_or(AuthenticationRequirements::NONE),
             oob_reinitiate: false,
             features: None,
             extended_features: [None; MAX_FEATURE_PAGE as usize + 1],
@@ -767,6 +771,7 @@ impl<
         if status.is_success() {
             connection.features = Some(features);
             connection.sync_remote_ssp_support();
+            self.sync_l2cap_security(handle);
         }
 
         self.advance_link_info(handle, LinkInfoStage::Features, status.is_success());
@@ -813,6 +818,10 @@ impl<
                 page
             }
         };
+
+        if success && page_number == expected_page {
+            self.sync_l2cap_security(handle);
+        }
 
         self.advance_link_info(
             handle,

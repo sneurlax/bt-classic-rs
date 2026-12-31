@@ -205,6 +205,10 @@ impl<
             connection.local_io_capability = Some(caps);
             connection.local_authentication_requirements = Some(authentication_requirements);
             connection.local_oob_data_present = Some(oob_data_present);
+        } else if let Some(pre) = self.gap.pre_connection_security_mut_or_insert(addr) {
+            pre.local_io_capability = Some(caps);
+            pre.local_authentication_requirements = Some(authentication_requirements);
+            pre.local_oob_data_present = Some(oob_data_present);
         }
         Ok(())
     }
@@ -399,6 +403,15 @@ impl<
                     .security
                     .key_type
                     .is_some_and(link_key_type_is_authenticated);
+        } else if let Some(pre) = self.gap.pre_connection_security_mut_or_insert(addr) {
+            if key_type.is_some() {
+                pre.security.key_type = key_type;
+            }
+            pre.security.mitm_protected = pre.security.authenticated
+                && pre
+                    .security
+                    .key_type
+                    .is_some_and(link_key_type_is_authenticated);
         }
         Ok(())
     }
@@ -552,6 +565,8 @@ impl<
         // earlier attempt on this link must not judge this pairing.
         if let Some(connection) = self.gap.connection_mut_by_addr(addr) {
             connection.clear_pairing_attempt();
+        } else if let Some(pre) = self.gap.pre_connection_security_mut(addr) {
+            pre.clear_pairing_attempt();
         }
         self.consume_pairing_authentication_requirements(addr);
         if self.gate_pairing(addr, SecurityRequestKind::PinCode) {
@@ -639,8 +654,15 @@ impl<
         addr: BdAddr,
         local_io_capability: IoCapabilities,
     ) -> Option<IoCapabilityNegativeReplyReason> {
-        let connection = self.gap.connection_by_addr(addr)?;
-        let remote_requirements = connection.remote_authentication_requirements;
+        let remote_requirements = self
+            .gap
+            .connection_by_addr(addr)
+            .map(|connection| connection.remote_authentication_requirements)
+            .or_else(|| {
+                self.gap
+                    .pre_connection_security(addr)
+                    .map(|pre| pre.remote_authentication_requirements)
+            })?;
         if !self.config.security.bondable && remote_requirements.request_bonding() {
             return Some(IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
         }
@@ -679,16 +701,28 @@ impl<
         local_oob_data: bool,
         local_requirements: AuthenticationRequirements,
     ) -> Option<AssociationModel> {
-        let connection = self.gap.connection_by_addr(addr)?;
+        let (remote_io_capability, remote_oob_data_present, remote_authentication_requirements) =
+            if let Some(connection) = self.gap.connection_by_addr(addr) {
+                (
+                    connection.remote_io_capability,
+                    connection.remote_oob_data_present,
+                    connection.remote_authentication_requirements,
+                )
+            } else {
+                let pre = self.gap.pre_connection_security(addr)?;
+                (
+                    pre.remote_io_capability,
+                    pre.remote_oob_data_present,
+                    pre.remote_authentication_requirements,
+                )
+            };
         association_model(
             local_io_capability,
             local_oob_data,
             local_requirements,
-            connection
-                .remote_io_capability
-                .and_then(IoCapabilities::from_hci),
-            connection.remote_oob_data_present,
-            connection.remote_authentication_requirements,
+            remote_io_capability.and_then(IoCapabilities::from_hci),
+            remote_oob_data_present,
+            remote_authentication_requirements,
         )
     }
 
@@ -727,6 +761,10 @@ impl<
                     connection.local_authentication_requirements =
                         Some(authentication_requirements);
                     connection.local_oob_data_present = Some(oob_data_present);
+                } else if let Some(pre) = self.gap.pre_connection_security_mut_or_insert(addr) {
+                    pre.local_io_capability = Some(capability);
+                    pre.local_authentication_requirements = Some(authentication_requirements);
+                    pre.local_oob_data_present = Some(oob_data_present);
                 }
                 debug!(
                     "security",
@@ -832,6 +870,10 @@ impl<
             connection.remote_io_capability = Some(io_capability);
             connection.remote_oob_data_present = remote_oob_data_present;
             connection.remote_authentication_requirements = authentication_requirements;
+        } else if let Some(pre) = self.gap.pre_connection_security_mut_or_insert(addr) {
+            pre.remote_io_capability = Some(io_capability);
+            pre.remote_oob_data_present = remote_oob_data_present;
+            pre.remote_authentication_requirements = authentication_requirements;
         }
     }
 
@@ -971,18 +1013,26 @@ impl<
         }
 
         let connection = self.gap.connection_by_addr(addr);
+        let pre = self.gap.pre_connection_security(addr);
         let local_io_capability = connection
             .and_then(|connection| connection.local_io_capability)
+            .or_else(|| pre.and_then(|pre| pre.local_io_capability))
             .unwrap_or(self.config.security.io_capability);
         let local_requirements = connection
             .and_then(|connection| connection.local_authentication_requirements)
+            .or_else(|| pre.and_then(|pre| pre.local_authentication_requirements))
             .unwrap_or_else(|| self.authentication_requirements_for(addr));
         let local_oob_data = connection
             .and_then(|connection| connection.local_oob_data_present)
+            .or_else(|| pre.and_then(|pre| pre.local_oob_data_present))
             .map(|present| present != OobDataPresent::NONE)
             .unwrap_or_else(|| self.reported_oob_data_present_for(addr) != OobDataPresent::NONE);
+        let remote_io_capability = connection
+            .and_then(|connection| connection.remote_io_capability)
+            .or_else(|| pre.and_then(|pre| pre.remote_io_capability));
         let remote_requirements = connection
             .map(|connection| connection.remote_authentication_requirements)
+            .or_else(|| pre.map(|pre| pre.remote_authentication_requirements))
             .unwrap_or(AuthenticationRequirements::NONE);
         let remote_supports_ssp =
             connection.and_then(|connection| connection.remote_ssp_supported());
@@ -997,6 +1047,21 @@ impl<
         // A pairing bonds when either side's Authentication_Requirements
         // requests dedicated or general bonding (Vol 3 Part C §6.5).
         let bonded = local_requirements.request_bonding() || remote_requirements.request_bonding();
+        // A side that did not request bonding may drop the key with the link, and
+        // the other side can drop it for that reason. Peers such as BlueZ and
+        // Android never keep a debug combination key either. Only the exchange
+        // of the IO capabilities tells whether the peer requested bonding, so a
+        // pairing with a PIN leaves the question open when our side requests
+        // bonding, and a key change is no pairing.
+        let peer_keeps_key = if matches!(key_type, LinkKeyType::ChangedCombination) {
+            None
+        } else if !local_requirements.request_bonding()
+            || matches!(key_type, LinkKeyType::DebugCombination)
+        {
+            Some(false)
+        } else {
+            remote_io_capability.map(|_| remote_requirements.request_bonding())
+        };
 
         if let Some(connection) = self.gap.connection_mut_by_addr(addr) {
             connection.security.bonded = true;
@@ -1023,6 +1088,16 @@ impl<
                 .security
                 .key_type
                 .is_some_and(link_key_type_is_authenticated);
+        } else if let Some(pre) = self.gap.pre_connection_security_mut_or_insert(addr) {
+            pre.security.bonded = true;
+            pre.security.authenticated = true;
+            if key_type != LinkKeyType::ChangedCombination {
+                pre.security.key_type = Some(key_type);
+            }
+            pre.security.mitm_protected = pre
+                .security
+                .key_type
+                .is_some_and(link_key_type_is_authenticated);
         }
 
         // Vol 3 Part C §5.2.2.6 / Vol 4 Part E §7.1.29: a host that requested
@@ -1041,7 +1116,12 @@ impl<
         let kind = self
             .gap
             .connection_by_addr(addr)
-            .and_then(|connection| connection.security.key_type);
+            .and_then(|connection| connection.security.key_type)
+            .or_else(|| {
+                self.gap
+                    .pre_connection_security(addr)
+                    .and_then(|pre| pre.security.key_type)
+            });
         // The association model only exists for SSP pairing, so the SSP column
         // of Table 5.8 applies whenever a model was determined. For a legacy
         // pairing use the peer's recorded SSP capability to pick the non-SSP
@@ -1079,6 +1159,11 @@ impl<
             .gap
             .connection_by_addr(addr)
             .map(|connection| connection.security)
+            .or_else(|| {
+                self.gap
+                    .pre_connection_security(addr)
+                    .map(|pre| pre.security)
+            })
             .unwrap_or_default();
         self.push_event(EventMeta::LinkKeyNotification {
             handle,
@@ -1086,6 +1171,7 @@ impl<
             key,
             key_type,
             bonded,
+            peer_keeps_key,
             security,
         });
         if mismatch {
@@ -1111,6 +1197,8 @@ impl<
             }
             connection.oob_reinitiate = false;
             connection.clear_pairing_attempt();
+        } else if let Some(pre) = self.gap.pre_connection_security_mut(addr) {
+            pre.clear_pairing_attempt();
         }
         self.consume_pairing_authentication_requirements(addr);
         if let Some(handle) = handle {
@@ -1230,6 +1318,12 @@ impl<
                 connection.security_procedure = None;
             }
             changed = true;
+        } else if let Some(pre) = self.gap.pre_connection_security_mut_or_insert(addr) {
+            pre.security.authenticated = status.is_success();
+            if !status.is_success() {
+                pre.security.mitm_protected = false;
+                pre.clear_pairing_attempt();
+            }
         }
         if changed {
             self.sync_l2cap_security_by_addr(addr);
@@ -1270,6 +1364,11 @@ impl<
             .gap
             .connection_by_addr(addr)
             .map(|connection| connection.security)
+            .or_else(|| {
+                self.gap
+                    .pre_connection_security(addr)
+                    .map(|pre| pre.security)
+            })
             .unwrap_or_default();
         self.push_event(EventMeta::SimplePairingComplete {
             handle,
@@ -1760,12 +1859,19 @@ impl<
         }
     }
 
-    fn sync_l2cap_security(&mut self, handle: ConnHandle) {
-        if let Some(security) = self
+    pub(super) fn sync_l2cap_security(&mut self, handle: ConnHandle) {
+        if let Some(mut security) = self
             .gap
             .connection(handle)
             .map(|connection| connection.security)
         {
+            // While the peer's features are still unknown, a `Combination` key
+            // proves a legacy pairing, matching `SecurityManager`.
+            if security.remote_supports_ssp.is_none()
+                && matches!(security.key_type, Some(LinkKeyType::Combination))
+            {
+                security.remote_supports_ssp = Some(false);
+            }
             let effects = self.l2cap.set_security(handle, security, self.now);
             self.push_l2cap_effects(effects);
         }

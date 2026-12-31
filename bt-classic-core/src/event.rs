@@ -409,6 +409,11 @@ pub enum Event<'a> {
         /// §5.2.2.3 Table 5.2); a bonded key should be retained by the
         /// application.
         bonded: bool,
+        /// Whether the peer keeps the key too: `Some(true)` when both sides
+        /// requested bonding, `Some(false)` when one of them did not or for a
+        /// debug key, and `None` when they did not say, as in a pairing with a
+        /// PIN while our side requests bonding or a key change.
+        peer_keeps_key: Option<bool>,
         /// The link's security state after recording the key and its type.
         ///
         /// A `Link Key Notification` can arrive without a following

@@ -18,6 +18,7 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.links.update(link);
             return match link {
                 LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr),
                 LinkEvent::Disconnected { handle, reason } => self.on_disconnected(handle, reason),
@@ -26,6 +27,9 @@ impl<
                     handle,
                     requirements,
                 } => {
+                    if self.handle != Some(handle) {
+                        return Ok(());
+                    }
                     self.awaiting_security = true;
                     self.emit(QueuedEvent::SecurityRequired {
                         handle,
@@ -66,6 +70,9 @@ impl<
         }
         match self.discovery.handle_event(event) {
             Ok(SdpProbeOutcome::Complete { info, .. }) => {
+                if self.state != AvrcpState::Discovering || self.control.is_open() {
+                    return Ok(());
+                }
                 self.peer_features = info.features;
                 self.peer_version = info.profile_version;
                 let Some(handle) = self.handle else {
@@ -84,32 +91,37 @@ impl<
                 self.begin_control(handle, psm, info.browsing_psm)
             }
             Ok(SdpProbeOutcome::Record { .. } | SdpProbeOutcome::Ignored) => Ok(()),
-            Err(error) => {
-                let error = Error::from(error);
-                if self.config.control_psm_fallback
-                    && self.state == AvrcpState::Discovering
-                    && !self.control.is_open()
-                    && let Some(handle) = self.handle
-                {
-                    warn!(
-                        "avrcp",
-                        "sdp discovery failed",
-                        text("falling back to the control psm")
-                    );
-                    self.emit(QueuedEvent::DiscoveryFallback { handle, error });
-                    return match self.begin_control(handle, CONTROL_PSM, None) {
-                        Ok(()) => Ok(()),
-                        Err(error) => {
-                            self.emit(QueuedEvent::Error(error));
-                            Err(error)
-                        }
-                    };
-                }
-                warn!("avrcp", "sdp discovery failed", text("no fallback"));
-                self.emit(QueuedEvent::Error(error));
-                Err(error)
-            }
+            Err(error) => self.on_discovery_failed(error.into()),
         }
+    }
+
+    /// Opens the well-known control PSM without a record, when configured.
+    pub(super) fn on_discovery_failed(&mut self, error: Error) -> Result<(), Error> {
+        if self.config.control_psm_fallback
+            && self.state == AvrcpState::Discovering
+            && !self.control.is_open()
+            && let Some(handle) = self.handle
+        {
+            warn!(
+                "avrcp",
+                "sdp discovery failed",
+                text("falling back to the control psm")
+            );
+            self.emit(QueuedEvent::DiscoveryFallback { handle, error });
+            return match self.begin_control(handle, CONTROL_PSM, None) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    self.emit(QueuedEvent::Error(error));
+                    Err(error)
+                }
+            };
+        }
+        warn!("avrcp", "sdp discovery failed", text("no fallback"));
+        if self.state == AvrcpState::Discovering {
+            self.state = AvrcpState::Idle;
+        }
+        self.emit(QueuedEvent::Error(error));
+        Err(error)
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Instant) {
@@ -166,7 +178,7 @@ impl<
                 },
                 ControlAction::Accept { cid, params } => L2capAction::Accept { cid, params },
                 ControlAction::Reject { cid, result } => L2capAction::Reject { cid, result },
-                ControlAction::Disconnect { cid } => L2capAction::Disconnect { cid },
+                ControlAction::Disconnect { cid, .. } => L2capAction::Disconnect { cid },
             });
         }
 

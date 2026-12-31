@@ -6,17 +6,17 @@ mod support;
 
 use bt_classic_avrcp::{
     AvrcpConfig, AvrcpController, AvrcpCoverArt, AvrcpCoverArtConfig, AvrcpRole, AvrcpState,
-    AvrcpStatus, AvrcpTarget, CoverArtKind, ElementAttributes, ImageHandle, NotificationEvent,
-    PassthroughOperation, PlayStatus, TargetConfig, avrcp_target_record,
+    AvrcpStatus, AvrcpTarget, CoverArtKind, ElementAttributes, Error, ImageHandle,
+    NotificationEvent, PassthroughOperation, PlayStatus, TargetConfig, avrcp_target_record,
     pdu::{
         MEDIA_ATTRIBUTE_ARTIST, MEDIA_ATTRIBUTE_DEFAULT_COVER_ART, MEDIA_ATTRIBUTE_TITLE,
         PDU_GET_TOTAL_NUMBER_OF_ITEMS, PDU_SET_BROWSED_PLAYER, SCOPE_MEDIA_PLAYER,
     },
 };
 use bt_classic_core::{
-    ChannelId, ChannelState, DEFAULT_MTU, ErtmParams, Event, HostConfig, L2capAction,
-    L2capChannelParams, L2capMode, L2capModeMask, PsmPolicy, SdpConfig, SegmentedParams,
-    ServiceRecord, ServiceSet, sdp_services_from_records,
+    ChannelId, ChannelState, ConnectionResult, DEFAULT_MTU, ErtmParams, Event, HostConfig,
+    L2capAction, L2capChannelParams, L2capMode, L2capModeMask, PsmPolicy, SdpConfig,
+    SegmentedParams, ServiceRecord, ServiceSet, sdp::SDP_PSM, sdp_services_from_records,
 };
 use bt_classic_obex::{ImageProperties, ResponseCode, bip_imaging_responder_record};
 use bt_classic_tests::support::avrcp::{Seen, seen, seen_cover_art};
@@ -108,6 +108,17 @@ impl Harness {
     }
 
     fn with_params(
+        srm: bool,
+        controller_params: L2capChannelParams,
+        target_params: L2capChannelParams,
+    ) -> Self {
+        let mut harness = Self::connecting(srm, controller_params, target_params);
+        harness.drive(256);
+        harness
+    }
+
+    /// Creates a harness whose controller has just been told to connect.
+    fn connecting(
         srm: bool,
         controller_params: L2capChannelParams,
         target_params: L2capChannelParams,
@@ -204,7 +215,7 @@ impl Harness {
         target.listen(now).unwrap();
         controller.connect(now, PEER_B).unwrap();
 
-        let mut harness = Self {
+        Self {
             pair,
             controller,
             target,
@@ -219,9 +230,7 @@ impl Harness {
             cover_art_properties: Vec::new(),
             cover_art_image: Vec::new(),
             cover_art_thumbnail: Vec::new(),
-        };
-        harness.drive(256);
-        harness
+        }
     }
 
     fn drive(&mut self, rounds: usize) {
@@ -982,6 +991,243 @@ fn disconnect_closes_both_roles() {
             .iter()
             .any(|event| matches!(event, Seen::Disconnected))
     );
+}
+
+/// The peer serves neither SDP nor AVCTP. The controller tries the well-known PSM
+/// when the search is refused, and reports that this one was refused as well.
+#[test]
+fn a_controller_reports_a_peer_that_refuses_its_channels() {
+    let mut pair = Pair::with_configs(1024, HostConfig::default(), HostConfig::default());
+    let now = pair.now;
+    let mut controller: AvrcpController = AvrcpController::new(AvrcpConfig::default()).unwrap();
+    controller
+        .handle_core_event(
+            now,
+            &Event::Connected {
+                handle: pair.handle,
+                addr: PEER_B,
+                role: Role::Central,
+                encryption: Default::default(),
+            },
+        )
+        .unwrap();
+    controller.connect(now, PEER_B).unwrap();
+
+    let mut pending = PendingL2cap::default();
+    let mut events = Vec::new();
+    for _ in 0..32 {
+        pending.retry(&mut pair.a, now).unwrap();
+        while let Some(action) = controller.poll_action() {
+            shared_avrcp::apply_action(&mut pair.a, now, action, &mut pending).unwrap();
+        }
+        pair.pump();
+        while let Some(event) = pair.a.poll_event() {
+            controller.handle_core_event(now, &event).unwrap();
+        }
+        while let Some(event) = controller.poll_event() {
+            events.push(seen(event));
+        }
+    }
+    assert!(
+        matches!(events[..], [Seen::Error(_), Seen::Disconnected]),
+        "{events:?}"
+    );
+    assert_eq!(controller.state(), AvrcpState::Idle);
+}
+
+/// The application ends two attempts at any point and connects again at once.
+fn connects_again(connect: fn(&mut Harness)) {
+    let params = L2capChannelParams::basic(DEFAULT_MTU);
+    // The setup takes 13 passes.
+    for (first, second) in (0..196).map(|index| (index % 14, index / 14)) {
+        let mut harness = Harness::connecting(true, params, params);
+        harness.drive(first);
+        harness.controller.disconnect(harness.pair.now).unwrap();
+        connect(&mut harness);
+        harness.drive(second);
+        harness.controller.disconnect(harness.pair.now).unwrap();
+        harness.collect_events();
+        harness.controller_seen.clear();
+
+        connect(&mut harness);
+        harness.drive(64);
+        assert!(
+            matches!(
+                harness.controller_seen[..],
+                [Seen::Connected, Seen::BrowsingConnected]
+            ),
+            "{first}, {second}: {:?}",
+            harness.controller_seen
+        );
+        for stack in [&harness.pair.a, &harness.pair.b] {
+            let channels = stack.l2cap_channels();
+            assert_eq!(channels.filter(|channel| channel.psm != SDP_PSM).count(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_search_follows_a_disconnect_at_any_point() {
+    connects_again(|harness| {
+        let now = harness.pair.now;
+        harness.controller.connect(now, PEER_B).unwrap();
+    });
+}
+
+#[test]
+fn a_direct_connection_follows_a_disconnect_at_any_point() {
+    connects_again(|harness| {
+        let (now, handle) = (harness.pair.now, harness.pair.handle);
+        harness.controller.connect_direct(now, handle).unwrap();
+    });
+}
+
+/// The application disconnects and connects again while the first control channel
+/// is opening. The peer counts that channel and refuses the second one, as Zephyr
+/// does.
+#[test]
+fn a_refused_second_channel_does_not_end_the_new_attempt() {
+    const CONFIGURE_REQUEST: u8 = 0x04;
+    let mut pair = Pair::with_configs(1024, HostConfig::default(), HostConfig::default());
+    let (now, handle) = (pair.now, pair.handle);
+    for psm in [CONTROL_PSM, BROWSING_PSM] {
+        let psm = bt_classic_core::Psm::new(psm).unwrap();
+        pair.b.register_psm(psm, PsmPolicy::manual(672)).unwrap();
+    }
+    let mut controller: AvrcpController = AvrcpController::new(AvrcpConfig::default()).unwrap();
+    controller.connect_direct(now, handle).unwrap();
+
+    let mut pending = PendingL2cap::default();
+    let (mut asked, mut late, mut events) = (Vec::new(), Vec::new(), Vec::new());
+    for pass in 0..32 {
+        pending.retry(&mut pair.a, now).unwrap();
+        while let Some(action) = controller.poll_action() {
+            shared_avrcp::apply_action(&mut pair.a, now, action, &mut pending).unwrap();
+        }
+        if pass == 0 {
+            controller.disconnect(now).unwrap();
+            controller.connect_direct(now, handle).unwrap();
+        }
+
+        while let Some(packet) = pair.poll_pdu(true) {
+            pair.deliver(true, packet);
+        }
+        while let Some(event) = pair.b.poll_event() {
+            let Event::L2capChannelRequest { cid, psm, .. } = event else {
+                continue;
+            };
+            if asked.contains(&psm) {
+                let result = ConnectionResult::NoResourcesAvailable;
+                pair.b.l2cap_reject(cid, result).unwrap();
+            } else {
+                let params = L2capChannelParams::basic(DEFAULT_MTU);
+                pair.b.l2cap_accept_with_params(cid, params).unwrap();
+            }
+            asked.push(psm);
+        }
+        // The peer takes a few passes to configure the first channel.
+        while let Some(packet) = pair.poll_pdu(false) {
+            if pass < 4 && packet.2[2..5] == [1, 0, CONFIGURE_REQUEST] {
+                late.push(packet);
+            } else {
+                pair.deliver(false, packet);
+            }
+        }
+        if pass == 4 {
+            for packet in late.drain(..) {
+                pair.deliver(false, packet);
+            }
+        }
+
+        while let Some(event) = pair.a.poll_event() {
+            controller.handle_core_event(now, &event).unwrap();
+        }
+        while let Some(event) = controller.poll_event() {
+            events.push(seen(event));
+        }
+    }
+    assert_eq!(asked, [CONTROL_PSM, CONTROL_PSM, BROWSING_PSM]);
+    assert!(
+        matches!(events[..], [Seen::Connected, Seen::BrowsingConnected]),
+        "{events:?}"
+    );
+}
+
+/// The answer to the search is slow, and the application asks for a direct
+/// connection meanwhile. The target refuses a second control channel.
+#[test]
+fn a_late_search_does_not_end_the_session() {
+    let params = L2capChannelParams::basic(DEFAULT_MTU);
+    let mut harness = Harness::connecting(true, params, params);
+    let direct = harness
+        .controller
+        .connect_direct(harness.pair.now, harness.pair.handle);
+
+    let mut answers = Vec::new();
+    for _ in 0..32 {
+        harness.apply_actions();
+        harness.forward();
+        let mut idle = false;
+        while !idle {
+            idle = true;
+            for from_a in [true, false] {
+                while let Some(packet) = harness.pair.poll_pdu(from_a) {
+                    idle = false;
+                    let sdp = harness.pair.a.l2cap_channels().any(|channel| {
+                        channel.psm == SDP_PSM
+                            && packet.2[2..4] == channel.local_cid.raw().to_le_bytes()
+                    });
+                    if sdp && !from_a {
+                        answers.push(packet);
+                    } else {
+                        harness.pair.deliver(from_a, packet);
+                    }
+                }
+            }
+        }
+        harness.collect_events();
+    }
+    assert_eq!(answers.len(), 1);
+    for packet in answers {
+        harness.pair.deliver(false, packet);
+    }
+    harness.drive(32);
+
+    assert!(
+        matches!(
+            harness.controller_seen[..],
+            [Seen::Connected, Seen::BrowsingConnected]
+        ),
+        "{:?}",
+        harness.controller_seen
+    );
+    assert_eq!(harness.controller.state(), AvrcpState::Browsing);
+    assert_eq!(direct, Err(Error::UnexpectedState));
+}
+
+#[test]
+fn disconnect_ends_the_setup_at_any_point() {
+    let params = L2capChannelParams::basic(DEFAULT_MTU);
+    for passes in 0.. {
+        let mut harness = Harness::connecting(true, params, params);
+        harness.drive(passes);
+        let complete = harness.controller.state() == AvrcpState::Browsing;
+
+        harness.controller.disconnect(harness.pair.now).unwrap();
+        harness.drive(64);
+        assert_eq!(
+            harness.controller.state(),
+            AvrcpState::Idle,
+            "disconnected after {passes} passes"
+        );
+        for stack in [&harness.pair.a, &harness.pair.b] {
+            assert_eq!(stack.l2cap_channels().count(), 0, "after {passes} passes");
+        }
+        if complete {
+            break;
+        }
+        assert!(passes < 64, "the setup did not complete");
+    }
 }
 
 #[test]

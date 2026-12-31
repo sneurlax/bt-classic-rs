@@ -22,18 +22,18 @@ impl<
         ) {
             return Err(Error::UnexpectedState);
         }
-        self.addr = Some(addr);
-        self.connect_requested = true;
-        match self.handle {
-            Some(handle) => {
-                if !self.security_satisfied() {
-                    self.require_security();
-                    return Ok(());
-                }
-                self.connect_requested = false;
-                self.begin_discovery(handle)
-            }
+        self.wanted = Some(addr);
+        match self.links.by_addr(addr) {
+            Some(link) => self.use_link(link),
             None => {
+                if let Some(last) = self.handle.take() {
+                    self.discovery.abort(last);
+                    self.end_session();
+                }
+                self.addr = None;
+                self.security = SecurityState::NONE;
+                self.awaiting_security = false;
+                self.forget_peer();
                 self.state = AvrcpState::WaitingForLink;
                 Ok(())
             }
@@ -42,10 +42,15 @@ impl<
 
     pub(crate) fn connect_direct(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
-        if self.role != AvrcpRole::Controller || self.control.is_open() {
+        let running = matches!(self.state, AvrcpState::Discovering | AvrcpState::Connecting);
+        if self.role != AvrcpRole::Controller
+            || self.control.is_open()
+            || (running && self.handle == Some(handle))
+        {
             return Err(Error::UnexpectedState);
         }
-        self.handle = Some(handle);
+        self.wanted = None;
+        self.follow(handle);
         self.begin_control(handle, CONTROL_PSM, None)
     }
 
@@ -81,7 +86,7 @@ impl<
         if self.role != AvrcpRole::Controller || !self.control.is_open() {
             return Err(Error::UnexpectedState);
         }
-        if self.browsing.is_open() {
+        if self.browsing.is_open() || self.state == AvrcpState::BrowsingConnecting {
             return Ok(());
         }
         let Some(handle) = self.handle else {
@@ -95,17 +100,18 @@ impl<
         let Some(cid) = self.browsing.cid else {
             return Err(Error::NotFound);
         };
+        let Some(handle) = self.handle else {
+            return Err(Error::UnexpectedState);
+        };
         info!(
             "avrcp",
             "browsing channel down",
             u16("cid", cid.raw()),
             text("requested locally")
         );
-        self.browsing.close();
-        self.push_action(ControlAction::Disconnect { cid })?;
-        if let Some(handle) = self.handle {
-            self.emit(QueuedEvent::BrowsingDisconnected { handle });
-        }
+        self.push_action(ControlAction::Disconnect { handle, cid })?;
+        self.browsing.release();
+        self.emit(QueuedEvent::BrowsingDisconnected { handle });
         if self.state == AvrcpState::Browsing {
             self.state = AvrcpState::Connected;
         }
@@ -114,16 +120,21 @@ impl<
 
     pub(crate) fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
+        self.wanted = None;
+        self.awaiting_security = false;
+        self.pending_browsing_psm = None;
+        self.end_session();
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
-        }
-        if let Some(cid) = self.browsing.cid {
-            self.browsing.close();
-            let _ = self.push_action(ControlAction::Disconnect { cid });
-        }
-        if let Some(cid) = self.control.cid {
-            self.control.close();
-            let _ = self.push_action(ControlAction::Disconnect { cid });
+            if let Some(cid) = self.browsing.release() {
+                let _ = self.push_action(ControlAction::Disconnect { handle, cid });
+            }
+            if let Some(cid) = self.control.release() {
+                let _ = self.push_action(ControlAction::Disconnect { handle, cid });
+            }
+        } else {
+            self.browsing.release();
+            self.control.release();
         }
         self.clear_transactions();
         if self.session_active {

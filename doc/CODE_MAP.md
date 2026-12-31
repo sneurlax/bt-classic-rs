@@ -69,6 +69,8 @@ Where the implementation lives. Paths are relative to the repository root.
   and drives authentication/encryption.
 - `bt-classic-core/src/action.rs` — `L2capAction`, the shared SDP/L2CAP action
   type and its `apply` helper, used by every profile facade.
+- `bt-classic-core/src/links.rs` — `Links`, the table of ACL links in which a
+  profile finds the device it was asked to connect to, or the security of a link.
 - `bt-classic-core/src/pending.rs` — `PendingActions` and its `PendingL2cap`,
   `PendingSco`, and `PendingSdp` queues: bounded retries for L2CAP
   connects/sends/disconnects, SCO sends, and SDP connects/disconnects.
@@ -278,6 +280,8 @@ Where the implementation lives. Paths are relative to the repository root.
 - `testing/bt-classic-tests/tests/stack_spp.rs` — two-stack SPP SDP discovery,
   automatic and manual inbound acceptance, direct-channel setup, bidirectional
   data, write readiness, security gating, link loss, and record validation.
+- `testing/bt-classic-tests/tests/stack_sdp_links.rs` — service searches of every
+  profile that can turn to another link, while the link to a second device ends.
 - `testing/bt-classic-tests/tests/golden_rfcomm.rs` — RFCOMM frame and MCC golden
   vectors.
 - `testing/bt-classic-tests/tests/stack_sco.rs` — SCO/eSCO setup, incoming requests,
@@ -300,6 +304,9 @@ Where the implementation lives. Paths are relative to the repository root.
   browsing, passthrough, timeouts, malformed input, AVRCP 1.6 cover-art
   handles/properties/images/thumbnails, SRM and continuation paths, and
   teardown.
+- `testing/bt-classic-tests/tests/stack_avrcp_links.rs` — two-peer AVRCP
+  controller address selection, waiting across unrelated links, per-link
+  security gating, and late channel cleanup when switching devices.
 - `testing/bt-classic-tests/tests/stack_pbap.rs` — two-stack PBAP SDP discovery,
   OBEX setup, folder navigation, size queries, phonebook/listing/vCard transfer,
   number lookup, path helpers, record validation, and teardown.

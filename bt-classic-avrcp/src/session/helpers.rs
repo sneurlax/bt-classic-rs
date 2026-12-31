@@ -12,8 +12,8 @@ impl<
 > Engine<CONTROL_MESSAGE, BROWSING_MESSAGE, PACKET, METADATA, EVENTS, BROWSING_PACKET>
 {
     pub(super) fn begin_discovery(&mut self, handle: ConnHandle) -> Result<(), Error> {
-        self.state = AvrcpState::Discovering;
         self.discovery.start(handle)?;
+        self.state = AvrcpState::Discovering;
         Ok(())
     }
 
@@ -23,12 +23,13 @@ impl<
         psm: u16,
         browsing_psm: Option<u16>,
     ) -> Result<(), Error> {
-        self.state = AvrcpState::Connecting;
         self.push_action(ControlAction::Connect {
             handle,
             psm,
             params: self.config.control_params,
         })?;
+        self.state = AvrcpState::Connecting;
+        self.ended = false;
         if let Some(browsing_psm) = browsing_psm {
             self.pending_browsing_psm = Some(browsing_psm);
         }
@@ -44,12 +45,30 @@ impl<
                 "basic"
             });
         });
-        self.state = AvrcpState::BrowsingConnecting;
         self.push_action(ControlAction::Connect {
             handle,
             psm,
             params: self.config.browsing_params,
-        })
+        })?;
+        self.state = AvrcpState::BrowsingConnecting;
+        Ok(())
+    }
+
+    /// Ends the session and takes back the channel requests that have not left
+    /// yet. A channel that still opens after this is closed.
+    pub(super) fn end_session(&mut self) {
+        self.ended = true;
+        for _ in 0..self.actions.len() {
+            match self.actions.pop_front() {
+                Some(ControlAction::Connect { handle, psm, .. }) => {
+                    self.take_request(handle, psm);
+                }
+                Some(action) => {
+                    let _ = self.actions.push_back(action);
+                }
+                None => {}
+            }
+        }
     }
 
     pub(super) fn require_controller_connected(&self) -> Result<(), Error> {
@@ -82,24 +101,80 @@ impl<
     }
 
     pub(super) fn reset_link(&mut self) {
-        self.discovery.reset();
         self.handle = None;
-        self.addr = None;
-        self.state = AvrcpState::Idle;
+        // A `connect` to another device still waits for its link.
+        if self.wanted == self.addr.take() {
+            self.wanted = None;
+        }
+        self.state = if self.wanted.is_some() {
+            AvrcpState::WaitingForLink
+        } else {
+            AvrcpState::Idle
+        };
         self.security = SecurityState::NONE;
         self.awaiting_security = false;
-        self.connect_requested = false;
+        self.ended = true;
+        self.control.accepted = None;
+        self.browsing.accepted = None;
         self.session_active = false;
+        self.forget_peer();
+    }
+
+    /// Forgets what the record of the peer said.
+    pub(super) fn forget_peer(&mut self) {
         self.peer_features = 0;
         self.peer_version = 0;
         self.pending_browsing_psm = None;
         self.peer_cover_art_psm = None;
     }
 
+    /// Turns to the ACL link `handle`.
+    pub(super) fn follow(&mut self, handle: ConnHandle) {
+        if self.handle == Some(handle) {
+            return;
+        }
+        if let Some(last) = self.handle.replace(handle) {
+            self.discovery.abort(last);
+            self.end_session();
+        }
+        self.addr = None;
+        self.awaiting_security = false;
+        self.forget_peer();
+    }
+
+    /// Returns whether a request for this channel had no answer until now.
+    pub(super) fn take_request(&mut self, handle: ConnHandle, psm: u16) -> bool {
+        let request = (handle, psm);
+        let Some(index) = self.requests.iter().position(|other| *other == request) else {
+            return false;
+        };
+        let _ = self.requests.remove(index);
+        true
+    }
+
     pub(super) fn push_action(&mut self, action: ControlAction) -> Result<(), Error> {
+        if matches!(action, ControlAction::Connect { .. }) && self.requests.is_full() {
+            return Err(Error::NoResources);
+        }
         self.actions
             .push_back(action)
-            .map_err(|_| Error::NoResources)
+            .map_err(|_| Error::NoResources)?;
+        match action {
+            ControlAction::Connect { handle, psm, .. } => {
+                let _ = self.requests.push((handle, psm));
+            }
+            ControlAction::Disconnect { handle, cid } => {
+                let entry = (handle, cid);
+                if !self.closing.contains(&entry) {
+                    if self.closing.is_full() {
+                        let _ = self.closing.remove(0);
+                    }
+                    let _ = self.closing.push(entry);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) fn begin_transaction(&mut self, kind: PendingKind) -> Result<u8, Error> {

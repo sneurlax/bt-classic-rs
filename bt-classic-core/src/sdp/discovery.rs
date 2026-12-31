@@ -18,7 +18,10 @@ use crate::{AttributeRange, ChannelDirection, ChannelId, sdp::SDP_PSM, sdp::SdpE
 use bt_core::{ConnHandle, Uuid};
 
 /// Maximum number of actions the discovery can have queued at once.
-const MAX_DISCOVERY_ACTIONS: usize = 4;
+const MAX_DISCOVERY_ACTIONS: usize = 8;
+
+/// Maximum number of channels of earlier discoveries to remember.
+const MAX_EARLIER_CHANNELS: usize = 8;
 
 /// An action a profile must apply to the core SDP client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +83,9 @@ pub struct Discovery<T: Copy> {
     phase: Phase,
     handle: Option<ConnHandle>,
     cid: Option<ChannelId>,
+    /// The channels that earlier discoveries left behind: with an id the ones
+    /// that are closing, without one the ones that may still open.
+    earlier: Vec<(ConnHandle, Option<ChannelId>), MAX_EARLIER_CHANNELS>,
     info: Option<T>,
     error: Option<DiscoveryError>,
     pending: Deque<DiscoveryAction, MAX_DISCOVERY_ACTIONS>,
@@ -95,6 +101,7 @@ impl<T: Copy> Discovery<T> {
             phase: Phase::Idle,
             handle: None,
             cid: None,
+            earlier: Vec::new(),
             info: None,
             error: None,
             pending: Deque::new(),
@@ -118,6 +125,7 @@ impl<T: Copy> Discovery<T> {
             phase: Phase::Idle,
             handle: None,
             cid: None,
+            earlier: Vec::new(),
             info: None,
             error: None,
             pending: Deque::new(),
@@ -171,15 +179,19 @@ impl<T: Copy> Discovery<T> {
         if pattern.is_empty() || pattern.len() > MAX_SERVICE_UUIDS {
             return Err(DiscoveryError::Malformed);
         }
-        self.phase = Phase::Connecting;
-        self.handle = Some(handle);
-        self.cid = None;
-        self.info = None;
-        self.error = None;
-        self.pending.clear();
+        // This discovery uses the channel of an aborted one if that still opens.
+        // It asks for a channel in any case, because the earlier request may have
+        // failed without an event. The link has one SDP client, so the request
+        // waits as long as the other channel is there, and the disconnect at the
+        // end takes it back.
         self.pending
             .push_back(DiscoveryAction::Connect(handle))
-            .map_err(|_| DiscoveryError::NoResources)
+            .map_err(|_| DiscoveryError::NoResources)?;
+        self.phase = Phase::Connecting;
+        self.handle = Some(handle);
+        self.info = None;
+        self.error = None;
+        Ok(())
     }
 
     /// Returns whether discovery is in progress.
@@ -204,21 +216,87 @@ impl<T: Copy> Discovery<T> {
         self.phase == Phase::Searching && self.handle == Some(handle)
     }
 
-    /// Abandons an active discovery and queues a channel close.
+    /// Abandons an active discovery and closes its channel.
+    ///
+    /// A channel that is still opening is closed once it is open, unless the next
+    /// discovery on the same connection starts before that and uses it. Until the
+    /// peer has answered, the channel occupies the SDP client of the connection.
     pub fn abort(&mut self, handle: ConnHandle) {
-        if self.is_active() {
-            self.phase = Phase::Idle;
-            self.handle = None;
-            self.cid = None;
-            let _ = self.pending.push_back(DiscoveryAction::Disconnect(handle));
+        if !self.is_active() {
+            return;
+        }
+        let active = self.handle.unwrap_or(handle);
+        let cid = self.cid;
+        let mut queued = self.pending.iter();
+        let applied = !queued.any(|action| matches!(action, DiscoveryAction::Connect(_)));
+        self.end();
+        if let Some(cid) = cid {
+            self.close(active, cid);
+        } else if applied {
+            self.remember(active, None);
         }
     }
 
-    /// Resets discovery without queueing an action.
+    /// Ends the discovery, but keeps the work that earlier ones left.
+    fn end(&mut self) {
+        self.phase = Phase::Idle;
+        self.handle = None;
+        self.cid = None;
+        self.pending
+            .retain(|action| matches!(action, DiscoveryAction::Disconnect(_)));
+    }
+
+    fn close(&mut self, handle: ConnHandle, cid: ChannelId) {
+        self.remember(handle, Some(cid));
+        self.queue_disconnect(handle);
+    }
+
+    fn queue_disconnect(&mut self, handle: ConnHandle) {
+        let action = DiscoveryAction::Disconnect(handle);
+        if !self.pending.iter().any(|queued| *queued == action) {
+            let _ = self.pending.push_back(action);
+        }
+    }
+
+    fn remember(&mut self, handle: ConnHandle, cid: Option<ChannelId>) {
+        if self.earlier.contains(&(handle, cid)) {
+            return;
+        }
+        if self.earlier.is_full()
+            && let (oldest, None) = self.earlier.remove(0)
+        {
+            // Nobody would close it later.
+            self.queue_disconnect(oldest);
+        }
+        let _ = self.earlier.push((handle, cid));
+    }
+
+    /// Forgets a channel and returns whether an earlier discovery left it.
+    fn forget(&mut self, handle: ConnHandle, cid: Option<ChannelId>) -> bool {
+        let count = self.earlier.len();
+        self.earlier.retain(|channel| *channel != (handle, cid));
+        self.earlier.len() < count
+    }
+
+    /// Forgets the connection `handle`, which went down.
+    ///
+    /// A discovery on another connection goes on, and the channels that earlier
+    /// ones left there are still closed.
+    pub fn link_down(&mut self, handle: ConnHandle) {
+        if self.handle == Some(handle) {
+            self.end();
+        }
+        self.earlier.retain(|(link, _)| *link != handle);
+        self.pending
+            .retain(|action| *action != DiscoveryAction::Disconnect(handle));
+    }
+
+    /// Resets discovery on every connection without queueing an action.
     pub fn reset(&mut self) {
         self.phase = Phase::Idle;
         self.handle = None;
         self.cid = None;
+        self.earlier.clear();
         self.info = None;
         self.error = None;
         self.pending.clear();
@@ -228,7 +306,8 @@ impl<T: Copy> Discovery<T> {
     ///
     /// An inbound channel belongs to the core SDP server and is ignored; it can
     /// complete concurrently with discovery on the same link. Channels on a
-    /// different connection are ignored as well.
+    /// different connection are ignored as well. The channel of an aborted
+    /// discovery is closed.
     pub fn on_channel_opened(
         &mut self,
         handle: ConnHandle,
@@ -236,11 +315,14 @@ impl<T: Copy> Discovery<T> {
         psm: u16,
         direction: ChannelDirection,
     ) {
-        if !self.is_active()
-            || psm != SDP_PSM
-            || direction != ChannelDirection::Outbound
-            || self.handle != Some(handle)
-        {
+        if psm != SDP_PSM || direction != ChannelDirection::Outbound {
+            return;
+        }
+        let abandoned = self.forget(handle, None);
+        if !self.is_active() || self.handle != Some(handle) {
+            if abandoned {
+                self.close(handle, cid);
+            }
             return;
         }
         self.cid = Some(cid);
@@ -258,7 +340,8 @@ impl<T: Copy> Discovery<T> {
     /// can be matched by cid while `Connecting`; a close of an outbound SDP
     /// channel on the target connection in that phase fails the active
     /// discovery instead of leaving it stuck. Closes of other PSMs, inbound
-    /// channels, or channels on another connection are ignored.
+    /// channels, channels on another connection, or the channel of an earlier
+    /// discovery are ignored.
     pub fn on_channel_closed(
         &mut self,
         handle: ConnHandle,
@@ -269,33 +352,25 @@ impl<T: Copy> Discovery<T> {
         if psm != SDP_PSM || direction != ChannelDirection::Outbound {
             return Ok(());
         }
-        if self.phase == Phase::Connecting {
-            if self.handle != Some(handle) {
-                return Ok(());
-            }
-            self.phase = Phase::Idle;
-            self.handle = None;
-            self.cid = None;
-            self.clear_pending_work();
-            return Err(DiscoveryError::NotFound);
-        }
-        if self.cid != Some(cid) || self.handle != Some(handle) {
+        if self.forget(handle, Some(cid)) {
             return Ok(());
         }
-        self.cid = None;
-        self.handle = None;
-        if self.is_active() {
-            self.phase = Phase::Idle;
-            self.clear_pending_work();
+        let abandoned = self.forget(handle, None);
+        let own = self.handle == Some(handle);
+        let lost = own && self.cid == Some(cid);
+        let failed = lost || (own && self.phase == Phase::Connecting);
+        if failed {
+            self.end();
+        }
+        if abandoned || lost {
+            // An aborted discovery may have asked for this channel. The request
+            // of a later one has waited for it since then and is taken back.
+            self.queue_disconnect(handle);
+        }
+        if failed {
             return Err(DiscoveryError::NotFound);
         }
         Ok(())
-    }
-
-    fn clear_pending_work(&mut self) {
-        self.pending.clear();
-        self.info = None;
-        self.error = None;
     }
 
     /// Records a parsed service record for the transaction on `handle`.
@@ -330,10 +405,7 @@ impl<T: Copy> Discovery<T> {
         if !self.owns_transaction(handle) {
             return Ok(None);
         }
-        self.phase = Phase::Idle;
-        self.handle = None;
-        self.cid = None;
-        let _ = self.pending.push_back(DiscoveryAction::Disconnect(handle));
+        self.abort(handle);
         match self.info.take() {
             Some(info) => Ok(Some(info)),
             None => Err(self.error.take().unwrap_or(DiscoveryError::NotFound)),
@@ -531,6 +603,269 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_closes_the_previous_channel_and_ignores_its_close() {
+        let handle = handle();
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        discovery.start(handle).unwrap();
+        let _ = discovery.pop_action();
+        discovery.on_channel_opened(handle, cid(), SDP_PSM, ChannelDirection::Outbound);
+        let _ = discovery.pop_action();
+
+        discovery.abort(handle);
+        discovery.start(handle).unwrap();
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(handle))
+        );
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Connect(handle))
+        );
+        assert_eq!(
+            discovery.on_channel_closed(handle, cid(), SDP_PSM, ChannelDirection::Outbound),
+            Ok(())
+        );
+        assert!(discovery.is_active());
+
+        let next = ChannelId::new(MIN_DYNAMIC_CID + 1).unwrap();
+        discovery.on_channel_opened(handle, next, SDP_PSM, ChannelDirection::Outbound);
+        assert_eq!(discovery.cid(), Some(next));
+    }
+
+    #[test]
+    fn an_abandoned_channel_is_closed_once_it_opens() {
+        let handle = handle();
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        discovery.start(handle).unwrap();
+        let _ = discovery.pop_action();
+        discovery.abort(handle);
+        assert!(!discovery.is_active());
+        assert_eq!(discovery.pop_action(), None);
+
+        discovery.on_channel_opened(handle, cid(), SDP_PSM, ChannelDirection::Outbound);
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(handle))
+        );
+        assert!(!discovery.is_active());
+    }
+
+    #[test]
+    fn a_restart_takes_over_an_abandoned_channel() {
+        let handle = handle();
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        discovery.start(handle).unwrap();
+        let _ = discovery.pop_action();
+        discovery.abort(handle);
+        discovery.start(handle).unwrap();
+        // The earlier channel may never open, so this one is always asked for.
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Connect(handle))
+        );
+
+        discovery.on_channel_opened(handle, cid(), SDP_PSM, ChannelDirection::Outbound);
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Search(handle))
+        );
+    }
+
+    /// The restarted discovery shares the fate of the channel it waits for, and
+    /// takes back its own request.
+    #[test]
+    fn a_restart_fails_with_the_abandoned_channel() {
+        let handle = handle();
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        discovery.start(handle).unwrap();
+        let _ = discovery.pop_action();
+        discovery.abort(handle);
+        discovery.start(handle).unwrap();
+        let _ = discovery.pop_action();
+
+        assert_eq!(
+            discovery.on_channel_closed(handle, cid(), SDP_PSM, ChannelDirection::Outbound),
+            Err(DiscoveryError::NotFound)
+        );
+        assert!(!discovery.is_active());
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(handle))
+        );
+        assert_eq!(discovery.pop_action(), None);
+    }
+
+    #[test]
+    fn aborts_on_several_connections_close_every_channel() {
+        let handles = [1, 2, 3].map(|raw| ConnHandle::new(raw).unwrap());
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        for handle in handles {
+            discovery.start(handle).unwrap();
+            assert_eq!(
+                discovery.pop_action(),
+                Some(DiscoveryAction::Connect(handle))
+            );
+            discovery.abort(handle);
+        }
+        assert_eq!(discovery.pop_action(), None);
+        for handle in handles {
+            discovery.on_channel_opened(handle, cid(), SDP_PSM, ChannelDirection::Outbound);
+        }
+        for handle in handles {
+            assert_eq!(
+                discovery.pop_action(),
+                Some(DiscoveryAction::Disconnect(handle))
+            );
+        }
+    }
+
+    /// Goes to another connection and back before the first channel is open.
+    #[test]
+    fn a_discovery_can_return_to_the_channel_it_left() {
+        let (first, second) = (handle(), ConnHandle::new(0x0002).unwrap());
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        for handle in [first, second] {
+            discovery.start(handle).unwrap();
+            assert_eq!(
+                discovery.pop_action(),
+                Some(DiscoveryAction::Connect(handle))
+            );
+            discovery.abort(handle);
+        }
+        discovery.start(first).unwrap();
+        discovery.on_channel_opened(first, cid(), SDP_PSM, ChannelDirection::Outbound);
+        for action in [
+            DiscoveryAction::Connect(first),
+            DiscoveryAction::Search(first),
+        ] {
+            assert_eq!(discovery.pop_action(), Some(action));
+        }
+        assert_eq!(discovery.pop_action(), None);
+
+        discovery.on_channel_opened(second, cid(), SDP_PSM, ChannelDirection::Outbound);
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(second))
+        );
+        assert!(discovery.owns_transaction(first));
+    }
+
+    /// Two earlier channels close while the next discovery waits for its own.
+    #[test]
+    fn a_discovery_survives_the_close_of_every_earlier_channel() {
+        let (first, second) = (handle(), ConnHandle::new(0x0002).unwrap());
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        for handle in [first, second] {
+            discovery.start(handle).unwrap();
+            discovery.on_channel_opened(handle, cid(), SDP_PSM, ChannelDirection::Outbound);
+            discovery.abort(handle);
+        }
+        discovery.start(first).unwrap();
+        for handle in [first, second] {
+            assert_eq!(
+                discovery.on_channel_closed(handle, cid(), SDP_PSM, ChannelDirection::Outbound),
+                Ok(())
+            );
+        }
+        assert!(discovery.is_active());
+    }
+
+    /// Starts a discovery and aborts it while its channel is opening.
+    fn start_and_abort(discovery: &mut Discovery<u16>, handle: ConnHandle) {
+        discovery.start(handle).unwrap();
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Connect(handle))
+        );
+        discovery.abort(handle);
+        assert_eq!(discovery.pop_action(), None);
+    }
+
+    #[test]
+    fn a_connection_that_ends_takes_only_its_own_channels() {
+        let (first, second) = (handle(), ConnHandle::new(0x0002).unwrap());
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        start_and_abort(&mut discovery, first);
+        discovery.start(second).unwrap();
+        discovery.link_down(second);
+        assert!(!discovery.is_active());
+        assert_eq!(discovery.pop_action(), None);
+
+        discovery.on_channel_opened(first, cid(), SDP_PSM, ChannelDirection::Outbound);
+        discovery.link_down(second);
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(first))
+        );
+
+        discovery.start(first).unwrap();
+        discovery.link_down(second);
+        assert!(discovery.is_active());
+        discovery.link_down(first);
+        assert!(!discovery.is_active());
+    }
+
+    /// The request of the second discovery waits behind that of the first one.
+    #[test]
+    fn a_refusal_takes_back_the_request_of_a_later_discovery() {
+        let handle = handle();
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        start_and_abort(&mut discovery, handle);
+        start_and_abort(&mut discovery, handle);
+        assert_eq!(
+            discovery.on_channel_closed(handle, cid(), SDP_PSM, ChannelDirection::Outbound),
+            Ok(())
+        );
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(handle))
+        );
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_close_on_another_connection() {
+        let (first, second) = (handle(), ConnHandle::new(0x0002).unwrap());
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        start_and_abort(&mut discovery, first);
+        discovery.start(second).unwrap();
+        let _ = discovery.pop_action();
+
+        // Both answers arrive before the actions are applied.
+        discovery.on_channel_opened(first, cid(), SDP_PSM, ChannelDirection::Outbound);
+        assert_eq!(
+            discovery.on_channel_closed(second, cid(), SDP_PSM, ChannelDirection::Outbound),
+            Err(DiscoveryError::NotFound)
+        );
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(first))
+        );
+        assert_eq!(discovery.pop_action(), None);
+    }
+
+    #[test]
+    fn abort_takes_back_a_connect_that_was_not_polled() {
+        let handle = handle();
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        discovery.start(handle).unwrap();
+        discovery.abort(handle);
+        assert_eq!(discovery.pop_action(), None);
+        start_and_abort(&mut discovery, handle);
+
+        // The close of another channel is queued behind the connect.
+        let other = ConnHandle::new(0x0002).unwrap();
+        discovery.start(other).unwrap();
+        discovery.on_channel_opened(handle, cid(), SDP_PSM, ChannelDirection::Outbound);
+        discovery.abort(other);
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(handle))
+        );
+        discovery.on_channel_opened(other, cid(), SDP_PSM, ChannelDirection::Outbound);
+        assert_eq!(discovery.pop_action(), None);
+    }
+
+    #[test]
     fn unrelated_channel_closes_do_not_fail_connecting_discovery() {
         let handle = handle();
         let other_handle = ConnHandle::new(2).unwrap();
@@ -634,5 +969,59 @@ mod tests {
         assert!(discovery.is_active());
         discovery.on_record(handle, Ok(Some(7)));
         assert_eq!(discovery.on_complete(handle), Ok(Some(7)));
+    }
+
+    #[test]
+    fn a_full_action_queue_leaves_discovery_idle_and_deduplicates_disconnects() {
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        // Repeated aborts on one link deduplicate its Disconnect action.
+        let one = ConnHandle::new(1).unwrap();
+        for n in 0..10u16 {
+            discovery.start(one).unwrap();
+            discovery.on_channel_opened(
+                one,
+                ChannelId::new(MIN_DYNAMIC_CID + n).unwrap(),
+                SDP_PSM,
+                ChannelDirection::Outbound,
+            );
+            discovery.abort(one);
+        }
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(one))
+        );
+        assert_eq!(discovery.pop_action(), None);
+
+        // Filling all 8 action slots with distinct disconnects must not wedge
+        // a failing start() in Connecting.
+        for raw in 1..=MAX_DISCOVERY_ACTIONS as u16 {
+            let link = ConnHandle::new(raw).unwrap();
+            discovery
+                .pending
+                .push_back(DiscoveryAction::Disconnect(link))
+                .unwrap();
+        }
+        let extra = ConnHandle::new(9).unwrap();
+        assert_eq!(discovery.start(extra), Err(DiscoveryError::NoResources));
+        assert!(!discovery.is_active());
+        while discovery.pop_action().is_some() {}
+        discovery.start(extra).unwrap();
+        assert!(discovery.is_active());
+    }
+
+    #[test]
+    fn abort_closes_the_active_handle_even_if_another_is_passed() {
+        let active = ConnHandle::new(1).unwrap();
+        let wrong = ConnHandle::new(2).unwrap();
+        let mut discovery = Discovery::<u16>::new(Uuid::Uuid16(0x1101), &ATTRIBUTES);
+        discovery.start(active).unwrap();
+        let _ = discovery.pop_action();
+        discovery.on_channel_opened(active, cid(), SDP_PSM, ChannelDirection::Outbound);
+        let _ = discovery.pop_action();
+        discovery.abort(wrong);
+        assert_eq!(
+            discovery.pop_action(),
+            Some(DiscoveryAction::Disconnect(active))
+        );
     }
 }

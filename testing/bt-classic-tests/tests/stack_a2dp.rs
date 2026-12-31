@@ -4,7 +4,8 @@ mod support;
 
 use bt_classic_a2dp::{A2dpEvent, A2dpSink, A2dpSource, SinkConfig, SourceConfig, rtp, sdp};
 use bt_classic_core::{
-    AttributeRange, ChannelDirection, Event, HostConfig, L2capMode, sdp_services,
+    AttributeRange, ChannelDirection, ChannelId, Event, HostConfig, L2capAction, L2capMode,
+    sdp_services,
 };
 use bt_classic_sbc::{BitpoolPolicy, Capabilities, Encoder, MAX_FRAME_LEN, Preferences};
 use bt_classic_tests::support::{
@@ -13,7 +14,7 @@ use bt_classic_tests::support::{
     pending::PendingL2cap,
     record::drain_core,
 };
-use bt_core::{Duration, Instant, Role, Status};
+use bt_core::{BdAddr, ConnHandle, Duration, Instant, Role, Status};
 use support::stack::Pair;
 
 struct Harness {
@@ -1648,6 +1649,212 @@ fn source_reconnects_over_the_existing_signaling_channel() {
 }
 
 #[test]
+fn source_reconnects_after_a_disconnect_on_the_same_link() {
+    let mut harness = Harness::new();
+    harness.setup();
+
+    harness.source.disconnect(harness.pair.now).unwrap();
+    harness.drive();
+    assert!(harness.source.session().signaling_cid().is_none());
+    assert_eq!(harness.sink.state(), bt_classic_a2dp::SinkState::Listening);
+
+    harness
+        .source
+        .connect(harness.pair.now, support::stack::PEER_B)
+        .unwrap();
+    harness.wait_for_streaming();
+}
+
+#[test]
+fn either_side_connects_again_after_a_closed_stream() {
+    let (source_addr, sink_addr) = (support::stack::PEER_A, support::stack::PEER_B);
+    for case in 0..24 {
+        let [opened_by_sink, closed_by_sink, direct] = [1, 2, 4].map(|bit| case & bit != 0);
+        let (by_source, by_sink) = [(true, false), (false, true), (true, true)][case / 8];
+        let mut harness = Harness::new();
+        let (now, handle) = (harness.pair.now, harness.pair.handle);
+        if opened_by_sink {
+            harness.sink.connect(now, source_addr).unwrap();
+        } else {
+            harness.source.connect(now, sink_addr).unwrap();
+        }
+        harness.wait_for_streaming();
+
+        // The signaling channel stays open, and its opener may have nothing to do.
+        let now = harness.pair.now;
+        if closed_by_sink {
+            harness.sink.close(now).unwrap();
+        } else {
+            harness.source.close(now).unwrap();
+        }
+        harness.drive();
+
+        let now = harness.pair.now;
+        if by_source {
+            let result = if direct {
+                harness.source.connect_direct(now, handle, sink_addr)
+            } else {
+                harness.source.connect(now, sink_addr)
+            };
+            result.unwrap();
+        }
+        if by_sink {
+            let result = if direct {
+                harness.sink.connect_direct(now, handle, source_addr)
+            } else {
+                harness.sink.connect(now, source_addr)
+            };
+            result.unwrap();
+        }
+        harness.run_for(Duration::from_secs(3));
+        assert_eq!(
+            (harness.source.state(), harness.sink.state()),
+            (
+                bt_classic_a2dp::SourceState::Streaming,
+                bt_classic_a2dp::SinkState::Streaming
+            ),
+            "opened by sink: {opened_by_sink}, closed by sink: {closed_by_sink}, \
+             connect of source: {by_source}, of sink: {by_sink}, direct: {direct}"
+        );
+    }
+}
+
+#[test]
+fn either_side_connects_again_as_soon_as_the_media_channel_is_lost() {
+    let (source_addr, sink_addr) = (support::stack::PEER_A, support::stack::PEER_B);
+    for case in 0..8 {
+        let [opened_by_sink, lost_by_sink, by_sink] = [1, 2, 4].map(|bit| case & bit != 0);
+        let mut harness = Harness::new();
+        let (now, handle) = (harness.pair.now, harness.pair.handle);
+        if opened_by_sink {
+            harness.sink.connect(now, source_addr).unwrap();
+        } else {
+            harness.source.connect(now, sink_addr).unwrap();
+        }
+        harness.wait_for_streaming();
+        if lost_by_sink {
+            let media = harness.sink.media_cid().unwrap();
+            harness.pair.b.l2cap_disconnect(media).unwrap();
+        } else {
+            let media = harness.source.media_cid().unwrap();
+            harness.pair.a.l2cap_disconnect(media).unwrap();
+        }
+        harness.pair.pump();
+        harness.forward();
+
+        // The Abort for the lost stream has not even been sent.
+        let now = harness.pair.now;
+        let result = if by_sink {
+            harness.sink.connect_direct(now, handle, source_addr)
+        } else {
+            harness.source.connect_direct(now, handle, sink_addr)
+        };
+        result.unwrap();
+        harness.run_for(Duration::from_secs(3));
+        assert_eq!(
+            (harness.source.state(), harness.sink.state()),
+            (
+                bt_classic_a2dp::SourceState::Streaming,
+                bt_classic_a2dp::SinkState::Streaming
+            ),
+            "opened by sink: {opened_by_sink}, lost by sink: {lost_by_sink}, \
+             connects again by sink: {by_sink}"
+        );
+    }
+}
+
+fn connected((handle, addr): (ConnHandle, BdAddr)) -> Event<'static> {
+    Event::Connected {
+        handle,
+        addr,
+        role: Role::Central,
+        encryption: Default::default(),
+    }
+}
+
+fn disconnected((handle, addr): (ConnHandle, BdAddr)) -> Event<'static> {
+    Event::Disconnected {
+        handle,
+        addr,
+        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+    }
+}
+
+#[test]
+fn a_connect_that_waits_for_its_link_outlives_another_link() {
+    let other = (ConnHandle::new(0x0002).unwrap(), BdAddr::new([0x77; 6]));
+    for by_sink in [false, true] {
+        let mut harness = Harness::new();
+        let now = harness.pair.now;
+        // The link comes up after the connect, and another one ends in between.
+        if by_sink {
+            let link = (harness.pair.handle, support::stack::PEER_A);
+            let sink = &mut harness.sink;
+            sink.handle_core_event(now, &disconnected(link)).unwrap();
+            sink.connect(now, link.1).unwrap();
+            for event in [connected(other), disconnected(other), connected(link)] {
+                sink.handle_core_event(now, &event).unwrap();
+            }
+        } else {
+            let link = (harness.pair.handle, support::stack::PEER_B);
+            let source = &mut harness.source;
+            source.handle_core_event(now, &disconnected(link)).unwrap();
+            source.connect(now, link.1).unwrap();
+            for event in [connected(other), disconnected(other), connected(link)] {
+                source.handle_core_event(now, &event).unwrap();
+            }
+        }
+        harness.wait_for_streaming();
+    }
+}
+
+#[test]
+fn a_search_that_ends_after_the_peer_has_set_up_the_stream_leaves_it_alone() {
+    for search_fails in [false, true] {
+        for by_sink in [false, true] {
+            let mut harness = Harness::new();
+            let (now, handle) = (harness.pair.now, harness.pair.handle);
+            harness.source.connect(now, support::stack::PEER_B).unwrap();
+            harness.sink.connect(now, support::stack::PEER_A).unwrap();
+
+            // One search has to wait, for example behind that of another profile.
+            let search = if by_sink {
+                harness.sink.poll_action()
+            } else {
+                harness.source.poll_action()
+            };
+            assert!(matches!(search, Some(L2capAction::SdpConnect { .. })));
+            harness.wait_for_streaming();
+
+            let refused = Event::L2capChannelClosed {
+                handle,
+                cid: ChannelId::new(0x7F).unwrap(),
+                psm: bt_classic_core::sdp::SDP_PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::CONNECTION_TIMEOUT,
+            };
+            let now = harness.pair.now;
+            match (by_sink, search_fails) {
+                (false, false) => harness.pair.a.sdp_connect(now, handle).unwrap(),
+                (true, false) => harness.pair.b.sdp_connect(now, handle).unwrap(),
+                (false, true) => harness.source.handle_core_event(now, &refused).unwrap(),
+                (true, true) => harness.sink.handle_core_event(now, &refused).unwrap(),
+            };
+            harness.drive();
+            assert_eq!(
+                (harness.source.state(), harness.sink.state()),
+                (
+                    bt_classic_a2dp::SourceState::Streaming,
+                    bt_classic_a2dp::SinkState::Streaming
+                ),
+                "search of the sink: {by_sink}, search fails: {search_fails}"
+            );
+            stream_pcm_and_validate(&mut harness);
+        }
+    }
+}
+
+#[test]
 fn source_connect_direct_skips_sdp_discovery() {
     let mut harness = Harness::new();
     let handle = harness.pair.handle;
@@ -1756,4 +1963,124 @@ fn sink_disconnect_tears_down_the_session() {
     assert!(harness.source.session().stream().is_none());
     assert!(harness.sink.media_cid().is_none());
     assert!(harness.source.media_cid().is_none());
+}
+
+#[test]
+fn close_or_abort_while_own_search_waits_does_not_restart_stream() {
+    use bt_classic_a2dp::{SinkState, SourceState};
+
+    for slow_sink in [false, true] {
+        for use_abort in [false, true] {
+            for peer_ends in [false, true] {
+                let mut harness = Harness::new();
+                let handle = harness.pair.handle;
+                let now = harness.pair.now;
+
+                // Slow side starts connect (opens its own SDP channel and sends a search).
+                if slow_sink {
+                    harness.sink.connect(now, support::stack::PEER_A).unwrap();
+                } else {
+                    harness.source.connect(now, support::stack::PEER_B).unwrap();
+                }
+
+                // Peer opens signaling directly while the slow side's SDP answer is still
+                // in flight; hold only the slow side's SDP record/completion until after
+                // close() or abort() has finished.
+                if slow_sink {
+                    harness
+                        .source
+                        .connect_direct(now, handle, support::stack::PEER_B)
+                        .unwrap();
+                } else {
+                    harness
+                        .sink
+                        .connect_direct(now, handle, support::stack::PEER_A)
+                        .unwrap();
+                }
+
+                let mut held_sdp = Vec::new();
+                let drive_holding_sdp = |harness: &mut Harness, held: &mut Vec<_>| {
+                    for _ in 0..64 {
+                        for event in drain_core(&mut harness.pair.a) {
+                            if !slow_sink
+                                && matches!(
+                                    event.event(),
+                                    Event::SdpServiceRecord { .. } | Event::SdpComplete { .. }
+                                )
+                            {
+                                held.push(event);
+                                continue;
+                            }
+                            if let Some(ev) = input(&event) {
+                                let _ = harness.source.handle_core_event(harness.pair.now, &ev);
+                            }
+                        }
+                        for event in drain_core(&mut harness.pair.b) {
+                            if slow_sink
+                                && matches!(
+                                    event.event(),
+                                    Event::SdpServiceRecord { .. } | Event::SdpComplete { .. }
+                                )
+                            {
+                                held.push(event);
+                                continue;
+                            }
+                            if let Some(ev) = input(&event) {
+                                let _ = harness.sink.handle_core_event(harness.pair.now, &ev);
+                            }
+                        }
+                        harness.apply_actions();
+                        harness.pair.pump();
+                        harness.collect_events();
+                    }
+                };
+
+                drive_holding_sdp(&mut harness, &mut held_sdp);
+                assert!(!held_sdp.is_empty(), "expected SDP result to be in flight");
+                assert_eq!(harness.source.state(), SourceState::Streaming);
+                assert_eq!(harness.sink.state(), SinkState::Streaming);
+
+                // Either the slow side or the peer closes/aborts the stream.
+                let now = harness.pair.now;
+                let sink_calls = slow_sink ^ peer_ends;
+                if sink_calls {
+                    if use_abort {
+                        harness.sink.abort(now).unwrap();
+                    } else {
+                        harness.sink.close(now).unwrap();
+                    }
+                } else if use_abort {
+                    harness.source.abort(now).unwrap();
+                } else {
+                    harness.source.close(now).unwrap();
+                }
+                harness.drive();
+                assert_ne!(harness.source.state(), SourceState::Streaming);
+                assert_ne!(harness.sink.state(), SinkState::Streaming);
+
+                // Now deliver the delayed SDP response and advance past the 2 s delay.
+                for record in held_sdp {
+                    if let Some(ev) = input(&record) {
+                        if slow_sink {
+                            let _ = harness.sink.handle_core_event(harness.pair.now, &ev);
+                        } else {
+                            let _ = harness.source.handle_core_event(harness.pair.now, &ev);
+                        }
+                    }
+                }
+                harness.run_for(Duration::from_secs(4));
+
+                assert!(
+                    matches!(harness.source.state(), SourceState::Idle),
+                    "source must stay idle (slow_sink={slow_sink}, use_abort={use_abort}, peer_ends={peer_ends}, state={:?})",
+                    harness.source.state()
+                );
+                assert!(
+                    matches!(harness.sink.state(), SinkState::Idle | SinkState::Listening),
+                    "sink must stay idle/listening (slow_sink={slow_sink}, use_abort={use_abort}, peer_ends={peer_ends}, state={:?})",
+                    harness.sink.state()
+                );
+            }
+        }
+    }
 }

@@ -295,6 +295,17 @@ impl Session {
         Ok(true)
     }
 
+    /// Takes over what the facade knows about a link it is about to use.
+    ///
+    /// The session forgets the link security when it disconnects, and the core
+    /// does not report it again while the link stays up.
+    pub(crate) fn set_link_security(&mut self, handle: ConnHandle, state: SecurityState) {
+        if self.handle.is_none_or(|current| current == handle) {
+            self.security = state;
+            self.security_handle = Some(handle);
+        }
+    }
+
     /// Closes the signaling and media channels, if any.
     pub fn disconnect(&mut self) -> Result<(), Error> {
         let handle = self.handle;

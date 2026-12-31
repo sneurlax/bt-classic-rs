@@ -95,3 +95,11 @@ pub const MIN_L2CAP_MTU: u16 = avdtp::MIN_L2CAP_MTU;
 /// between: reporting an instant it has already passed would be due on every
 /// pass and spin the whole loop.
 pub(crate) const START_RETRY: bt_core::Duration = bt_core::Duration::from_millis(5);
+
+/// How long a connect leaves the setup to a peer that opened the signaling
+/// channel.
+///
+/// Two sides that start at the same time would refuse the configuration of each
+/// other, so the side that opened the channel goes first. A peer that has nothing
+/// to do, for example after the application closed the stream, never starts.
+pub(crate) const PEER_SETUP_WAIT: bt_core::Duration = bt_core::Duration::from_secs(2);

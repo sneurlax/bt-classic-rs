@@ -12,15 +12,15 @@ use bt_classic_sbc::{Encoder, Preferences};
 use bt_core::collections::Deque;
 use bt_core::{BdAddr, ConnHandle, Duration, Error as CoreError, Instant, well_known};
 
-use crate::START_RETRY;
 use crate::avdtp::{self, MediaType, SepType, Session, SessionConfig, StreamState};
 use crate::error::Error;
 use crate::profile::{
-    A2dpEvent, CodecConfig, Deferred, MAX_EVENTS, MAX_SBC_CAPABILITIES_LEN, MediaTx,
-    encode_reconfigure_sbc_capabilities, encode_sbc_capabilities,
+    A2dpEvent, CodecConfig, Deferred, MAX_EVENTS, MAX_SBC_CAPABILITIES_LEN, MediaTx, Peers,
+    answers_search, encode_reconfigure_sbc_capabilities, encode_sbc_capabilities,
 };
 use crate::rtp;
 use crate::sdp::RecordInfo;
+use crate::{PEER_SETUP_WAIT, START_RETRY};
 
 /// Recommended capacity of the caller-provided source PCM ring, in samples.
 ///
@@ -191,6 +191,7 @@ pub struct A2dpSource<'a, const MEDIA_LEN: usize = DEFAULT_MEDIA_LEN> {
     now: Instant,
     handle: Option<ConnHandle>,
     addr: Option<BdAddr>,
+    peers: Peers,
     connect_requested: bool,
     /// The source opened the AVDTP signaling channel and must drive discovery.
     initiated: bool,
@@ -233,6 +234,7 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             now: Instant::ZERO,
             handle: None,
             addr: None,
+            peers: Peers::new(),
             connect_requested: false,
             initiated: false,
             awaiting_security: false,
@@ -331,32 +333,30 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
     ///
     /// The source starts SDP discovery as soon as the ACL connection handle for
     /// `addr` is known (through [`bt_classic_core::Event::Connected`]) and then
-    /// follows the AVDTP stream setup sequence automatically. A tracked ACL
-    /// handle for a different peer is never used for this request.
+    /// follows the AVDTP stream setup sequence automatically. A link that is
+    /// already up is used at once, also after [`Self::disconnect`]. A tracked
+    /// ACL handle for a different peer is never used for this request.
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         if !matches!(self.state, SourceState::Idle) {
             return Err(Error::UnexpectedState);
         }
         self.now = now;
-        match self.handle {
-            Some(handle) if self.addr == Some(addr) => {
-                self.addr = Some(addr);
-                self.connect_requested = false;
-                self.begin_discovery(handle)
-            }
-            Some(_) => {
-                // The tracked ACL belongs to a different peer; wait for the
-                // requested peer's connected event instead of using it.
+        if self.handle.is_none() || self.addr != Some(addr) {
+            if let Some(previous) = self.handle {
+                // The tracked ACL belongs to a different peer.
+                self.discovery.abort(previous);
                 let _ = self.avdtp.disconnect();
-                self.handle = None;
-                self.addr = Some(addr);
-                self.connect_requested = true;
-                self.state = SourceState::WaitingForLink;
-                Ok(())
             }
+            if self.addr != Some(addr) {
+                self.remote_record = None;
+            }
+            self.handle = self.peers.handle(addr);
+            self.addr = Some(addr);
+        }
+        self.connect_requested = self.handle.is_none();
+        match self.handle {
+            Some(handle) => self.begin_discovery(handle),
             None => {
-                self.addr = Some(addr);
-                self.connect_requested = true;
                 self.state = SourceState::WaitingForLink;
                 Ok(())
             }
@@ -450,6 +450,10 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 self.state = previous;
                 return Err(error);
             }
+            // The peer may have set the stream up during the own search.
+            if let Some(handle) = self.handle {
+                self.discovery.abort(handle);
+            }
             return Ok(());
         }
         // No closable stream: cancel any setup in progress so a later SDP
@@ -479,6 +483,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
         if let Err(error) = self.schedule_action(SourceAction::Abort { seid }) {
             self.state = previous;
             return Err(error);
+        }
+        if let Some(handle) = self.handle {
+            self.discovery.abort(handle);
         }
         Ok(())
     }
@@ -704,6 +711,7 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
     pub fn handle_core_event(&mut self, now: Instant, event: &Event<'_>) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.peers.update(link);
             match link {
                 LinkEvent::Connected { handle, addr } => {
                     if let Some(current) = self.handle
@@ -727,6 +735,10 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 }
                 LinkEvent::Disconnected { handle, reason } => {
                     if self.handle == Some(handle) || self.handle.is_none() {
+                        if self.connect_requested {
+                            // The link that `connect` waits for is still to come.
+                            return Ok(());
+                        }
                         let _ = self.avdtp.handle_core_event(now, event);
                         self.drain_avdtp();
                         self.reset_link();
@@ -778,6 +790,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 && !self.connect_requested
             {
                 self.handle = Some(handle);
+                if let Some(state) = self.peers.security(handle) {
+                    self.avdtp.set_link_security(handle, state);
+                }
             }
         }
 
@@ -833,13 +848,21 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
 
     fn handle_discovery_error(&mut self, error: Error) {
         self.connect_requested = false;
+        self.emit(A2dpEvent::Error(error));
         if self.state == SourceState::Discovering {
             self.state = SourceState::Idle;
         }
-        self.fail(error);
     }
 
     fn begin_signaling(&mut self, handle: ConnHandle) -> Result<(), Error> {
+        if self
+            .avdtp
+            .stream()
+            .is_some_and(|stream| stream.state != StreamState::Aborting)
+        {
+            // The peer has set the stream up during the SDP search.
+            return Ok(());
+        }
         if self.avdtp.signaling_cid().is_some() {
             // The signaling channel is still open from a released stream. The
             // original initiator keeps that role; drive discovery again instead
@@ -847,9 +870,12 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             if self.initiated {
                 self.drive_endpoint_discovery();
             } else {
-                self.state = SourceState::Connecting;
+                self.wait_for_peer_setup();
             }
             return Ok(());
+        }
+        if let Some(state) = self.peers.security(handle) {
+            self.avdtp.set_link_security(handle, state);
         }
         match self.avdtp.connect_signaling(self.now, handle) {
             Ok(initiated) => {
@@ -870,6 +896,18 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                 Err(error)
             }
         }
+    }
+
+    /// The peer opened the signaling channel and sets the stream up. This side
+    /// does it when the peer does not begin in time.
+    fn wait_for_peer_setup(&mut self) {
+        self.state = SourceState::Connecting;
+        let retry_at = self.now.wrapping_add(PEER_SETUP_WAIT);
+        self.pending = Some(Deferred {
+            action: SourceAction::Discover,
+            retry_at,
+            deadline: retry_at.wrapping_add(self.config.avdtp.response_timeout),
+        });
     }
 
     fn drive_endpoint_discovery(&mut self) {
@@ -899,6 +937,10 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             self.run_pending(true);
             return;
         }
+        if self.avdtp.stream().is_some() && !self.awaiting_configuration && answers_search(&event) {
+            // The peer has set the stream up while this side still searched.
+            return;
+        }
         match event {
             avdtp::Event::SignalingConnected { .. } => {
                 // Only the side that opened the signaling channel starts
@@ -914,6 +956,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                         "signaling connected",
                         text("peer initiated, waiting for its setup")
                     );
+                    if self.state == SourceState::Connecting {
+                        self.wait_for_peer_setup();
+                    }
                 }
             }
             avdtp::Event::DiscoveryComplete { .. } => {
@@ -985,6 +1030,7 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                             self.dispatch_action(SourceAction::Open { seid });
                         } else {
                             self.state = SourceState::Configured;
+                            self.pending = None;
                         }
                     }
                     StreamState::Open => {
@@ -1057,6 +1103,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             }
             avdtp::Event::Closed { .. } => {
                 info!("a2dp", "source stream closed");
+                if let Some(handle) = self.handle {
+                    self.discovery.abort(handle);
+                }
                 let active = self.codec.is_some() || self.remote_seid.is_some();
                 self.stop_stream();
                 self.pending = None;
@@ -1068,6 +1117,14 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             avdtp::Event::Aborted { .. } => {
                 info!("a2dp", "source stream aborted");
                 let active = self.codec.is_some();
+                if !active && self.state != SourceState::Aborting {
+                    // The loss of the media channel ended this stream already. A
+                    // new connect may have begun since then.
+                    return;
+                }
+                if let Some(handle) = self.handle {
+                    self.discovery.abort(handle);
+                }
                 self.stop_stream();
                 self.pending = None;
                 self.state = SourceState::Idle;
@@ -1080,6 +1137,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                     return;
                 }
                 info!("a2dp", "source media closed");
+                if let Some(handle) = self.handle {
+                    self.discovery.abort(handle);
+                }
                 let active = self.codec.is_some()
                     || self.remote_seid.is_some()
                     || self.state == SourceState::Opening
@@ -1093,6 +1153,10 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             }
             avdtp::Event::SignalingClosed { handle, reason } => {
                 info!("a2dp", "signaling closed");
+                if let Some(current) = self.handle {
+                    self.discovery.abort(current);
+                }
+                self.discovery.abort(handle);
                 self.stop_stream();
                 self.pending = None;
                 self.awaiting_configuration = false;
@@ -1352,7 +1416,11 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
 
     fn execute_action(&mut self, action: SourceAction) -> Result<(), Error> {
         match action {
-            SourceAction::Discover => self.avdtp.discover(self.now),
+            SourceAction::Discover => {
+                self.avdtp.discover(self.now)?;
+                self.state = SourceState::FindingEndpoint;
+                Ok(())
+            }
             SourceAction::GetCapabilities { seid, all } => {
                 if all {
                     self.avdtp.get_all_capabilities(self.now, seid)
@@ -1507,6 +1575,9 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
 
     /// Returns the source to a recoverable state after a failed procedure.
     fn recover_after_failure(&mut self) {
+        if let Some(handle) = self.handle {
+            self.discovery.abort(handle);
+        }
         self.pending = None;
         self.encoder = None;
         self.codec = None;
@@ -1557,9 +1628,6 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             }
         }
         self.remote_seid = None;
-        if let Some(handle) = self.handle {
-            self.discovery.abort(handle);
-        }
         if self.avdtp.signaling_cid().is_none() {
             self.initiated = false;
         }
@@ -2046,6 +2114,132 @@ mod tests {
     }
 
     #[test]
+    fn connect_uses_a_link_that_is_already_up() {
+        let mut source = source_with::<8, 672>(SourceConfig::default());
+        let first = (ConnHandle::new(1).unwrap(), BdAddr::new([1; 6]));
+        let second = (ConnHandle::new(2).unwrap(), BdAddr::new([2; 6]));
+        for (handle, addr) in [first, second] {
+            source
+                .handle_core_event(Instant::ZERO, &connected(handle, addr))
+                .unwrap();
+        }
+
+        for (handle, addr) in [second, first, first] {
+            source.connect(Instant::ZERO, addr).unwrap();
+            assert_eq!(source.state(), SourceState::Discovering);
+            assert!(matches!(
+                source.poll_action(),
+                Some(L2capAction::SdpConnect { handle: used }) if used == handle
+            ));
+            source.disconnect(Instant::ZERO).unwrap();
+            source
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capChannelClosed {
+                        handle,
+                        cid: bt_classic_core::ChannelId::new(0x40).unwrap(),
+                        psm: bt_classic_core::sdp::SDP_PSM,
+                        direction: bt_classic_core::ChannelDirection::Outbound,
+                        reason: bt_core::Status::SUCCESS,
+                    },
+                )
+                .unwrap();
+            while source.poll_action().is_some() {}
+        }
+
+        let (handle, addr) = first;
+        source
+            .handle_core_event(
+                Instant::ZERO,
+                &Event::Disconnected {
+                    handle,
+                    addr,
+                    reason: bt_core::Status::SUCCESS,
+                },
+            )
+            .unwrap();
+        source.connect(Instant::ZERO, addr).unwrap();
+        assert_eq!(source.state(), SourceState::WaitingForLink);
+        assert!(source.poll_action().is_none());
+    }
+
+    #[test]
+    fn a_waiting_connect_outlives_another_link() {
+        let mut source = source_with::<8, 672>(SourceConfig::default());
+        let (other, handle) = (ConnHandle::new(1).unwrap(), ConnHandle::new(2).unwrap());
+        let (other_peer, peer) = (BdAddr::new([1; 6]), BdAddr::new([2; 6]));
+        source.connect(Instant::ZERO, peer).unwrap();
+        for event in [
+            connected(other, other_peer),
+            Event::Disconnected {
+                handle: other,
+                addr: other_peer,
+                reason: bt_core::Status::SUCCESS,
+            },
+        ] {
+            source.handle_core_event(Instant::ZERO, &event).unwrap();
+        }
+        assert_eq!(source.state(), SourceState::WaitingForLink);
+        assert_eq!(source.poll_event(), None);
+
+        source
+            .handle_core_event(Instant::ZERO, &connected(handle, peer))
+            .unwrap();
+        assert_eq!(source.state(), SourceState::Discovering);
+    }
+
+    /// The core reports the encryption of a link once. It still counts when either
+    /// side connects again.
+    #[test]
+    fn a_secured_link_is_still_secured_after_a_disconnect() {
+        let mut source = source_with::<8, 672>(SourceConfig {
+            avdtp: SessionConfig {
+                security: SecurityRequirements::encrypted(),
+                ..SessionConfig::default()
+            },
+            ..SourceConfig::default()
+        });
+        let handle = ConnHandle::new(1).unwrap();
+        let peer = BdAddr::new([1; 6]);
+        let encryption = bt_classic_core::EncryptionEnabled::OnAesCcm;
+        let encrypted = Event::EncryptionChanged {
+            handle,
+            status: bt_core::Status::SUCCESS,
+            encryption,
+            key_size: Some(16),
+            security: SecurityState {
+                encryption,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        };
+        for event in [connected(handle, peer), encrypted] {
+            source.handle_core_event(Instant::ZERO, &event).unwrap();
+        }
+
+        for _ in 0..2 {
+            source.connect_direct(Instant::ZERO, handle, peer).unwrap();
+            assert!(matches!(
+                source.poll_action(),
+                Some(L2capAction::Connect { psm: AVDTP_PSM, .. })
+            ));
+            source.disconnect(Instant::ZERO).unwrap();
+            while source.poll_action().is_some() {}
+        }
+
+        let request = Event::L2capChannelRequest {
+            handle,
+            cid: bt_classic_core::ChannelId::new(0x40).unwrap(),
+            psm: AVDTP_PSM,
+        };
+        source.handle_core_event(Instant::ZERO, &request).unwrap();
+        assert!(matches!(
+            source.poll_action(),
+            Some(L2capAction::Accept { .. })
+        ));
+    }
+
+    #[test]
     fn disconnect_cancels_a_pending_connect_and_forgets_the_link() {
         let mut source = source_with::<8, 672>(SourceConfig::default());
         let handle = ConnHandle::new(1).unwrap();
@@ -2183,6 +2377,15 @@ mod tests {
     ) {
         let mut source = source_with::<64, 672>(SourceConfig::default());
         let (handle, signaling) = inbound_signaling(&mut source);
+        peer_configures_source(&mut source, handle, signaling);
+        (source, handle, signaling)
+    }
+
+    fn peer_configures_source(
+        source: &mut A2dpSource<'static, 672>,
+        handle: ConnHandle,
+        signaling: bt_classic_core::ChannelId,
+    ) {
         let config = bt_classic_sbc::Config {
             frequency: bt_classic_sbc::SamplingFrequency::Hz44100,
             channel_mode: bt_classic_sbc::ChannelMode::JointStereo,
@@ -2219,9 +2422,8 @@ mod tests {
                 },
             )
             .unwrap();
-        drain_source_actions(&mut source, handle);
+        drain_source_actions(source, handle);
         while source.poll_event().is_some() {}
-        (source, handle, signaling)
     }
 
     fn peer_opens_source(
@@ -2590,6 +2792,176 @@ mod tests {
         assert_eq!(source.state(), SourceState::Closing);
         assert_eq!(source.poll_event(), None);
         assert!(sent_command(&mut source, avdtp::SignalId::Close).is_some());
+    }
+
+    #[test]
+    fn a_late_sdp_search_leaves_the_stream_of_the_peer_alone() {
+        let (mut source, handle, _) = peer_configured_source();
+        for initiated in [false, true] {
+            source.initiated = initiated;
+            source.begin_signaling(handle).unwrap();
+            assert_eq!(source.state(), SourceState::Configured);
+            assert!(source.poll_action().is_none());
+        }
+
+        source.handle_discovery_error(Error::NotFound);
+        assert_eq!(source.poll_event(), Some(A2dpEvent::Error(Error::NotFound)));
+        assert_eq!(source.state(), SourceState::Configured);
+        assert!(source.poll_action().is_none());
+    }
+
+    #[test]
+    fn a_late_endpoint_search_leaves_the_stream_of_the_peer_alone() {
+        let sink_endpoint = [2 << 2, 1 << 3];
+        for (message, body) in [(0x02, &sink_endpoint[..]), (0x03, &[0x19][..])] {
+            let mut source = source_with::<64, 672>(SourceConfig::default());
+            let handle = ConnHandle::new(1).unwrap();
+            let signaling = bt_classic_core::ChannelId::new(0x40).unwrap();
+            source
+                .connect_direct(Instant::ZERO, handle, BdAddr::new([1; 6]))
+                .unwrap();
+            source
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capChannelOpened {
+                        handle,
+                        cid: signaling,
+                        psm: AVDTP_PSM,
+                        mtu: 672,
+                        direction: bt_classic_core::ChannelDirection::Outbound,
+                    },
+                )
+                .unwrap();
+            let discover = avdtp::SignalId::Discover;
+            let label = sent_command(&mut source, discover).unwrap();
+            peer_configures_source(&mut source, handle, signaling);
+            assert_eq!(source.state(), SourceState::Configured);
+
+            // The answer to Discover comes only now.
+            let mut answer = std::vec![label << 4 | message, discover.as_raw()];
+            answer.extend_from_slice(body);
+            source
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capData {
+                        handle,
+                        cid: signaling,
+                        data: &answer,
+                    },
+                )
+                .unwrap();
+            assert_eq!(source.state(), SourceState::Configured);
+            assert_eq!(source.poll_event(), None);
+            assert!(source.poll_action().is_none());
+        }
+    }
+
+    #[test]
+    fn connect_sets_up_the_stream_when_the_peer_only_opens_signaling() {
+        let handle = ConnHandle::new(1).unwrap();
+        let cid = bt_classic_core::ChannelId::new(0x40).unwrap();
+        let request = Event::L2capChannelRequest {
+            handle,
+            cid,
+            psm: AVDTP_PSM,
+        };
+        let opened = Event::L2capChannelOpened {
+            handle,
+            cid,
+            psm: AVDTP_PSM,
+            mtu: 672,
+            direction: bt_classic_core::ChannelDirection::Inbound,
+        };
+        for connect_first in [false, true] {
+            let mut source = source_with::<8, 672>(SourceConfig::default());
+            source.handle_core_event(Instant::ZERO, &request).unwrap();
+            if !connect_first {
+                source.handle_core_event(Instant::ZERO, &opened).unwrap();
+            }
+            source
+                .connect_direct(Instant::ZERO, handle, BdAddr::new([1; 6]))
+                .unwrap();
+            if connect_first {
+                source.handle_core_event(Instant::ZERO, &opened).unwrap();
+            }
+            assert_eq!(source.state(), SourceState::Connecting);
+            assert_eq!(sent_command(&mut source, avdtp::SignalId::Discover), None);
+
+            let end = Instant::ZERO.wrapping_add(crate::PEER_SETUP_WAIT);
+            assert_eq!(source.next_deadline(), Some(end));
+            source.handle_timeout(end);
+            assert_eq!(source.state(), SourceState::FindingEndpoint);
+            assert!(sent_command(&mut source, avdtp::SignalId::Discover).is_some());
+        }
+    }
+
+    #[test]
+    fn connect_leaves_the_setup_to_a_peer_that_starts_it() {
+        let mut source = source_with::<64, 672>(SourceConfig::default());
+        let (handle, signaling) = inbound_signaling(&mut source);
+        source
+            .connect_direct(Instant::ZERO, handle, BdAddr::new([1; 6]))
+            .unwrap();
+        peer_configures_source(&mut source, handle, signaling);
+
+        source.handle_timeout(Instant::ZERO.wrapping_add(crate::PEER_SETUP_WAIT));
+        assert_eq!(sent_command(&mut source, avdtp::SignalId::Discover), None);
+        assert_eq!(source.state(), SourceState::Configured);
+    }
+
+    #[test]
+    fn a_connect_after_a_lost_media_channel_outlives_the_abort() {
+        for initiated in [false, true] {
+            let (mut source, handle, signaling) = peer_configured_source();
+            peer_opens_source(&mut source, handle, signaling);
+            let cid = bt_classic_core::ChannelId::new(0x41).unwrap();
+            let direction = bt_classic_core::ChannelDirection::Inbound;
+            for event in [
+                Event::L2capChannelRequest {
+                    handle,
+                    cid,
+                    psm: AVDTP_PSM,
+                },
+                Event::L2capChannelOpened {
+                    handle,
+                    cid,
+                    psm: AVDTP_PSM,
+                    mtu: 672,
+                    direction,
+                },
+                Event::L2capChannelClosed {
+                    handle,
+                    cid,
+                    psm: AVDTP_PSM,
+                    direction,
+                    reason: bt_core::Status::SUCCESS,
+                },
+            ] {
+                source.handle_core_event(Instant::ZERO, &event).unwrap();
+            }
+            source.initiated = initiated;
+            source
+                .connect_direct(Instant::ZERO, handle, BdAddr::new([1; 6]))
+                .unwrap();
+
+            // The peer confirms the end of the lost stream only now.
+            let abort = avdtp::SignalId::Abort;
+            let label = sent_command(&mut source, abort).unwrap();
+            source
+                .handle_core_event(
+                    Instant::ZERO,
+                    &Event::L2capData {
+                        handle,
+                        cid: signaling,
+                        data: &[label << 4 | 0x02, abort.as_raw()],
+                    },
+                )
+                .unwrap();
+            let discover_at = source.next_deadline().unwrap();
+            source.handle_timeout(discover_at);
+            assert_eq!(source.state(), SourceState::FindingEndpoint);
+            assert!(sent_command(&mut source, avdtp::SignalId::Discover).is_some());
+        }
     }
 
     #[test]

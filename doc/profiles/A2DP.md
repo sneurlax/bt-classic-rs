@@ -37,15 +37,23 @@ depends on the profile crate.
   clock-drift compensation remains an application responsibility).
 - Security is checked before stream setup; the profile emits
   `SecurityRequired` and never pairs by itself. Link security state is tracked
-  per ACL handle and filtered by handle; it is reset on ACL disconnect and on
-  an explicit `disconnect()`, so a new link must satisfy the policy again.
-- Each facade tracks one ACL link at a time. `connect(addr)` only reuses a
-  tracked ACL handle when the peer address matches; a different peer's
-  `Connected` event is ignored while a `connect(addr)` is pending, and
-  `connect_direct` rejects a handle/address that contradicts the tracked link.
+  per ACL handle and filtered by handle; it is reset on ACL disconnect, so a new
+  link must satisfy the policy again. It outlives a `disconnect()`, because the
+  core does not report it again while the link stays up.
+- Each facade tracks one ACL link at a time. `connect(addr)` uses the link to
+  that peer when it is already up, also after a `disconnect()`, and otherwise
+  waits for its `Connected` event. The links of other peers may come and go while
+  a `connect(addr)` waits, and `connect_direct` rejects a handle/address that
+  contradicts the tracked link.
   `disconnect()` cancels pending setup flags and clears the tracked handle and
   address. Media or signaling channel loss clears the stream state and returns
-  the facade to its resting state; an ACL disconnect emits `Disconnected` once.
+  the facade to its resting state, from which a `connect` may follow at once; an
+  ACL disconnect emits `Disconnected` once.
+- The side that opened the signaling channel sets the stream up, also the next
+  one after a `close()`. A `connect` on the other side leaves that to the peer for
+  two seconds and then searches for an endpoint itself. It does not start at once,
+  because each side refuses a configuration that crosses its own. BTstack does the
+  same after 200 ms without a command of the peer.
 - Delay Reporting is negotiated as an AVDTP service category. The SNK is always
   the INT and the SRC is always the ACP for Delay Reporting (A2DP §5.1.1.2); a
   source can stop offering it with `SourceConfig::delay_reporting`.
@@ -78,7 +86,8 @@ depends on the profile crate.
   reported as `Streaming`. BlueZ and Zephyr reject a Close that comes before the
   media channel is connected; the facade then ends the stream with Abort and
   reports `Error` in place of `Closed`. SDP discovery failures
-  emit `Error` and return the facade to its resting state. A listening sink
+  emit `Error` and return the facade to its resting state. A search that ends
+  late leaves a stream alone that the peer has set up meanwhile. A listening sink
   performs SDP discovery for an inbound source on ACL connection (or when
   `listen` is called with a known handle) and keeps the discovered record in
   `remote_record()`. `PcmUnderrun`/`PcmOverrun` count PCM frames (samples per

@@ -167,6 +167,19 @@ Completion:
 - A successful `Connection Complete` is only accepted when it matches an
   outstanding outbound connect, an inbound link the host already accepted, or
   the tolerated late completion after `cancel_connect`.
+- When both devices page each other, a failure ends only one of the two
+  procedures. While the inbound request is undecided, accept-timeout and
+  post-paging link-termination statuses end the inbound request and keep our
+  page running, while other statuses end our own page (emitting
+  `ConnectionFailed` unless it was cancelled). Once the inbound request is
+  accepted, the two procedures report a single outcome without
+  `ConnectionFailed` for the side that lost (including `Command Status`
+  errors), and `Role Discovery` verifies the controller's role when the link
+  comes up.
+- The controller also completes a request the host rejected, with the reason of
+  the rejection (or `Connection Accept Timeout Exceeded` if the controller's
+  accept timer fired first). The host skips that completion, so its own page to
+  the same peer goes on. The two procedures need room for one link only.
 - An unmatched successful completion is not tracked and emits no `Connected`
   event; the host queues a `Disconnect` for the unexpected link. An inbound
   request the application has not accepted counts as unmatched.

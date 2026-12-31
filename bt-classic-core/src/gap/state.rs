@@ -12,7 +12,7 @@ use bt_core::addr::{
     Role,
 };
 use bt_core::time::Instant;
-use bt_core::{Eir, MAX_EIR_LEN};
+use bt_core::{Eir, MAX_EIR_LEN, Status};
 
 /// Default maximum number of cached devices.
 ///
@@ -103,6 +103,9 @@ pub(crate) struct PendingIncoming {
     pub class_of_device: ClassOfDevice,
     /// Whether the request is undecided or already accepted.
     pub state: IncomingState,
+    /// Whether this inbound request overlapped with an outbound page to the
+    /// same peer, so the winning link's controller role must be verified.
+    pub crossed: bool,
     /// Current role reported by a `Role Change` event that raced ahead of
     /// `Connection Complete`.
     pub observed_role: Option<Role>,
@@ -526,6 +529,11 @@ pub(crate) struct GapState<
     /// bounded instead of matching an unrelated link from the same address
     /// much later.
     pub cancelled_connects: Vec<PendingConnect, MAX_CONNECTIONS>,
+    /// Peers whose inbound request the host rejected, with the rejection status
+    /// and the time until which its `Connection Complete` is expected.
+    ///
+    /// That event says nothing about a page of our own to the same peer.
+    pub rejected_incoming: Vec<(BdAddr, Status, Instant), MAX_CONNECTIONS>,
     pub pending_incoming: Vec<PendingIncoming, MAX_CONNECTIONS>,
     pub pending_remote_name: Option<PendingRemoteName>,
     pub remote_name_result: RemoteNameResult,
@@ -549,6 +557,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_DEVICES: usize>
             inquiry: InquiryState::Idle,
             pending_connects: Vec::new(),
             cancelled_connects: Vec::new(),
+            rejected_incoming: Vec::new(),
             pending_incoming: Vec::new(),
             pending_remote_name: None,
             remote_name_result: RemoteNameResult::new(),
@@ -629,6 +638,27 @@ impl<const MAX_CONNECTIONS: usize, const MAX_DEVICES: usize>
 
     // ---- pending procedures ----
 
+    #[must_use]
+    pub fn has_pending_connect(&self, addr: BdAddr) -> bool {
+        self.pending_connects
+            .iter()
+            .any(|pending| pending.addr == addr)
+    }
+
+    #[must_use]
+    pub fn has_cancelled_connect(&self, addr: BdAddr) -> bool {
+        self.cancelled_connects
+            .iter()
+            .any(|cancelled| cancelled.addr == addr)
+    }
+
+    #[must_use]
+    pub fn has_accepted_incoming(&self, addr: BdAddr) -> bool {
+        self.pending_incoming.iter().any(|pending| {
+            pending.addr == addr && matches!(pending.state, IncomingState::Accepted { .. })
+        })
+    }
+
     pub fn take_pending_connect(&mut self, addr: BdAddr) -> Option<PendingConnect> {
         let index = self
             .pending_connects
@@ -677,6 +707,80 @@ impl<const MAX_CONNECTIONS: usize, const MAX_DEVICES: usize>
                 index += 1;
             }
         }
+    }
+
+    /// Records that an inbound request was rejected and the controller still
+    /// has to complete it.
+    pub fn note_rejected_incoming(&mut self, addr: BdAddr, status: Status, deadline: Instant) {
+        if MAX_CONNECTIONS == 0 {
+            return;
+        }
+        let _ = self.take_rejected_incoming(addr);
+        if self.rejected_incoming.is_full() {
+            let evict = self
+                .rejected_incoming
+                .iter()
+                .position(|(rejected, _, _)| {
+                    !self.has_pending_connect(*rejected) && !self.has_cancelled_connect(*rejected)
+                })
+                .or_else(|| {
+                    self.rejected_incoming
+                        .iter()
+                        .position(|(rejected, _, _)| !self.has_pending_connect(*rejected))
+                });
+            match evict {
+                Some(index) => {
+                    let _ = self.rejected_incoming.remove(index);
+                }
+                None if self.has_pending_connect(addr) => {
+                    let _ = self.rejected_incoming.remove(0);
+                }
+                // Never evict an actively paged peer to record a stranger that
+                // has no outbound page to protect.
+                None => return,
+            }
+        }
+        let _ = self.rejected_incoming.push((addr, status, deadline));
+    }
+
+    /// Returns whether a rejected inbound request of `addr` was outstanding.
+    pub fn take_rejected_incoming(&mut self, addr: BdAddr) -> bool {
+        let count = self.rejected_incoming.len();
+        self.rejected_incoming
+            .retain(|(rejected, _, _)| *rejected != addr);
+        self.rejected_incoming.len() != count
+    }
+
+    /// Removes and returns whether a rejected inbound request of `addr` with
+    /// matching `status` (or a racing controller accept-timeout `0x10`) was
+    /// outstanding.
+    pub fn take_rejected_incoming_status(&mut self, addr: BdAddr, status: Status) -> bool {
+        let Some(index) = self
+            .rejected_incoming
+            .iter()
+            .position(|(rejected, expected, _)| {
+                *rejected == addr
+                    && (*expected == status || status == Status::CONNECTION_ACCEPT_TIMEOUT_EXCEEDED)
+            })
+        else {
+            return false;
+        };
+        let _ = self.rejected_incoming.remove(index);
+        true
+    }
+
+    /// Removes and returns whether a rejected inbound request of `addr` with
+    /// the exact `status` was outstanding.
+    pub fn take_rejected_incoming_exact(&mut self, addr: BdAddr, status: Status) -> bool {
+        let Some(index) = self
+            .rejected_incoming
+            .iter()
+            .position(|(rejected, expected, _)| *rejected == addr && *expected == status)
+        else {
+            return false;
+        };
+        let _ = self.rejected_incoming.remove(index);
+        true
     }
 
     // ---- security requests ----

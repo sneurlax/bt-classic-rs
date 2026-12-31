@@ -262,16 +262,34 @@ impl<
             }
             CommandContext::GapRemoteNameCancel(_) => {}
             CommandContext::GapConnect(addr) => {
-                let _ = self.gap.take_pending_connect(addr);
-                self.push_event(EventMeta::ConnectionFailed { addr, status });
-            }
-            CommandContext::GapConnectCancel(_) => {}
-            CommandContext::GapAccept(addr) => {
-                if self.gap.take_pending_incoming(addr).is_some() {
+                let had_active = self.gap.take_pending_connect(addr).is_some();
+                let _ = self.gap.take_cancelled_connect(addr);
+                if let Some(pending) = self
+                    .gap
+                    .pending_incoming
+                    .iter_mut()
+                    .find(|pending| pending.addr == addr)
+                {
+                    pending.crossed = false;
+                }
+                if had_active && !self.gap.has_accepted_incoming(addr) {
                     self.push_event(EventMeta::ConnectionFailed { addr, status });
                 }
             }
-            CommandContext::GapReject(_) => {}
+            CommandContext::GapConnectCancel(addr) => {
+                let _ = self.gap.take_cancelled_connect(addr);
+            }
+            CommandContext::GapAccept(addr) => {
+                if self.gap.take_pending_incoming(addr).is_some()
+                    && !self.gap.has_pending_connect(addr)
+                {
+                    self.push_event(EventMeta::ConnectionFailed { addr, status });
+                }
+            }
+            CommandContext::GapReject(addr, expected) => {
+                let _ = self.gap.take_rejected_incoming_exact(addr, expected);
+            }
+            CommandContext::GapRejectRaw(_) => {}
             CommandContext::GapDisconnect(handle) => {
                 if let Some(connection) = self.gap.connection_mut(handle) {
                     connection.disconnecting = false;
@@ -577,16 +595,40 @@ impl<
             CommandContext::GapRemoteName(addr) => self.finish_remote_name(addr, status, false),
             CommandContext::GapRemoteNameCancel(_) => {}
             CommandContext::GapConnect(addr) => {
-                let _ = self.gap.take_pending_connect(addr);
-                self.push_event(EventMeta::ConnectionFailed { addr, status });
-            }
-            CommandContext::GapConnectCancel(_) => {}
-            CommandContext::GapAccept(addr) => {
-                if self.gap.take_pending_incoming(addr).is_some() {
+                let had_active = self.gap.take_pending_connect(addr).is_some();
+                let _ = self.gap.take_cancelled_connect(addr);
+                if let Some(pending) = self
+                    .gap
+                    .pending_incoming
+                    .iter_mut()
+                    .find(|pending| pending.addr == addr)
+                {
+                    pending.crossed = false;
+                }
+                if had_active && !self.gap.has_accepted_incoming(addr) {
                     self.push_event(EventMeta::ConnectionFailed { addr, status });
                 }
             }
-            CommandContext::GapReject(_) => {}
+            CommandContext::GapConnectCancel(addr) => {
+                // `Connection Already Exists` means the link raced ahead of
+                // the cancel and its `Connection Complete` may still arrive
+                // (Vol 4 Part E §7.1.6); any other error means no completion
+                // will come from the cancelled page.
+                if status != Status::CONNECTION_ALREADY_EXISTS {
+                    let _ = self.gap.take_cancelled_connect(addr);
+                }
+            }
+            CommandContext::GapAccept(addr) => {
+                if self.gap.take_pending_incoming(addr).is_some()
+                    && !self.gap.has_pending_connect(addr)
+                {
+                    self.push_event(EventMeta::ConnectionFailed { addr, status });
+                }
+            }
+            CommandContext::GapReject(addr, expected) => {
+                let _ = self.gap.take_rejected_incoming_exact(addr, expected);
+            }
+            CommandContext::GapRejectRaw(_) => {}
             CommandContext::GapDisconnect(handle) => {
                 // A link the controller already dropped can surface as a failed
                 // `Disconnect` instead of `Disconnection Complete`. Other
@@ -844,7 +886,8 @@ pub(super) enum CommandContext {
     GapConnect(BdAddr),
     GapConnectCancel(BdAddr),
     GapAccept(BdAddr),
-    GapReject(BdAddr),
+    GapReject(BdAddr, Status),
+    GapRejectRaw(BdAddr),
     GapDisconnect(ConnHandle),
     GapDisconnectRaw(ConnHandle),
     GapLinkInfo {

@@ -177,6 +177,7 @@ impl<
         }
 
         self.gap.cancelled_connects.clear();
+        self.gap.rejected_incoming.clear();
         self.gap.pending_remote_name = None;
         self.gap.remote_name_result.clear();
         self.gap.pending_security.clear();

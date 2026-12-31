@@ -392,6 +392,28 @@ fn client_discovers_the_server_record_and_exchanges_data() {
     harness.close();
 }
 
+/// A small limit makes the server cut its record at many places, also inside the
+/// length octets of an element.
+#[test]
+fn the_server_record_can_arrive_in_small_fragments() {
+    for sdp_max_bytes in 16..=40 {
+        let client = SppConfig {
+            sdp_max_bytes,
+            ..SppConfig::default()
+        };
+        let mut harness = Harness::new(client, SppConfig::server(channel(SERVER_CHANNEL)));
+        harness.connect(false);
+        assert!(
+            harness
+                .client_events
+                .iter()
+                .any(|event| matches!(event, AppEvent::Connected { .. })),
+            "limit {sdp_max_bytes}: {:?}",
+            harness.client_events
+        );
+    }
+}
+
 #[test]
 fn a_server_with_manual_acceptance_reports_and_accepts_the_channel() {
     let server_config = SppConfig {

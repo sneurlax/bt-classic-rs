@@ -106,7 +106,16 @@ impl<
         {
             return Err(Error::WouldBlock);
         }
-        if self.gap.connection_count() + self.gap.pending_connects.len() >= MAX_CONNECTIONS
+        // An inbound request from the same peer (or a peer we are already
+        // paging) ends in the same link.
+        let incoming = self
+            .gap
+            .pending_incoming
+            .iter()
+            .filter(|pending| pending.addr != addr && !self.gap.has_pending_connect(pending.addr))
+            .count();
+        if self.gap.connection_count() + self.gap.pending_connects.len() + incoming
+            >= MAX_CONNECTIONS
             || self.gap.pending_connects.is_full()
         {
             return Err(Error::NoResources);
@@ -131,6 +140,14 @@ impl<
             observed_role: None,
             deadline: now.wrapping_add(self.config.connect_timeout),
         });
+        if let Some(pending) = self
+            .gap
+            .pending_incoming
+            .iter_mut()
+            .find(|pending| pending.addr == addr)
+        {
+            pending.crossed = true;
+        }
         Ok(())
     }
 
@@ -224,11 +241,30 @@ impl<
             return Err(Error::WouldBlock);
         }
 
+        self.queue_reject(addr, reason)?;
+        let _ = self.gap.pending_incoming.swap_remove(index);
+        Ok(())
+    }
+
+    /// Queues the rejection of an inbound request.
+    ///
+    /// The controller completes a rejected request like any other procedure
+    /// (Vol 4 Part E §7.1.9), so the host remembers it: the failure must not
+    /// end a page of its own to the same peer.
+    pub(super) fn queue_reject(
+        &mut self,
+        addr: BdAddr,
+        reason: HostRejectReason,
+    ) -> Result<(), Error> {
+        let status = Status::from(reason);
         self.enqueue_command(
-            CommandContext::GapReject(addr),
+            CommandContext::GapReject(addr, status),
             Command::RejectConnectionRequest { addr, reason },
         )?;
-        let _ = self.gap.pending_incoming.swap_remove(index);
+        let deadline = self
+            .now
+            .wrapping_add(self.timeout_from_slots(self.config.connection_accept_timeout));
+        self.gap.note_rejected_incoming(addr, status, deadline);
         Ok(())
     }
 

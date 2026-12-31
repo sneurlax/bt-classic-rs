@@ -509,7 +509,9 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
                 self.discard_queued_tx(index, &mut effects);
                 Ok(effects)
             }
-            ChannelState::WaitDisconnect => Err(Error::WouldBlock),
+            // The Disconnection Request is on its way or deferred, so there is
+            // nothing left to retry.
+            ChannelState::WaitDisconnect => Ok(effects),
             // §6.1.3 Table 6.3: refusing a pending inbound connection sends the
             // final L2CAP_CONNECTION_RSP. §4.3 requires it after a Pending
             // response, so the peer's ERTX wait ends promptly.

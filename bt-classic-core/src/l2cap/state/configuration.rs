@@ -479,11 +479,11 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
 
     /// Sends the positive Configure Response for a peer request.
     ///
-    /// A positive response carries the agreed MTU (§5.1). A successful ERTM
-    /// configuration must also include the responder's Retransmission and Flow
-    /// Control option; without it the peer cannot size its I-frames and may
-    /// abandon the channel. `flags` mirrors the C bit of the request being
-    /// answered (§4.4).
+    /// A positive response carries the agreed outgoing MTU (§5.1). A successful
+    /// ERTM or Streaming configuration also includes the Retransmission and
+    /// Flow Control option with the responder's outgoing window, MPS, and timer
+    /// values (§5.4); without it some peers abandon the channel. `flags`
+    /// mirrors the C bit of the request being answered (§4.4).
     pub(super) fn send_configure_accept(
         &mut self,
         index: usize,
@@ -491,7 +491,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
         identifier: u8,
         flags: u16,
     ) -> Result<(), Error> {
-        let (remote_cid, local_mtu, remote_mtu, params, remote_segmented, remote_ertm) = {
+        let (remote_cid, remote_mtu, params, remote_segmented, remote_ertm) = {
             let Some(channel) = self.channels[index].as_ref() else {
                 return Ok(());
             };
@@ -500,7 +500,6 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
             };
             (
                 remote_cid,
-                channel.local_mtu,
                 channel.remote_mtu,
                 channel.params,
                 channel.remote_segmented,
@@ -508,9 +507,10 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
             )
         };
 
-        // §5.1: a positive response should include the actual agreed MTU, the
-        // minimum of the requester's MTU and this device's capability.
-        let agreed_mtu = local_mtu.min(remote_mtu.unwrap_or(DEFAULT_MTU));
+        // §5.1: a positive response should include the MTU this device will use
+        // to send, the minimum of the requested MTU and its outgoing capability.
+        // The MTU it can receive belongs into its own Configure Request.
+        let agreed_mtu = remote_mtu.unwrap_or(DEFAULT_MTU).min(self.max_mtu());
         let mut options = Vec::<u8, 32>::new();
         let _ = options.extend_from_slice(&[option::MTU, 2]);
         let _ = options.extend_from_slice(&agreed_mtu.to_le_bytes());
@@ -518,15 +518,17 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
             let mut segmented = params.segmented;
             let mut ertm = params.ertm;
             if let Some(remote) = remote_segmented {
-                // A positive response may not exceed the parameters the peer
-                // offered in its request.
-                segmented.mps = segmented.mps.min(remote.mps);
+                // §5.4: likewise the largest payload this device will send,
+                // which is the peer's requested MPS bounded by `L2CAP_MTU`.
+                segmented.mps = remote.mps.min(self.max_mtu());
                 segmented.fcs |= remote.fcs;
             }
             if let Some(remote) = remote_ertm
                 && params.mode.is_ertm()
             {
-                ertm.tx_window = ertm.tx_window.min(remote.tx_window);
+                // §5.4: `TxWindowSize` in a positive response is the transmit
+                // window this device will use, matching `SegmentedChannel`.
+                ertm.tx_window = remote.tx_window;
             }
             // §5.4: a positive response carries the timeout values the sender
             // will use, never the zero placeholders from the peer's request.

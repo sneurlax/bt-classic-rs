@@ -737,6 +737,224 @@ fn best_effort_qos_is_accepted_without_a_qos_response() {
     }
 }
 
+/// §5.1 and §5.4: the MTU, MPS, and ERTM TxWindowSize of a positive response
+/// describe what this device will send. A smaller limit for receiving must not
+/// lower them, while MTU and MPS stay bounded by `L2CAP_MTU`.
+#[test]
+fn configure_accept_states_what_this_device_will_send() {
+    let now = Instant::from_micros(0);
+    let (mut state, handle, local_cid) = basic_inbound_config_with_mtu(MIN_MTU);
+    let mut options = std::vec::Vec::new();
+    options.extend_from_slice(&[option::MTU, 2]);
+    options.extend_from_slice(&64u16.to_le_bytes());
+    state
+        .receive(
+            handle,
+            PbFlag::Complete,
+            &configure_request_with_flags(local_cid, 9, 0, &options),
+            now,
+        )
+        .unwrap();
+    let response = poll_signaling(&mut state, now);
+    assert_eq!(response_result(&response), config_result::SUCCESS);
+    assert_eq!(&response[14..], &[option::MTU, 2, 64, 0]);
+
+    // On L2CAP_MTU = 64, a peer offering MTU = 672 and MPS = 65535 is bounded
+    // to L2CAP_MTU (64) for both MTU and MPS.
+    let oversized_peer = SegmentedParams {
+        mps: u16::MAX,
+        fcs: true,
+    };
+    let mut oversized_opts = std::vec::Vec::new();
+    oversized_opts.extend_from_slice(&[option::MTU, 2]);
+    oversized_opts.extend_from_slice(&672u16.to_le_bytes());
+    oversized_opts.extend_from_slice(&signal::encode_rfc_mode_option(
+        L2capMode::EnhancedRetransmission,
+        &oversized_peer,
+        &ErtmParams::new(),
+    ));
+    oversized_opts.extend_from_slice(&signal::encode_fcs_option(true));
+    let response = inbound_ertm_configure_accept(
+        extended_features::ENHANCED_RETRANSMISSION | extended_features::FCS,
+        &configure_request_with_flags(MIN_DYNAMIC_CID, 9, 0, &oversized_opts),
+    );
+    assert_eq!(response_result(&response), config_result::SUCCESS);
+    let mtu_off = option_offset(&response, option::MTU).expect("MTU option");
+    assert_eq!(&response[mtu_off + 2..mtu_off + 4], 64u16.to_le_bytes());
+    let rfc_off =
+        option_offset(&response, option::RETRANSMISSION_AND_FLOW_CONTROL).expect("RFC option");
+    assert_eq!(&response[rfc_off + 9..rfc_off + 11], 64u16.to_le_bytes());
+
+    // Asymmetric ERTM receive vs send limits on L2CAP_MTU = 1024: local receive
+    // uses MTU 100, MPS 32, TxWindow 2; peer requests MTU 672, MPS 512,
+    // TxWindow 8. The positive response must report MTU 672, MPS 512,
+    // TxWindow 8 (not clamped to local receive limits).
+    let mut big = L2capState::<2, 4, 1024>::new(Duration::from_secs(30), Duration::from_secs(300));
+    let handle = ConnHandle::new(1).unwrap();
+    big.add_connection(handle).unwrap();
+    let conn_index = big.connection_index(handle).unwrap();
+    big.connections[conn_index].as_mut().unwrap().peer_features =
+        Some(extended_features::ENHANCED_RETRANSMISSION | extended_features::FCS);
+    let local_ertm = ErtmParams {
+        tx_window: 2,
+        ..ErtmParams::new()
+    };
+    let local_seg = SegmentedParams { mps: 32, fcs: true };
+    let policy = PsmPolicy::accepting(100)
+        .with_ertm(local_ertm)
+        .with_segmented(local_seg);
+    big.register_psm(TEST_PSM, policy).unwrap();
+    let psm = TEST_PSM.to_le_bytes();
+    let peer_cid = PEER_CID.to_le_bytes();
+    big.receive(
+        handle,
+        PbFlag::Complete,
+        &signal_pdu(&command(
+            code::CONNECTION_REQUEST,
+            1,
+            &[psm[0], psm[1], peer_cid[0], peer_cid[1]],
+        )),
+        now,
+    )
+    .unwrap();
+    let mut out = [0u8; 128];
+    let conn_rsp = big.poll_tx(&mut out, 128, now).unwrap();
+    assert_eq!(out[4], code::CONNECTION_RESPONSE);
+    assert!(conn_rsp.len >= 12);
+    let local_cfg_req = big.poll_tx(&mut out, 128, now).unwrap();
+    assert_eq!(out[4], code::CONFIGURE_REQUEST);
+    let local_cfg_id = out[5];
+    assert!(local_cfg_req.len >= 12);
+
+    let peer_seg = SegmentedParams {
+        mps: 512,
+        fcs: true,
+    };
+    let peer_ertm = ErtmParams {
+        tx_window: 8,
+        ..ErtmParams::new()
+    };
+    let mut peer_opts = std::vec::Vec::new();
+    peer_opts.extend_from_slice(&[option::MTU, 2]);
+    peer_opts.extend_from_slice(&672u16.to_le_bytes());
+    peer_opts.extend_from_slice(&signal::encode_rfc_mode_option(
+        L2capMode::EnhancedRetransmission,
+        &peer_seg,
+        &peer_ertm,
+    ));
+    peer_opts.extend_from_slice(&signal::encode_fcs_option(true));
+    big.receive(
+        handle,
+        PbFlag::Complete,
+        &configure_request_with_flags(MIN_DYNAMIC_CID, 9, 0, &peer_opts),
+        now,
+    )
+    .unwrap();
+    let rsp_tx = big.poll_tx(&mut out, 128, now).unwrap();
+    let rsp = out[..rsp_tx.len].to_vec();
+    assert_eq!(rsp[4], code::CONFIGURE_RESPONSE);
+    assert_eq!(response_result(&rsp), config_result::SUCCESS);
+    let mtu_off = option_offset(&rsp, option::MTU).expect("MTU option");
+    assert_eq!(&rsp[mtu_off + 2..mtu_off + 4], 672u16.to_le_bytes());
+    let rfc_off = option_offset(&rsp, option::RETRANSMISSION_AND_FLOW_CONTROL).expect("RFC option");
+    assert_eq!(
+        rsp[rfc_off + 3],
+        peer_ertm.tx_window,
+        "positive response must report outgoing TxWindowSize (8), not local receive window (2)"
+    );
+    assert_eq!(
+        &rsp[rfc_off + 9..rfc_off + 11],
+        peer_seg.mps.to_le_bytes(),
+        "positive response must report outgoing MPS (512), not local receive MPS (32)"
+    );
+
+    // Also verify with smaller peer MPS (32) and peer TxWindow 8 vs local
+    // receive TxWindow 2 that the channel actually transmits 7 unacked I-frames
+    // matching the advertised TxWindowSize = 8.
+    let mut cfg_rsp_data = std::vec::Vec::new();
+    cfg_rsp_data.extend_from_slice(&MIN_DYNAMIC_CID.to_le_bytes());
+    cfg_rsp_data.extend_from_slice(&0u16.to_le_bytes());
+    cfg_rsp_data.extend_from_slice(&config_result::SUCCESS.to_le_bytes());
+    big.receive(
+        handle,
+        PbFlag::Complete,
+        &signal_pdu(&command(
+            code::CONFIGURE_RESPONSE,
+            local_cfg_id,
+            &cfg_rsp_data,
+        )),
+        now,
+    )
+    .unwrap();
+    // Open a second channel with peer MPS = 32, peer TxWindow = 8, local TxWindow = 2.
+    let peer_cid2 = (PEER_CID + 1).to_le_bytes();
+    big.receive(
+        handle,
+        PbFlag::Complete,
+        &signal_pdu(&command(
+            code::CONNECTION_REQUEST,
+            2,
+            &[psm[0], psm[1], peer_cid2[0], peer_cid2[1]],
+        )),
+        now,
+    )
+    .unwrap();
+    let _ = big.poll_tx(&mut out, 128, now).unwrap(); // Connection Response
+    let _ = big.poll_tx(&mut out, 128, now).unwrap(); // Local Configure Request
+    let local_cfg_id2 = out[5];
+    let cid2 = MIN_DYNAMIC_CID + 1;
+    let peer_seg2 = SegmentedParams { mps: 32, fcs: true };
+    let mut peer_opts2 = std::vec::Vec::new();
+    peer_opts2.extend_from_slice(&[option::MTU, 2]);
+    peer_opts2.extend_from_slice(&672u16.to_le_bytes());
+    peer_opts2.extend_from_slice(&signal::encode_rfc_mode_option(
+        L2capMode::EnhancedRetransmission,
+        &peer_seg2,
+        &peer_ertm,
+    ));
+    peer_opts2.extend_from_slice(&signal::encode_fcs_option(true));
+    big.receive(
+        handle,
+        PbFlag::Complete,
+        &configure_request_with_flags(cid2, 10, 0, &peer_opts2),
+        now,
+    )
+    .unwrap();
+    let rsp2_tx = big.poll_tx(&mut out, 128, now).unwrap();
+    let rsp2 = out[..rsp2_tx.len].to_vec();
+    let rfc_off2 =
+        option_offset(&rsp2, option::RETRANSMISSION_AND_FLOW_CONTROL).expect("RFC option");
+    assert_eq!(rsp2[rfc_off2 + 3], 8);
+    let mut cfg_rsp_data2 = std::vec::Vec::new();
+    cfg_rsp_data2.extend_from_slice(&cid2.to_le_bytes());
+    cfg_rsp_data2.extend_from_slice(&0u16.to_le_bytes());
+    cfg_rsp_data2.extend_from_slice(&config_result::SUCCESS.to_le_bytes());
+    big.receive(
+        handle,
+        PbFlag::Complete,
+        &signal_pdu(&command(
+            code::CONFIGURE_RESPONSE,
+            local_cfg_id2,
+            &cfg_rsp_data2,
+        )),
+        now,
+    )
+    .unwrap();
+    big.send(ChannelId::from_raw(cid2), &[0x5a; 200]).unwrap();
+    let mut iframes = 0usize;
+    for _ in 0..16 {
+        if big.poll_tx(&mut out, 128, now).is_some() {
+            iframes += 1;
+        } else {
+            break;
+        }
+    }
+    assert_eq!(
+        iframes, 7,
+        "all 7 unacked segments fit within the advertised TxWindowSize = 8"
+    );
+}
+
 /// §5.1: a positive Basic-mode Configure Response advertises the actual agreed
 /// MTU, clamped to the local capability and the requester's request.
 #[test]

@@ -11,7 +11,7 @@
 //! number and a CRC-32; the encoding lives in [`crate::bond_record`].
 
 use alloc::vec;
-use bt_core::{BdAddr, LinkKey};
+use bt_core::{BdAddr, LinkKey, LinkKeyType};
 use esp_bootloader_esp_idf::partitions::{PARTITION_TABLE_MAX_LEN, read_partition_table};
 use esp_hal::Blocking;
 use esp_hal::flash::Flash;
@@ -160,15 +160,21 @@ impl BondStore {
         best
     }
 
-    /// Persists `addr` and `key`, replacing the previous bond.
+    /// Persists the key of `addr` and its type, replacing the previous bond.
     ///
     /// This erases a 4 KiB sector and programs one page, which stalls the core
     /// (interrupts are disabled) for tens of milliseconds. Call it when the
     /// link is quiet, for example right after pairing completes.
-    pub fn save(&mut self, addr: BdAddr, key: LinkKey) -> Result<(), BondError> {
+    pub fn save(
+        &mut self,
+        addr: BdAddr,
+        key: LinkKey,
+        key_type: LinkKeyType,
+    ) -> Result<(), BondError> {
         let bond = Bond {
             addr,
             key,
+            key_type,
             sequence: self.sequence.wrapping_add(1),
         };
         let index = self.active ^ 1;

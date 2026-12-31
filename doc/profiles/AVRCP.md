@@ -63,7 +63,8 @@ return the one-element array form. Each record builder accepts an optional
   fails (configurable).
 - A controller reports a refused control channel as `Disconnected`. When only the
   browsing channel is refused, it reports `BrowsingDisconnected` and stays
-  connected.
+  connected. It asks for one channel of each kind at a time, so `connect` and
+  `connect_direct` return `UnexpectedState` while an attempt is running.
 
 ## Cover art
 

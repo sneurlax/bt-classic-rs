@@ -42,10 +42,14 @@ impl<
 
     pub(crate) fn connect_direct(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
-        if self.role != AvrcpRole::Controller || self.control.is_open() {
+        if self.role != AvrcpRole::Controller
+            || self.control.is_open()
+            || matches!(self.state, AvrcpState::Discovering | AvrcpState::Connecting)
+        {
             return Err(Error::UnexpectedState);
         }
         self.handle = Some(handle);
+        self.connect_requested = false;
         self.begin_control(handle, CONTROL_PSM, None)
     }
 
@@ -81,7 +85,7 @@ impl<
         if self.role != AvrcpRole::Controller || !self.control.is_open() {
             return Err(Error::UnexpectedState);
         }
-        if self.browsing.is_open() {
+        if self.browsing.is_open() || self.state == AvrcpState::BrowsingConnecting {
             return Ok(());
         }
         let Some(handle) = self.handle else {

@@ -133,11 +133,14 @@ impl<
     }
 
     /// Connects on an existing ACL link without SDP discovery.
+    ///
+    /// Like `connect`, this returns [`Error::UnexpectedState`] while an earlier
+    /// attempt is running.
     pub fn connect_direct(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.engine.connect_direct(now, handle)
     }
 
-    /// Opens the browsing channel.
+    /// Opens the browsing channel, unless it is open or opening already.
     pub fn connect_browsing(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.connect_browsing(now)
     }

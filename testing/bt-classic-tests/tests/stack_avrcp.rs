@@ -6,8 +6,8 @@ mod support;
 
 use bt_classic_avrcp::{
     AvrcpConfig, AvrcpController, AvrcpCoverArt, AvrcpCoverArtConfig, AvrcpRole, AvrcpState,
-    AvrcpStatus, AvrcpTarget, CoverArtKind, ElementAttributes, ImageHandle, NotificationEvent,
-    PassthroughOperation, PlayStatus, TargetConfig, avrcp_target_record,
+    AvrcpStatus, AvrcpTarget, CoverArtKind, ElementAttributes, Error, ImageHandle,
+    NotificationEvent, PassthroughOperation, PlayStatus, TargetConfig, avrcp_target_record,
     pdu::{
         MEDIA_ATTRIBUTE_ARTIST, MEDIA_ATTRIBUTE_DEFAULT_COVER_ART, MEDIA_ATTRIBUTE_TITLE,
         PDU_GET_TOTAL_NUMBER_OF_ITEMS, PDU_SET_BROWSED_PLAYER, SCOPE_MEDIA_PLAYER,
@@ -16,7 +16,7 @@ use bt_classic_avrcp::{
 use bt_classic_core::{
     ChannelId, ChannelState, DEFAULT_MTU, ErtmParams, Event, HostConfig, L2capAction,
     L2capChannelParams, L2capMode, L2capModeMask, PsmPolicy, SdpConfig, SegmentedParams,
-    ServiceRecord, ServiceSet, sdp_services_from_records,
+    ServiceRecord, ServiceSet, sdp::SDP_PSM, sdp_services_from_records,
 };
 use bt_classic_obex::{ImageProperties, ResponseCode, bip_imaging_responder_record};
 use bt_classic_tests::support::avrcp::{Seen, seen, seen_cover_art};
@@ -108,6 +108,17 @@ impl Harness {
     }
 
     fn with_params(
+        srm: bool,
+        controller_params: L2capChannelParams,
+        target_params: L2capChannelParams,
+    ) -> Self {
+        let mut harness = Self::connecting(srm, controller_params, target_params);
+        harness.drive(256);
+        harness
+    }
+
+    /// Creates a harness whose controller has just been told to connect.
+    fn connecting(
         srm: bool,
         controller_params: L2capChannelParams,
         target_params: L2capChannelParams,
@@ -204,7 +215,7 @@ impl Harness {
         target.listen(now).unwrap();
         controller.connect(now, PEER_B).unwrap();
 
-        let mut harness = Self {
+        Self {
             pair,
             controller,
             target,
@@ -219,9 +230,7 @@ impl Harness {
             cover_art_properties: Vec::new(),
             cover_art_image: Vec::new(),
             cover_art_thumbnail: Vec::new(),
-        };
-        harness.drive(256);
-        harness
+        }
     }
 
     fn drive(&mut self, rounds: usize) {
@@ -1024,6 +1033,58 @@ fn a_controller_reports_a_peer_that_refuses_its_channels() {
         "{events:?}"
     );
     assert_eq!(controller.state(), AvrcpState::Idle);
+}
+
+/// The answer to the search is slow, and the application asks for a direct
+/// connection meanwhile. The target refuses a second control channel.
+#[test]
+fn a_late_search_does_not_end_the_session() {
+    let params = L2capChannelParams::basic(DEFAULT_MTU);
+    let mut harness = Harness::connecting(true, params, params);
+    let direct = harness
+        .controller
+        .connect_direct(harness.pair.now, harness.pair.handle);
+
+    let mut answers = Vec::new();
+    for _ in 0..32 {
+        harness.apply_actions();
+        harness.forward();
+        let mut idle = false;
+        while !idle {
+            idle = true;
+            for from_a in [true, false] {
+                while let Some(packet) = harness.pair.poll_pdu(from_a) {
+                    idle = false;
+                    let sdp = harness.pair.a.l2cap_channels().any(|channel| {
+                        channel.psm == SDP_PSM
+                            && packet.2[2..4] == channel.local_cid.raw().to_le_bytes()
+                    });
+                    if sdp && !from_a {
+                        answers.push(packet);
+                    } else {
+                        harness.pair.deliver(from_a, packet);
+                    }
+                }
+            }
+        }
+        harness.collect_events();
+    }
+    assert_eq!(answers.len(), 1);
+    for packet in answers {
+        harness.pair.deliver(false, packet);
+    }
+    harness.drive(32);
+
+    assert!(
+        matches!(
+            harness.controller_seen[..],
+            [Seen::Connected, Seen::BrowsingConnected]
+        ),
+        "{:?}",
+        harness.controller_seen
+    );
+    assert_eq!(harness.controller.state(), AvrcpState::Browsing);
+    assert_eq!(direct, Err(Error::UnexpectedState));
 }
 
 #[test]

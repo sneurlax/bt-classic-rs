@@ -627,6 +627,100 @@ mod tests {
         assert_eq!(engine.state(), AvrcpState::Connected);
     }
 
+    /// The peer may refuse a second channel while the first one is opening, which
+    /// would look like the end of the attempt.
+    #[test]
+    fn an_attempt_asks_for_each_channel_once() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let mut engine = searching();
+        let refused = Err(Error::UnexpectedState);
+        assert_eq!(engine.connect_direct(now, handle), refused);
+        engine.handle_core_event(now, &closed(SDP_PSM)).unwrap();
+        assert_eq!(engine.connect_direct(now, handle), refused);
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Connect {
+                psm: CONTROL_PSM,
+                ..
+            })
+        ));
+
+        engine
+            .handle_core_event(
+                now,
+                &Event::L2capChannelOpened {
+                    handle,
+                    cid: ChannelId::new(0x41).unwrap(),
+                    psm: CONTROL_PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+        engine.connect_browsing(now).unwrap();
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Connect {
+                psm: BROWSING_PSM,
+                ..
+            })
+        ));
+        assert!(engine.poll_action().is_none());
+    }
+
+    /// The security that a `connect` waited for arrives after `connect_direct`.
+    #[test]
+    fn a_direct_connect_replaces_one_that_waits_for_security() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let addr = BdAddr::new([0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
+        let config = AvrcpConfig {
+            security: Some(SecurityRequirements {
+                authentication: true,
+                ..SecurityRequirements::NONE
+            }),
+            ..AvrcpConfig::default()
+        };
+        let mut engine: Engine<512, 512, 672, 512, 16> =
+            Engine::new(AvrcpRole::Controller, config).unwrap();
+        engine.connect(now, addr).unwrap();
+        engine
+            .handle_core_event(
+                now,
+                &Event::Connected {
+                    handle,
+                    addr,
+                    role: bt_core::Role::Central,
+                    encryption: bt_classic_core::EncryptionEnabled::Off,
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.state(), AvrcpState::WaitingForSecurity);
+
+        engine.connect_direct(now, handle).unwrap();
+        engine
+            .handle_core_event(
+                now,
+                &Event::AuthenticationComplete {
+                    handle: Some(handle),
+                    addr,
+                    status: Status::SUCCESS,
+                    security: SecurityState {
+                        authenticated: true,
+                        ..SecurityState::NONE
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.state(), AvrcpState::Connecting);
+        assert!(matches!(
+            engine.poll_action(),
+            Some(L2capAction::Connect { .. })
+        ));
+        assert!(engine.poll_action().is_none());
+    }
+
     /// The close of the previous channel arrives while the next one is opening.
     #[test]
     fn a_reconnect_does_not_mistake_the_previous_close_for_a_refusal() {

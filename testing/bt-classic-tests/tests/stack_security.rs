@@ -2539,6 +2539,70 @@ fn security_manager_rejects_a_late_answer_after_prompt_expiry() {
     ));
 }
 
+/// The user compares the number of one device while another one connects and
+/// leaves again.
+#[test]
+fn security_manager_keeps_a_question_while_another_link_comes_and_goes() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let mut stack = initialized_with(&controller, HostConfig::default(), now);
+    let mut security = SecurityManager::with_policy(SecurityPolicy {
+        user_confirmation: bt_classic_core::UserConfirmationPolicy::Deferred,
+        ..SecurityPolicy::default()
+    });
+    let [first, second] = [31, 32].map(|raw| ConnHandle::new(raw).unwrap());
+    establish_link(&mut stack, &controller, now, first, PEER);
+    security.on_connected(first);
+    controller.user_confirmation_request(&mut stack, now, PEER, 123_456);
+    forward_events(&mut stack, &mut security);
+
+    establish_link(&mut stack, &controller, now, second, PEER_TWO);
+    security.on_connected(second);
+    controller.disconnection_complete(
+        &mut stack,
+        now,
+        Status::SUCCESS,
+        second,
+        Status::REMOTE_USER_TERMINATED_CONNECTION,
+    );
+    forward_events(&mut stack, &mut security);
+
+    assert_eq!(security.confirm_user_confirmation(PEER, true), Ok(()));
+    security.service(now, &mut stack);
+    assert_eq!(
+        poll_one(&mut stack).opcode(),
+        op::USER_CONFIRMATION_REQUEST_REPLY
+    );
+
+    // A crossing outbound page failing with CONNECTION_ALREADY_EXISTS also
+    // leaves the inbound deferred prompt open.
+    let config = HostConfig {
+        scan_enable: bt_classic_core::ScanEnable::Both,
+        ..HostConfig::default()
+    };
+    let mut stack = initialized_with(&controller, config, now);
+    let mut security = SecurityManager::with_policy(SecurityPolicy {
+        user_confirmation: bt_classic_core::UserConfirmationPolicy::Deferred,
+        ..SecurityPolicy::default()
+    });
+    stack.connect(now, PEER).unwrap();
+    assert_eq!(poll_one(&mut stack).opcode(), op::CREATE_CONNECTION);
+    controller.connection_request(&mut stack, now, PEER, ClassOfDevice::UNSPECIFIED, 0x01);
+    forward_events(&mut stack, &mut security);
+    stack
+        .accept_connection(PEER, bt_core::Role::Central)
+        .unwrap();
+    controller.user_confirmation_request(&mut stack, now, PEER, 654_321);
+    controller.command_status(
+        &mut stack,
+        now,
+        op::CREATE_CONNECTION,
+        Status::CONNECTION_ALREADY_EXISTS,
+    );
+    forward_events(&mut stack, &mut security);
+    assert_eq!(security.confirm_user_confirmation(PEER, true), Ok(()));
+}
+
 #[test]
 fn security_manager_fails_closed_when_the_key_size_query_fails() {
     let now = Instant::from_micros(0);

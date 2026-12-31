@@ -810,10 +810,8 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         let packet = writer.finish()?;
         self.queue_packet(packet)?;
 
-        self.server_continue_pending =
-            spec.code == ResponseCode::Continue && !matches!(self.srm, SrmState::Active);
+        self.server_continue_pending = spec.code.is_continue();
         if !spec.code.is_continue() {
-            self.server_continue_pending = false;
             self.server_srmp_wait = false;
             self.srm = SrmState::Disabled;
         }
@@ -926,14 +924,14 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
                 let mut body: Vec<u8, BODY> = Vec::new();
                 let Ok(headers) = read_headers(message, 0, &mut body) else {
                     self.protocol_errors = self.protocol_errors.saturating_add(1);
-                    let _ = self.respond_error(self.now, ResponseCode::BadRequest);
+                    let _ = self.respond_directly(ResponseCode::BadRequest);
                     return Ok(());
                 };
                 if !self.connection_matches(&headers) {
-                    let _ = self.respond_error(self.now, ResponseCode::BadRequest);
+                    let _ = self.respond_directly(ResponseCode::BadRequest);
                     return Ok(());
                 }
-                self.respond_error(self.now, ResponseCode::Success)?;
+                self.respond_directly(ResponseCode::Success)?;
                 self.disconnect_pending = true;
                 self.deadline = None;
                 self.state = ObexState::Disconnecting;
@@ -943,7 +941,7 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
             RequestOpcode::SetPath => {
                 let Some(flags) = message.set_path_flags() else {
                     self.protocol_errors = self.protocol_errors.saturating_add(1);
-                    let _ = self.respond_error(self.now, ResponseCode::BadRequest);
+                    let _ = self.respond_directly(ResponseCode::BadRequest);
                     return Ok(());
                 };
                 (ObexOperation::SetPath { flags }, 2)
@@ -952,7 +950,7 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
             RequestOpcode::Put { final_packet } => (ObexOperation::Put { final_packet }, 0),
             RequestOpcode::Connect => {
                 self.protocol_errors = self.protocol_errors.saturating_add(1);
-                self.respond_error(self.now, ResponseCode::BadRequest)?;
+                self.respond_directly(ResponseCode::BadRequest)?;
                 return Ok(());
             }
             RequestOpcode::Unknown(raw) => (ObexOperation::Unknown(raw), 0),
@@ -965,7 +963,7 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
             Ok(headers) => headers,
             Err(error) => {
                 self.protocol_errors = self.protocol_errors.saturating_add(1);
-                let _ = self.respond_error(self.now, ResponseCode::BadRequest);
+                let _ = self.respond_directly(ResponseCode::BadRequest);
                 self.emit(QueuedEvent::Error(error));
                 return Ok(());
             }
@@ -973,12 +971,12 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
 
         if !self.connection_matches(&headers) {
             self.protocol_errors = self.protocol_errors.saturating_add(1);
-            self.respond_error(self.now, ResponseCode::BadRequest)?;
+            self.respond_directly(ResponseCode::BadRequest)?;
             return Ok(());
         }
 
         if matches!(operation, ObexOperation::Unknown(_)) {
-            self.respond_error(self.now, ResponseCode::NotImplemented)?;
+            self.respond_directly(ResponseCode::NotImplemented)?;
             return Ok(());
         }
 
@@ -987,8 +985,8 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
             ObexOperation::Get { .. } | ObexOperation::Put { .. }
         ) {
             self.update_server_srm(&headers);
-            self.server_continue_pending = false;
         }
+        self.server_continue_pending = false;
 
         let Some(link_id) = self.link_id else {
             return Err(Error::UnexpectedState);
@@ -1005,6 +1003,16 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
             });
         }
         Ok(())
+    }
+
+    /// Answers a request that the application does not see. An application that
+    /// is sending an object has to wait for the next request before its next
+    /// part, also in single-response mode.
+    fn respond_directly(&mut self, code: ResponseCode) -> Result<(), Error> {
+        let pending = core::mem::take(&mut self.server_continue_pending);
+        let result = self.respond_error(self.now, code);
+        self.server_continue_pending = pending;
+        result
     }
 
     fn on_response(&mut self, message: Message<'_>) -> Result<(), Error> {
@@ -1464,6 +1472,66 @@ mod tests {
         let message = Message::parse(packet).unwrap();
         assert_eq!(message.request_opcode(), RequestOpcode::Connect);
         assert_eq!(message.connect_params().unwrap().max_packet, 64);
+    }
+
+    /// The peer sends a request without headers.
+    fn request(session: &mut TestSession, opcode: u8) {
+        session.received(Instant::ZERO, &[opcode, 0, 3]).unwrap();
+    }
+
+    fn send_part(session: &mut TestSession) -> Result<(), Error> {
+        let code = ResponseCode::Continue;
+        session.respond(Instant::ZERO, code, None, None, b"part", false)
+    }
+
+    fn next_code(session: &mut TestSession) -> ResponseCode {
+        let packet = session.poll_packet().unwrap();
+        Message::parse(packet).unwrap().response_code()
+    }
+
+    /// A server that has sent the first part of an object.
+    fn sending_server(srm: bool) -> TestSession {
+        let mut session = connected_server();
+        let mut buffer = [0u8; 8];
+        let mut writer = PacketWriter::request(&mut buffer, packet::opcode::GET_FINAL).unwrap();
+        if srm {
+            writer.add_srm(1).unwrap();
+        }
+        let get = writer.finish().unwrap();
+        session.received(Instant::ZERO, get).unwrap();
+        send_part(&mut session).unwrap();
+        assert_eq!(next_code(&mut session), ResponseCode::Continue);
+        session
+    }
+
+    #[test]
+    fn server_answers_abort_and_disconnect_after_a_continue() {
+        let mut session = sending_server(false);
+        request(&mut session, packet::opcode::ABORT);
+        session
+            .respond_error(Instant::ZERO, ResponseCode::Success)
+            .unwrap();
+        assert_eq!(next_code(&mut session), ResponseCode::Success);
+
+        let mut session = sending_server(false);
+        request(&mut session, packet::opcode::DISCONNECT);
+        assert_eq!(next_code(&mut session), ResponseCode::Success);
+        session.packet_delivered();
+        assert!(session.take_disconnect());
+    }
+
+    /// The application does not see such a request, so it may try to go on.
+    #[test]
+    fn application_waits_after_the_session_has_answered() {
+        for srm in [false, true] {
+            let mut session = sending_server(srm);
+            request(&mut session, packet::opcode::SESSION);
+            assert_eq!(next_code(&mut session), ResponseCode::NotImplemented);
+            assert_eq!(send_part(&mut session), Err(Error::UnexpectedState));
+
+            request(&mut session, packet::opcode::GET_FINAL);
+            send_part(&mut session).unwrap();
+        }
     }
 
     #[test]

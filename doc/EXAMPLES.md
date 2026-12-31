@@ -66,11 +66,11 @@ is retried a few times.
 
 Before a profile starts, the example authenticates and encrypts the ACL link
 (NoInputNoOutput SSP, or `BT_AUDIO_PIN`, default `0000`, for legacy pairing). A
-generated link key is printed so the next run can pass it back with
-`--link-key <hex>` and skip pairing. It sets a 5.12 s link supervision timeout
-(`--supervision-timeout <seconds>` overrides it, `0` disables it) so the
-controller tears down a link whose peer vanished instead of leaving a phantom
-connection.
+generated link key and its HCI key type are printed as 34 hex digits so the next
+run can pass them back with `--link-key <hex>` and skip pairing. It sets a
+5.12 s link supervision timeout (`--supervision-timeout <seconds>` overrides it,
+`0` disables it) so the controller tears down a link whose peer vanished instead
+of leaving a phantom connection.
 
 The HFP and HSP selections set `ScanEnable::Page`, `auto_accept_connections =
 true`, `accept_incoming_sco = true`, and a smartphone Class of Device
@@ -143,10 +143,11 @@ entry points side by side.
   `NoInputNoOutput`, rejects a missing `LinkKeyRequest` with `PIN_OR_KEY_MISSING`
   so the controller falls back to SSP, and uses `BT_AUDIO_PIN` (default `0000`)
   for legacy PIN pairing. The generated link key is kept in memory only for the
-  current run; the example prints it and accepts `--link-key <hex>` on a later
-  run to answer the `LinkKeyRequest` without pairing again. A peer bonded to
-  BlueZ cannot reuse BlueZ's link key; put it in pairing mode (or clear the old
-  pairing) before running the example.
+  current run; the example prints the 16-byte key and its 1-byte HCI key type as
+  34 hex digits and accepts `--link-key <hex>` on a later run to answer the
+  `LinkKeyRequest` without pairing again. A peer bonded to BlueZ cannot reuse
+  BlueZ's link key; put it in pairing mode (or clear the old pairing) before
+  running the example.
 - **Example AVRCP role:** the `audio_source` application owns the media
   player, so it advertises the AVRCP **target** (`avrcp_target_record!`) and
   serves inbound AVCTP with `AvrcpTarget`. A headset or speaker is the AVRCP

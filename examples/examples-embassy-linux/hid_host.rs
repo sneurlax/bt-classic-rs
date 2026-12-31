@@ -22,7 +22,7 @@ use bt_classic_embassy::{Application, Runner};
 use bt_classic_hid::{DefaultHidHost, HidEvent, HidHostConfig};
 use bt_core::{
     AuthenticationRequirements, BdAddr, ClassOfDevice, ConnHandle, Duration, Error, Instant,
-    IoCapabilities, LinkKey,
+    IoCapabilities, LinkKey, LinkKeyType,
 };
 
 use crate::common::{earlier_deadline, host_config, print_security_notice, security_manager};
@@ -44,10 +44,13 @@ struct HidHostApp {
 }
 
 impl HidHostApp {
-    fn new(target: Option<BdAddr>, link_key: Option<LinkKey>) -> Result<Self, Error> {
+    fn new(
+        target: Option<BdAddr>,
+        link_key: Option<(LinkKey, LinkKeyType)>,
+    ) -> Result<Self, Error> {
         let mut security = security_manager("BT_HID_PIN");
-        if let (Some(addr), Some(key)) = (target, link_key) {
-            let _ = security.store_link_key(StoredLinkKey::new(addr, key));
+        if let (Some(addr), Some((key, key_type))) = (target, link_key) {
+            let _ = security.store_link_key(StoredLinkKey::with_type(addr, key, key_type));
         }
 
         Ok(Self {

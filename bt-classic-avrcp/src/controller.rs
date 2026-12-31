@@ -126,16 +126,20 @@ impl<
         self.engine.protocol_errors()
     }
 
-    /// Connects to a target, starting with SDP discovery once the ACL link
-    /// exists.
+    /// Connects to the target at `addr`, starting with SDP discovery once the
+    /// ACL link to it exists.
+    ///
+    /// The controller follows one ACL link at a time. It turns to the link of
+    /// `addr`, whichever one it followed before. It waits for a link that is not up
+    /// yet until the application calls `disconnect`.
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         self.engine.connect(now, addr)
     }
 
     /// Connects on an existing ACL link without SDP discovery.
     ///
-    /// Like `connect`, this returns [`Error::UnexpectedState`] while an earlier
-    /// attempt is running.
+    /// This returns [`Error::UnexpectedState`] while an earlier attempt on the same
+    /// link is running. It gives up an attempt on another link.
     pub fn connect_direct(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.engine.connect_direct(now, handle)
     }

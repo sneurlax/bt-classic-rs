@@ -18,6 +18,7 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.links.update(link);
             return match link {
                 LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr),
                 LinkEvent::Disconnected { handle, reason } => self.on_disconnected(handle, reason),
@@ -26,6 +27,9 @@ impl<
                     handle,
                     requirements,
                 } => {
+                    if self.handle != Some(handle) {
+                        return Ok(());
+                    }
                     self.awaiting_security = true;
                     self.emit(QueuedEvent::SecurityRequired {
                         handle,

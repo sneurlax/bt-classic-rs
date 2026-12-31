@@ -304,6 +304,9 @@ Where the implementation lives. Paths are relative to the repository root.
   browsing, passthrough, timeouts, malformed input, AVRCP 1.6 cover-art
   handles/properties/images/thumbnails, SRM and continuation paths, and
   teardown.
+- `testing/bt-classic-tests/tests/stack_avrcp_links.rs` — two-peer AVRCP
+  controller address selection, waiting across unrelated links, per-link
+  security gating, and late channel cleanup when switching devices.
 - `testing/bt-classic-tests/tests/stack_pbap.rs` — two-stack PBAP SDP discovery,
   OBEX setup, folder navigation, size queries, phonebook/listing/vCard transfer,
   number lookup, path helpers, record validation, and teardown.

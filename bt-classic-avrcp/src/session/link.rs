@@ -11,14 +11,33 @@ impl<
     const BROWSING_PACKET: usize,
 > Engine<CONTROL_MESSAGE, BROWSING_MESSAGE, PACKET, METADATA, EVENTS, BROWSING_PACKET>
 {
+    /// Uses the link if a `connect` waits for its device, or if there is
+    /// neither a `connect` nor another link.
     pub(super) fn on_connected(&mut self, handle: ConnHandle, addr: BdAddr) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        let expected = match self.wanted {
+            Some(wanted) => wanted == addr,
+            None => self.handle.is_none(),
+        };
+        if !expected {
             return Ok(());
         }
-        self.handle = Some(handle);
-        self.addr = Some(addr);
+        self.use_link(Link {
+            handle,
+            addr,
+            security: SecurityState::NONE,
+        })
+    }
+
+    pub(super) fn use_link(&mut self, link: Link) -> Result<(), Error> {
+        self.follow(link.handle);
+        self.addr = Some(link.addr);
+        self.security = link.security;
         self.session_active = false;
-        if !self.security_satisfied() {
+        let wants_security = match self.role {
+            AvrcpRole::Controller => self.wanted.is_some() && self.wanted == self.addr,
+            AvrcpRole::Target => self.listening,
+        };
+        if wants_security && !self.security_satisfied() {
             self.require_security();
             return Ok(());
         }
@@ -33,29 +52,31 @@ impl<
         self.discovery.link_down(handle);
         self.requests.retain(|(link, _)| *link != handle);
         self.closing.retain(|(link, _)| *link != handle);
-        if self.handle.is_some() && self.handle != Some(handle) {
+        self.actions.retain(|action| {
+            !matches!(action, ControlAction::Disconnect { handle: link, .. } if *link == handle)
+        });
+        if self.handle != Some(handle) {
             return Ok(());
         }
-        let acl = self.handle.unwrap_or(handle);
         let active = self.session_active;
         if active {
             info!(
                 "avrcp",
                 "session down",
-                u16("handle", acl.raw()),
+                u16("handle", handle.raw()),
                 text("link disconnected")
             );
         }
         self.control.close();
         self.browsing.close();
-        self.actions.clear();
+        // A channel on another link may still have to be closed.
+        self.actions.retain(|action| {
+            matches!(action, ControlAction::Disconnect { handle: link, .. } if *link != handle)
+        });
         self.clear_transactions();
         self.reset_registrations();
         if active {
-            self.emit(QueuedEvent::Disconnected {
-                handle: acl,
-                reason,
-            });
+            self.emit(QueuedEvent::Disconnected { handle, reason });
         }
         self.reset_link();
         Ok(())
@@ -66,7 +87,8 @@ impl<
         handle: ConnHandle,
         state: SecurityState,
     ) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        // The state of another link says nothing about the next one.
+        if self.handle != Some(handle) {
             return Ok(());
         }
         self.security = state;
@@ -83,8 +105,8 @@ impl<
         };
         match self.role {
             AvrcpRole::Controller => {
-                if self.connect_requested {
-                    self.connect_requested = false;
+                if self.wanted.is_some() && self.wanted == self.addr {
+                    self.wanted = None;
                     self.begin_discovery(handle)?;
                 }
             }
@@ -219,6 +241,11 @@ impl<
         if outbound {
             let requested = self.take_request(handle, psm);
             if self.handle != Some(handle) {
+                if requested {
+                    // The application gave up this device while the channel was
+                    // still opening.
+                    return self.push_action(ControlAction::Disconnect { handle, cid });
+                }
                 return Ok(());
             }
             let wanted = self.role == AvrcpRole::Controller

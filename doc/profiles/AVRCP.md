@@ -64,7 +64,8 @@ return the one-element array form. Each record builder accepts an optional
 - A controller reports a refused control channel as `Disconnected`. When only the
   browsing channel is refused, it reports `BrowsingDisconnected` and stays
   connected. An attempt asks for one channel of each kind, so `connect` and
-  `connect_direct` return `UnexpectedState` while it is running.
+  `connect_direct` return `UnexpectedState` while it is running. Only a
+  `connect_direct` on another link gives that attempt up.
 - `disconnect` also ends an attempt to connect. The controller forgets a connect
   that waits for the link or for security, and closes a channel that opens
   afterwards. If the application connects again before that, the first control
@@ -76,6 +77,9 @@ return the one-element array form. Each record builder accepts an optional
   If a connect fails locally in the host without an `L2capChannelClosed` event
   (for example on a full channel table or an unknown handle), that request stays
   counted until the link disconnects.
+- A controller follows one ACL link at a time. `connect` uses only the link of
+  the device that it names, and waits for that link if it is not up yet. Other
+  devices that connect or leave meanwhile change nothing.
 
 ## Cover art
 

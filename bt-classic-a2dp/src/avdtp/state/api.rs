@@ -14,10 +14,13 @@ impl Session {
             remote_seps: Vec::new(),
             signaling: None,
             signaling_connecting: false,
+            held_signaling: None,
             media: None,
             media_peer_mtu: None,
             stream: None,
             pending_outbound: Deque::new(),
+            closing: Vec::new(),
+            abandoned_outbound: Vec::new(),
             pending_inbound: Vec::new(),
             pending_transaction: None,
             rx_fragment: RxFragment::new(),
@@ -95,6 +98,11 @@ impl Session {
     /// Returns one cached remote endpoint.
     pub fn remote_sep(&self, seid: u8) -> Option<&RemoteSep> {
         self.remote_seps.iter().find(|sep| sep.seid == seid)
+    }
+
+    /// Returns the ACL link the session serves.
+    pub(crate) const fn handle(&self) -> Option<ConnHandle> {
+        self.handle
     }
 
     /// Returns the signaling channel, once configured.
@@ -220,12 +228,13 @@ impl Session {
 
     /// Opens the outbound AVDTP signaling channel.
     ///
-    /// Returns `true` when this call queued an outbound connection, so this
-    /// side is the initiator and must drive endpoint discovery. Returns `false`
+    /// Returns `true` when this call queued an outbound connection and `false`
     /// when the session is already attached to (or accepting) a peer-initiated
-    /// signaling channel: the peer is the initiator and this side must wait
-    /// for its commands. Some sinks, including the Bose QC35, open the
-    /// signaling channel themselves.
+    /// signaling channel. When both sides connect at the same moment, either
+    /// channel may survive: [`Event::SignalingConnected::outbound`] reports
+    /// which side opened the surviving channel and therefore drives endpoint
+    /// discovery. Some sinks, including the Bose QC35, open the signaling
+    /// channel themselves.
     pub fn connect_signaling(&mut self, now: Instant, handle: ConnHandle) -> Result<bool, Error> {
         self.now = now;
         if let Some(current) = self.handle
@@ -244,28 +253,12 @@ impl Session {
             // opened yet, so the session is already attaching to it.
             // `SignalingConnected` follows when it opens; a local connect
             // racing the peer's request must not surface a spurious error.
-            if self
-                .pending_inbound
-                .iter()
-                .any(|pending| pending.role == ChannelRole::Signaling)
-            {
+            if self.peer_signaling_pending() {
                 return Ok(false);
             }
             return Err(Error::UnexpectedState);
         }
-        if self.handle.is_none() {
-            // Bind the ACL link before checking security so state reported for
-            // a different link cannot satisfy this session's requirements.
-            self.handle = Some(handle);
-            if self
-                .security_handle
-                .is_some_and(|current| current != handle)
-            {
-                self.security = SecurityState::NONE;
-                self.security_handle = None;
-            }
-        }
-        if !self.security_ok() {
+        if !self.security_ok_for(handle) {
             warn!(
                 "avdtp",
                 "signaling connect blocked by security",
@@ -289,32 +282,60 @@ impl Session {
             self.pending_outbound.pop_back();
             return Err(error);
         }
+        if self.handle.is_none() {
+            self.handle = Some(handle);
+            if self
+                .security_handle
+                .is_some_and(|current| current != handle)
+            {
+                self.security = SecurityState::NONE;
+                self.security_handle = None;
+            }
+        }
         self.signaling_connecting = true;
         Ok(true)
     }
 
+    /// Takes over what the facade knows about a link it is about to use.
+    ///
+    /// The session forgets the link security when it disconnects, and the core
+    /// does not report it again while the link stays up.
+    pub(crate) fn set_link_security(&mut self, handle: ConnHandle, state: SecurityState) {
+        if self.handle.is_none_or(|current| current == handle) {
+            self.security = state;
+            self.security_handle = Some(handle);
+        }
+    }
+
     /// Closes the signaling and media channels, if any.
     pub fn disconnect(&mut self) -> Result<(), Error> {
+        let handle = self.handle;
         let media = self.media.take();
-        let signaling = self.signaling.take();
+        let signaling = self.signaling.take().or(self.held_signaling.take());
+        // Record in-flight outbound connects before retaining only disconnects
+        // so unpolled `Connect` actions are dropped without leaving stale
+        // expectations behind.
+        self.abandon_pending_outbound();
         // Drop queued protocol output before queueing the channel disconnects so
         // stale commands or responses from the previous session cannot leak
-        // onto the wire after an explicit disconnect.
-        self.actions.clear();
+        // onto the wire after an explicit disconnect. A channel that an earlier
+        // call closes still has to be closed.
+        self.actions
+            .retain(|action| matches!(action, ActionMeta::Disconnect { .. }));
         self.action_data_len = 0;
         self.pending_sends = 0;
-        if let Some(cid) = media {
-            self.queue_disconnect(cid)?;
-        }
-        if let Some(cid) = signaling {
-            self.queue_disconnect(cid)?;
+        for cid in [media, signaling].into_iter().flatten() {
+            if let Some(handle) = handle {
+                self.close_channel(handle, cid)?;
+            } else {
+                self.queue_disconnect(cid)?;
+            }
         }
         self.signaling_connecting = false;
         self.media_peer_mtu = None;
         self.stream = None;
         self.remote_seps.clear();
         self.pending_transaction = None;
-        self.pending_outbound.clear();
         self.pending_inbound.clear();
         self.rx_fragment.reset();
         self.tx_queue.clear();
@@ -593,7 +614,13 @@ impl Session {
                     Ok(())
                 }
                 LinkEvent::Disconnected { handle, reason } => {
-                    if self.handle == Some(handle) || self.handle.is_none() {
+                    self.closing.retain(|closing| closing.handle != handle);
+                    self.abandoned_outbound.retain(|pending| *pending != handle);
+                    if self.security_handle == Some(handle) {
+                        self.security = SecurityState::NONE;
+                        self.security_handle = None;
+                    }
+                    if self.handle == Some(handle) {
                         self.reset_link();
                         self.emit(Event::Disconnected { handle, reason });
                     }
@@ -614,8 +641,8 @@ impl Session {
                 cid,
                 psm,
                 mtu,
-                ..
-            } => self.handle_channel_opened(handle, cid, psm, mtu),
+                direction,
+            } => self.handle_channel_opened(handle, cid, psm, mtu, direction),
             L2capEvent::Data { handle, cid, data } => self.handle_data(handle, cid, data),
             L2capEvent::Closed {
                 handle,

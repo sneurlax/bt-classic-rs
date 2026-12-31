@@ -37,15 +37,36 @@ depends on the profile crate.
   clock-drift compensation remains an application responsibility).
 - Security is checked before stream setup; the profile emits
   `SecurityRequired` and never pairs by itself. Link security state is tracked
-  per ACL handle and filtered by handle; it is reset on ACL disconnect and on
-  an explicit `disconnect()`, so a new link must satisfy the policy again.
-- Each facade tracks one ACL link at a time. `connect(addr)` only reuses a
-  tracked ACL handle when the peer address matches; a different peer's
-  `Connected` event is ignored while a `connect(addr)` is pending, and
-  `connect_direct` rejects a handle/address that contradicts the tracked link.
+  per ACL handle and filtered by handle; it is reset on ACL disconnect, so a new
+  link must satisfy the policy again. It outlives a `disconnect()`, because the
+  core does not report it again while the link stays up.
+- Each facade tracks one ACL link at a time. `connect(addr)` uses the link to
+  that peer when it is already up, also after a `disconnect()`, and otherwise
+  waits for its `Connected` event. The links of other peers may come and go while
+  a `connect(addr)` waits, and `connect_direct` rejects a handle/address that
+  contradicts the tracked link.
   `disconnect()` cancels pending setup flags and clears the tracked handle and
   address. Media or signaling channel loss clears the stream state and returns
-  the facade to its resting state; an ACL disconnect emits `Disconnected` once.
+  the facade to its resting state, from which a `connect` may follow at once; an
+  ACL disconnect emits `Disconnected` once.
+- Both devices can open AVDTP signaling at the same moment. Each accepts the
+  request of the other and uses the channel that is left when its own is refused,
+  which is what most stacks do. If both channels open, the one of the source is
+  kept. `avdtp::Event::SignalingConnected` tells which side opened it, and that
+  side sets up the stream. When the source gives its request up before the
+  channels are open, the connect of the sink ends with `SignalingClosed`.
+- The first peer that opens AVDTP signaling is the one a facade serves. It
+  replaces a tracked link without signaling, such as the link of a phone that
+  only makes calls. Other peers are refused until the signaling channel closes,
+  and while a `connect(addr)` is under way. Each peer has to meet the security
+  requirements with its own link, and a peer that does not is refused without
+  keeping others out. `SecurityRequired` carries the handle of the peer that asks,
+  which need not be the tracked link.
+- The side that opened the signaling channel sets the stream up, also the next
+  one after a `close()`. A `connect` on the other side leaves that to the peer for
+  two seconds and then searches for an endpoint itself. It does not start at once,
+  because each side refuses a configuration that crosses its own. BTstack does the
+  same after 200 ms without a command of the peer.
 - Delay Reporting is negotiated as an AVDTP service category. The SNK is always
   the INT and the SRC is always the ACP for Delay Reporting (A2DP §5.1.1.2); a
   source can stop offering it with `SourceConfig::delay_reporting`.
@@ -71,8 +92,15 @@ depends on the profile crate.
 - `close()` waits in `Closing` for the peer's release response before returning
   to a resting state; a basic signaling command that hits a busy transaction is
   deferred and retried within the session response timeout instead of stalling
-  or being dropped, and a media-channel wait is bounded. SDP discovery failures
-  emit `Error` and return the facade to its resting state. A listening sink
+  or being dropped, and a media-channel wait is bounded. Only `abort` takes the
+  place of a `close` that waits for the answer to an earlier command. Until the
+  stream has ended, `reconfigure` and `get_configuration` return
+  `UnexpectedState`, and the answer to a Start that was on its way is not
+  reported as `Streaming`. BlueZ and Zephyr reject a Close that comes before the
+  media channel is connected; the facade then ends the stream with Abort and
+  reports `Error` in place of `Closed`. SDP discovery failures
+  emit `Error` and return the facade to its resting state. A search that ends
+  late leaves a stream alone that the peer has set up meanwhile. A listening sink
   performs SDP discovery for an inbound source on ACL connection (or when
   `listen` is called with a known handle) and keeps the discovered record in
   `remote_record()`. `PcmUnderrun`/`PcmOverrun` count PCM frames (samples per

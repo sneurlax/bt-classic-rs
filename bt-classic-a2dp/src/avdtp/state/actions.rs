@@ -124,7 +124,7 @@ impl Session {
         self.push_action(ActionMeta::Accept { cid, params })
     }
 
-    pub(super) fn queue_reject(
+    pub(crate) fn queue_reject(
         &mut self,
         cid: ChannelId,
         result: ConnectionResult,
@@ -134,6 +134,47 @@ impl Session {
 
     pub(super) fn queue_disconnect(&mut self, cid: ChannelId) -> Result<(), Error> {
         self.push_action(ActionMeta::Disconnect { cid })
+    }
+
+    /// Records `cid` as closing and queues its L2CAP disconnect so its
+    /// completion is not mistaken for a later channel.
+    pub(super) fn close_channel(
+        &mut self,
+        handle: ConnHandle,
+        cid: ChannelId,
+    ) -> Result<(), Error> {
+        if !self
+            .closing
+            .iter()
+            .any(|closing| closing.handle == handle && closing.cid == cid)
+        {
+            let _ = self.closing.push(ClosingChannel { handle, cid });
+        }
+        self.queue_disconnect(cid)
+    }
+
+    /// Drops any unpolled `Connect` actions for `pending_outbound` and records
+    /// already-polled ones so their late open or close events cannot steal or
+    /// fail a later connection on the same link.
+    pub(super) fn abandon_pending_outbound(&mut self) {
+        while let Some(entry) = self.pending_outbound.pop_front() {
+            let mut dropped = false;
+            self.actions.retain(|action| {
+                if !dropped
+                    && matches!(
+                        action,
+                        ActionMeta::Connect { handle, .. } if *handle == entry.handle
+                    )
+                {
+                    dropped = true;
+                    return false;
+                }
+                true
+            });
+            if !dropped {
+                let _ = self.abandoned_outbound.push(entry.handle);
+            }
+        }
     }
 
     pub(super) fn queue_send(&mut self, cid: ChannelId, data: &[u8]) -> Result<(), Error> {

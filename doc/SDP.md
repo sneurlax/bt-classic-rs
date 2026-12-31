@@ -275,6 +275,12 @@ with the profile's owner preserves core owner routing, the one-client-per-link
 queue in `PendingSdp`, and deferred/retry ordering. `SdpProbe` implements
 `ActionSource`, so a standalone probe can be driven directly by `drive_for`.
 
+`abort` stops a discovery at any point, and `start` may follow at once. If the
+SDP channel is still opening, the probe closes it when it opens, so keep feeding
+events after an abort. A discovery that starts on the same link before then uses
+that channel. Call `reset` when the link goes down, as the profiles do; the next
+link may have the same handle.
+
 Role and feature validation stays in the profile decoder: returning
 `Ok(None)` or `DiscoveryError::NotFound` rejects a record (for example the
 wrong HSP/HFP role), while other parse failures determine the final
@@ -289,7 +295,9 @@ Each SDP client (and its outbound SDP L2CAP channel) is stamped with the
 `PendingSdp`. Every SDP client event and the SDP channel's L2CAP events carry
 that owner in `RoutedEvent`, so `dispatch` and `ComposedStack` deliver them
 only to the owning facade. Search, continue, disconnect, and raw requests on a
-transaction owned by another facade fail with `Error::NotOwner`.
+transaction owned by another facade fail with `Error::NotOwner`. `PendingSdp`
+treats `NotOwner` on a disconnect as nothing to close because this owner's
+client is already gone.
 
 The core still allows one SDP client per link. When two profiles start
 discovery on the same link, the first connect wins and the second returns

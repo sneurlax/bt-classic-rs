@@ -291,6 +291,9 @@ Where the implementation lives. Paths are relative to the repository root.
 - `testing/bt-classic-tests/tests/stack_hfp.rs` — two-stack HFP SLC establishment,
   feature/indicator exchange, call lifecycle, dialling, CVSD and mSBC audio,
   codec fallback, underrun/overrun, security gating, and teardown.
+- `testing/bt-classic-tests/tests/stack_composed_peer.rs` — a composed
+  Hands-Free unit and a phone, each with its own host: the phone connects several
+  times over one ACL link.
 - `testing/bt-classic-tests/tests/stack_profile_switch.rs` — one link switches
   from A2DP streaming to an HFP call: the A2DP source suspends the AVDTP
   stream, the HFP side opens the SLC, PCM flows in both directions, and A2DP

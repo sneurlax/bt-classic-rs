@@ -14,17 +14,19 @@ use bt_classic::stack::{OBEX_OWNER, ObexServerConfig};
 use bt_classic_a2dp::SinkConfig;
 #[cfg(feature = "sink")]
 use bt_classic_avrcp::AvrcpConfig;
+use bt_classic_core::AttributeList;
 use bt_classic_core::{
-    AttributeRange, ChannelDirection, ChannelId, ConnectionResult, HostOps, L2capAction,
-    L2capChannelParams, OwnerId, PendingActions, PsmPolicy, RoutedEvent, ScoParams,
+    AttributeRange, ChannelDirection, ChannelId, ConnectionResult, EncryptionEnabled, HostOps,
+    L2capAction, L2capChannelParams, OwnerId, PendingActions, PsmPolicy, RoutedEvent, ScoParams,
+    SecurityRequirements, SecurityState,
 };
 use bt_classic_core::{pcm::PcmBuffers, pcm::PcmRing};
-use bt_classic_hfp::HfpConfig;
 #[cfg(feature = "sink")]
 use bt_classic_hfp::HfpRole;
-use bt_classic_hsp::HspConfig;
+use bt_classic_hfp::{HfpConfig, HfpEvent, HfpState};
 #[cfg(feature = "sink")]
 use bt_classic_hsp::HspRole;
+use bt_classic_hsp::{HspConfig, HspEvent, HspState};
 use bt_classic_rfcomm::{MccType, Pn, ServerChannel, frame, mcc};
 use bt_core::{ConnHandle, Error, HostRejectReason, Role, Status, Uuid};
 
@@ -916,6 +918,349 @@ fn another_links_teardown_leaves_the_active_call_alone() {
         )
         .unwrap();
     assert!(!fixture.stack.hfp().unwrap().is_audio_active());
+}
+
+fn gateway_fixture(security: Option<SecurityRequirements>) -> Fixture {
+    let mut fixture = fixture_unlistened_with(|config| {
+        let mut hfp = HfpConfig::audio_gateway(channel(HFP_CHANNEL));
+        hfp.security = security;
+        config.hfp = Some(HfpRoleConfig::AudioGateway(hfp));
+        let mut hsp = HspConfig::audio_gateway(channel(HSP_CHANNEL));
+        hsp.security = security;
+        config.hsp = Some(HspRoleConfig::AudioGateway(hsp));
+    });
+    fixture.stack.listen(bt_core::Instant::ZERO).unwrap();
+    fixture
+}
+
+#[cfg(feature = "sink")]
+fn hands_free_fixture(security: Option<SecurityRequirements>) -> Fixture {
+    let mut fixture = fixture_unlistened_with(|config| {
+        let mut hfp = HfpConfig::hands_free();
+        hfp.server_channel = channel(HFP_CHANNEL);
+        hfp.security = security;
+        config.hfp = Some(HfpRoleConfig::HandsFree(hfp));
+        let mut hsp = HspConfig::headset();
+        hsp.server_channel = channel(HSP_CHANNEL);
+        hsp.security = security;
+        config.hsp = Some(HspRoleConfig::Headset(hsp));
+    });
+    fixture.stack.listen(bt_core::Instant::ZERO).unwrap();
+    fixture
+}
+
+fn feed(fixture: &mut Fixture, event: bt_classic_core::Event<'_>, owner: Option<OwnerId>) {
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(event, owner))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+}
+
+fn voice_dlcis(fixture: &mut Fixture) -> [Option<u8>; 2] {
+    let hfp = fixture.stack.hfp().unwrap().dlci();
+    [hfp, fixture.stack.hsp().unwrap().dlci()]
+}
+
+const VOICE_DLCIS: [Option<u8>; 2] = [Some(HFP_CHANNEL << 1), Some(HSP_CHANNEL << 1)];
+
+#[cfg(feature = "sink")]
+#[test]
+fn the_hands_free_units_serve_a_channel_that_opens_again() {
+    let mut fixture = hands_free_fixture(None);
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    for _ in 0..2 {
+        for dlci in VOICE_DLCIS.into_iter().flatten() {
+            open_dlc(&mut fixture, dlci);
+        }
+        assert_eq!(voice_dlcis(&mut fixture), VOICE_DLCIS);
+        for dlci in VOICE_DLCIS.into_iter().flatten() {
+            let disc = control_frame(dlci, true, frame::control(frame::FrameType::Disc, true));
+            fixture
+                .stack
+                .handle_event(now, RoutedEvent::new(l2cap_data(&disc), Some(RFCOMM_OWNER)))
+                .unwrap();
+            fixture.stack.service(now, &mut fixture.fake).unwrap();
+        }
+        assert_eq!(voice_dlcis(&mut fixture), [None, None]);
+    }
+}
+
+/// Starts a search on both voice profiles, and opens their channels meanwhile.
+fn open_during_the_search(fixture: &mut Fixture) {
+    let now = bt_core::Instant::ZERO;
+    let peer = bt_core::BdAddr::NULL;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(fixture);
+    fixture.stack.hfp().unwrap().connect(now, peer).unwrap();
+    fixture.stack.hsp().unwrap().connect(now, peer).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.stack.hfp().unwrap().state(), HfpState::Discovering);
+    assert_eq!(fixture.stack.hsp().unwrap().state(), HspState::Discovering);
+    for dlci in VOICE_DLCIS.into_iter().flatten() {
+        open_dlc(fixture, dlci);
+    }
+    assert_eq!(voice_dlcis(fixture), VOICE_DLCIS);
+}
+
+#[test]
+fn the_gateways_serve_a_channel_that_opens_during_the_search() {
+    open_during_the_search(&mut gateway_fixture(None));
+}
+
+/// The events of a search that finds one record. It has the voice classes, RFCOMM
+/// channel 9 and the features 0x0001.
+fn search_result() -> [bt_classic_core::Event<'static>; 3] {
+    const RECORD: &[u8] = &[
+        0x09, 0x00, 0x01, 0x35, 0x0c, // ServiceClassIDList
+        0x19, 0x11, 0x1e, 0x19, 0x11, 0x1f, // Handsfree, and its Audio Gateway
+        0x19, 0x11, 0x08, 0x19, 0x11, 0x12, // Headset, and its Audio Gateway
+        0x09, 0x00, 0x04, 0x35, 0x0c, // ProtocolDescriptorList
+        0x35, 0x03, 0x19, 0x01, 0x00, // L2CAP
+        0x35, 0x05, 0x19, 0x00, 0x03, 0x08, 0x09, // RFCOMM, channel 9
+        0x09, 0x03, 0x11, 0x09, 0x00, 0x01, // SupportedFeatures
+    ];
+    [
+        bt_classic_core::Event::L2capChannelOpened {
+            handle: handle(),
+            cid: ChannelId::new(0x41).unwrap(),
+            psm: bt_classic_core::Psm::SDP.get(),
+            mtu: 672,
+            direction: ChannelDirection::Outbound,
+        },
+        bt_classic_core::Event::SdpServiceRecord {
+            handle: handle(),
+            record_handle: 0x1_0001,
+            attributes: AttributeList::new(RECORD),
+        },
+        bt_classic_core::Event::SdpComplete {
+            handle: handle(),
+            total_records: 1,
+        },
+    ]
+}
+
+#[cfg(feature = "sink")]
+#[test]
+fn a_late_search_result_does_not_replace_the_exchanged_features() {
+    // A record has no bit for the features that only the exchange carries.
+    const EXCHANGED: u32 = 0x0beb;
+    let mut fixture = hands_free_fixture(None);
+    open_during_the_search(&mut fixture);
+
+    let answer = data_frame(HFP_CHANNEL << 1, b"\r\n+BRSF: 3051\r\n\r\nOK\r\n");
+    feed(&mut fixture, l2cap_data(&answer), Some(RFCOMM_OWNER));
+    for event in search_result() {
+        feed(&mut fixture, event, Some(HFP_OWNER));
+        assert_eq!(fixture.stack.hfp().unwrap().peer_features(), EXCHANGED);
+    }
+    assert_eq!(voice_dlcis(&mut fixture), VOICE_DLCIS);
+}
+
+/// A second DLCI can carry the same server channel.
+#[test]
+fn an_open_voice_channel_is_not_replaced() {
+    let mut fixture = gateway_fixture(None);
+    feed(&mut fixture, connected_event(), None);
+    open_inbound_mux(&mut fixture);
+    for dlci in VOICE_DLCIS.into_iter().flatten() {
+        open_dlc(&mut fixture, dlci);
+    }
+    for line in [
+        &b"AT+BRSF=0\r"[..],
+        b"AT+CIND=?\r",
+        b"AT+CIND?\r",
+        b"AT+CMER=3,0,0,1\r",
+    ] {
+        let line = data_frame(HFP_CHANNEL << 1, line);
+        feed(&mut fixture, l2cap_data(&line), Some(RFCOMM_OWNER));
+    }
+
+    for dlci in VOICE_DLCIS.into_iter().flatten() {
+        open_dlc(&mut fixture, dlci | 1);
+    }
+    assert_eq!(voice_dlcis(&mut fixture), VOICE_DLCIS);
+    assert_eq!(fixture.stack.hfp().unwrap().state(), HfpState::Connected);
+    assert_eq!(fixture.stack.hsp().unwrap().state(), HspState::Connected);
+}
+
+const REQUIRED: SecurityRequirements = SecurityRequirements {
+    authentication: true,
+    encryption: true,
+    ..SecurityRequirements::NONE
+};
+
+fn encryption_changed(raw: u16, encryption: EncryptionEnabled) -> bt_classic_core::Event<'static> {
+    bt_classic_core::Event::EncryptionChanged {
+        handle: ConnHandle::new(raw).unwrap(),
+        status: Status::SUCCESS,
+        encryption,
+        key_size: Some(16),
+        security: SecurityState {
+            authenticated: true,
+            encryption,
+            key_size: 16,
+            ..SecurityState::NONE
+        },
+    }
+}
+
+/// The shared session can still listen for an earlier link, so a voice profile
+/// has to check the link that a channel is on.
+fn serves_only_a_secured_link(fixture: fn(Option<SecurityRequirements>) -> Fixture) {
+    use bt_classic_core::Event;
+
+    let up = |raw: u16| Event::Connected {
+        handle: ConnHandle::new(raw).unwrap(),
+        addr: bt_core::BdAddr::new([raw as u8; 6]),
+        role: Role::Central,
+        encryption: Default::default(),
+    };
+    let secured = |raw| encryption_changed(raw, EncryptionEnabled::OnAesCcm);
+    let unsecured = |raw| encryption_changed(raw, EncryptionEnabled::Off);
+    let down = |raw: u16| Event::Disconnected {
+        handle: ConnHandle::new(raw).unwrap(),
+        addr: bt_core::BdAddr::new([raw as u8; 6]),
+        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+    };
+
+    // The peer on link 1 opens the channels after these events.
+    let cases = [
+        (vec![up(1), secured(1)], VOICE_DLCIS),
+        // The encryption has ended.
+        (vec![up(1), secured(1), unsecured(1)], [None; 2]),
+        // Only the link before it was secured.
+        (vec![up(2), secured(2), down(2), up(1)], [None; 2]),
+        // It was up already when the secured link ended.
+        (vec![up(2), secured(2), up(1), down(2)], [None; 2]),
+        // Another link is secured after that.
+        (
+            vec![up(2), secured(2), up(3), up(1), down(2), secured(3)],
+            [None; 2],
+        ),
+    ];
+    for (index, (events, served)) in cases.into_iter().enumerate() {
+        let mut fixture = fixture(Some(REQUIRED));
+        for event in events {
+            feed(&mut fixture, event, None);
+        }
+        open_inbound_mux(&mut fixture);
+        for dlci in VOICE_DLCIS.into_iter().flatten() {
+            let sends = fixture.fake.sends;
+            open_dlc(&mut fixture, dlci);
+            // A refused peer gets at most a DM for its PN and one for its SABM.
+            let refused = fixture.fake.sends - sends <= 2;
+            assert_eq!(refused, served == [None; 2], "case {index}");
+        }
+        assert_eq!(voice_dlcis(&mut fixture), served, "case {index}");
+    }
+}
+
+#[test]
+fn the_gateways_serve_only_a_secured_link() {
+    serves_only_a_secured_link(gateway_fixture);
+}
+
+#[cfg(feature = "sink")]
+#[test]
+fn the_hands_free_units_serve_only_a_secured_link() {
+    serves_only_a_secured_link(hands_free_fixture);
+}
+
+/// The encryption ends before the peer answers the channel that a voice profile
+/// opens itself.
+fn ends_an_attempt_that_lost_its_security(fixture: fn(Option<SecurityRequirements>) -> Fixture) {
+    const PEER_DLCI: u8 = 9 << 1;
+    let ua = |dlci| control_frame(dlci, true, frame::control(frame::FrameType::Ua, true));
+    let encryption = [EncryptionEnabled::OnAesCcm, EncryptionEnabled::Off];
+    let [on, off] = encryption.map(|encryption| encryption_changed(1, encryption));
+    for owner in [HFP_OWNER, HSP_OWNER] {
+        let mut fixture = fixture(Some(REQUIRED));
+        feed(&mut fixture, connected_event(), None);
+        for ends in [true, false] {
+            feed(&mut fixture, on.clone(), None);
+            let (now, peer) = (bt_core::Instant::ZERO, bt_core::BdAddr::NULL);
+            match owner {
+                HFP_OWNER => fixture.stack.hfp().unwrap().connect(now, peer).unwrap(),
+                _ => fixture.stack.hsp().unwrap().connect(now, peer).unwrap(),
+            }
+            for event in search_result() {
+                feed(&mut fixture, event, Some(owner));
+            }
+            if ends {
+                let mux = bt_classic_core::Event::L2capChannelOpened {
+                    handle: handle(),
+                    cid: cid(),
+                    psm: bt_classic_rfcomm::PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                };
+                feed(&mut fixture, mux, Some(RFCOMM_OWNER));
+                feed(&mut fixture, l2cap_data(&ua(0)), Some(RFCOMM_OWNER));
+            }
+            let pn = pn_frame(PEER_DLCI);
+            feed(&mut fixture, l2cap_data(&pn), Some(RFCOMM_OWNER));
+            if ends {
+                feed(&mut fixture, off.clone(), None);
+            }
+            let ua = ua(PEER_DLCI);
+            feed(&mut fixture, l2cap_data(&ua), Some(RFCOMM_OWNER));
+            let opened = voice_dlcis(&mut fixture).contains(&Some(PEER_DLCI));
+            assert_eq!(opened, !ends);
+            if ends {
+                // The answer to the DISC, so that the next attempt can use the DLCI.
+                feed(&mut fixture, l2cap_data(&ua), Some(RFCOMM_OWNER));
+            }
+        }
+
+        // The first event is from the start of the link.
+        let handle = handle();
+        let requirements = REQUIRED;
+        let reason = Status::INSUFFICIENT_SECURITY;
+        if owner == HFP_OWNER {
+            let hfp = fixture.stack.hfp().unwrap();
+            for expected in [
+                HfpEvent::SecurityRequired {
+                    handle,
+                    requirements,
+                },
+                HfpEvent::Disconnected { handle, reason },
+            ] {
+                assert_eq!(hfp.poll_event(), Some(expected));
+            }
+        } else {
+            let hsp = fixture.stack.hsp().unwrap();
+            for expected in [
+                HspEvent::SecurityRequired {
+                    handle,
+                    requirements,
+                },
+                HspEvent::Disconnected { handle, reason },
+            ] {
+                assert_eq!(hsp.poll_event(), Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_gateways_end_an_attempt_that_lost_its_security() {
+    ends_an_attempt_that_lost_its_security(gateway_fixture);
+}
+
+#[cfg(feature = "sink")]
+#[test]
+fn the_hands_free_units_end_an_attempt_that_lost_its_security() {
+    ends_an_attempt_that_lost_its_security(hands_free_fixture);
 }
 
 #[test]

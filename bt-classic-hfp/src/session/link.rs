@@ -129,6 +129,13 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
     }
 
+    /// Returns whether this link meets the configured security.
+    ///
+    /// The security state is known for the followed link only.
+    pub(crate) fn is_secured(&self, handle: ConnHandle) -> bool {
+        self.config.security.is_none() || (self.handle == Some(handle) && self.security_satisfied())
+    }
+
     pub(super) fn require_security(&mut self) {
         self.state = HfpState::WaitingForSecurity;
         if self.awaiting_security {

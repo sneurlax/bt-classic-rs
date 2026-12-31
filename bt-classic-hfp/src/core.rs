@@ -64,13 +64,24 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
     /// Routes one RFCOMM event from the shared session to this engine.
     ///
     /// The caller must route by server channel or DLCI; an enclosing stack does
-    /// this before calling.
+    /// this before calling. A channel on a link that does not meet the
+    /// configured security is not served, and the caller closes it. When it was
+    /// the channel of [`Self::connect`], the attempt ends with
+    /// [`HfpEvent::Disconnected`].
     pub fn handle_rfcomm_event(&mut self, now: Instant, event: &RfcommEvent<'_>) {
         match event {
+            // The shared session can still listen for an earlier link, so an
+            // open channel does not mean that this link is secured.
+            RfcommEvent::ChannelOpened { handle, .. } if !self.engine.is_secured(*handle) => {
+                self.engine.on_unsecured_channel(*handle);
+                return;
+            }
+            // The peer can open the channel in any other state, for example
+            // again after it closed one, or while discovery is in progress.
             RfcommEvent::ChannelOpened { .. }
-                if !matches!(
+                if matches!(
                     self.engine.state(),
-                    HfpState::Connecting | HfpState::Listening
+                    HfpState::Connected | HfpState::Audio | HfpState::Disconnecting
                 ) =>
             {
                 return;
@@ -145,6 +156,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
     #[must_use]
     pub fn owns_channel(&self, server_channel: ServerChannel) -> bool {
         self.is_listening() && self.server_channel() == server_channel
+    }
+
+    /// Returns whether the link `handle` meets the configured security.
+    #[must_use]
+    pub fn is_secured(&self, handle: ConnHandle) -> bool {
+        self.engine.is_secured(handle)
     }
 
     /// Returns the local role.

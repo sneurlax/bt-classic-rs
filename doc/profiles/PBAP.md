@@ -178,7 +178,7 @@ Use the alias that matches the bearer the peer will use:
 Every alias owns exactly one `ObexSession`; the dual server shares it across
 the two transports, so enabling both bearers does not duplicate the protocol
 core. The single-bearer aliases omit the unused transport. On a 32-bit MCU the
-L2CAP transport is about 424 B and the RFCOMM transport about 776 B; see
+L2CAP transport is about 440 B and the RFCOMM transport about 784 B; see
 `doc/MEMORY.md`. All three aliases share the same request and response API, and
 `register_psms` is a no-op for the RFCOMM-only server.
 

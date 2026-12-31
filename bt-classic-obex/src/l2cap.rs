@@ -102,6 +102,11 @@ pub struct ObexL2capTransport<
     awaiting_security: bool,
     connect_requested: bool,
     connect_psm: Option<u16>,
+    /// The link and PSM of a request that `disconnect` gave up on. The peer may
+    /// still accept it.
+    given_up: Option<(ConnHandle, u16)>,
+    /// The channel that opened too late and is being closed.
+    closing: Option<(ConnHandle, ChannelId)>,
     listening: bool,
     actions: Deque<QueuedAction, ACTIONS>,
     now: Instant,
@@ -144,6 +149,8 @@ impl<
             awaiting_security: false,
             connect_requested: false,
             connect_psm: None,
+            given_up: None,
+            closing: None,
             listening: false,
             actions: Deque::new(),
             now: Instant::ZERO,
@@ -322,7 +329,17 @@ impl<
         now: Instant,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
+        if self.role == ObexRole::Client {
+            self.awaiting_security = false;
+        }
         if self.cid.is_none() {
+            if self.role == ObexRole::Client {
+                core.clear_security_required();
+            }
+            if self.is_opening() && !self.withdraw_connect() {
+                self.given_up = self.handle.zip(self.connect_psm);
+            }
             self.state = if self.role == ObexRole::Server && self.listening {
                 ObexState::Listening
             } else {
@@ -549,26 +566,34 @@ impl<
         core.next_deadline()
     }
 
+    /// Returns the next action that opens, answers, or closes a channel.
+    ///
+    /// These need no session. A facade that carries its session on another bearer
+    /// polls them here, because a channel that it gave up on can still open.
+    pub fn poll_channel_action(&mut self) -> Option<L2capAction<'static>> {
+        Some(match self.actions.pop_front()? {
+            QueuedAction::Connect {
+                handle,
+                psm,
+                params,
+            } => L2capAction::Connect {
+                handle,
+                psm,
+                params,
+            },
+            QueuedAction::Accept { cid, params } => L2capAction::Accept { cid, params },
+            QueuedAction::Reject { cid, result } => L2capAction::Reject { cid, result },
+            QueuedAction::Disconnect { cid } => L2capAction::Disconnect { cid },
+        })
+    }
+
     /// Returns the next action to apply to the core.
     pub fn poll_action<'a>(
         &'a mut self,
         core: &'a mut ObexSession<PACKET, BODY, EVENTS, OUT>,
     ) -> Option<L2capAction<'a>> {
-        if let Some(action) = self.actions.pop_front() {
-            return Some(match action {
-                QueuedAction::Connect {
-                    handle,
-                    psm,
-                    params,
-                } => L2capAction::Connect {
-                    handle,
-                    psm,
-                    params,
-                },
-                QueuedAction::Accept { cid, params } => L2capAction::Accept { cid, params },
-                QueuedAction::Reject { cid, result } => L2capAction::Reject { cid, result },
-                QueuedAction::Disconnect { cid } => L2capAction::Disconnect { cid },
-            });
+        if let Some(action) = self.poll_channel_action() {
+            return Some(action);
         }
 
         // Yield `None` once after the final `Send` so the driver flushes the
@@ -590,11 +615,6 @@ impl<
     #[must_use]
     pub fn has_action(&self, core: &ObexSession<PACKET, BODY, EVENTS, OUT>) -> bool {
         !self.actions.is_empty() || core.current_packet().is_some()
-    }
-
-    /// Returns whether a channel action is queued that needs no session.
-    pub(crate) fn has_queued_action(&self) -> bool {
-        !self.actions.is_empty()
     }
 
     /// Refuses a channel on this server's PSM while another bearer has one on
@@ -706,6 +726,8 @@ impl<
         handle: ConnHandle,
         reason: Status,
     ) -> Result<(), Error> {
+        self.given_up.take_if(|(link, _)| *link == handle);
+        self.closing.take_if(|(link, _)| *link == handle);
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
@@ -801,6 +823,32 @@ impl<
         if psm == bt_classic_core::sdp::SDP_PSM {
             return Ok(());
         }
+        if self.role == ObexRole::Client {
+            if direction != ChannelDirection::Outbound {
+                return Ok(());
+            }
+            let wanted =
+                self.is_opening() && self.handle == Some(handle) && self.connect_psm == Some(psm);
+            if !wanted {
+                if self.given_up == Some((handle, psm)) && self.cid != Some(cid) {
+                    self.given_up = None;
+                    self.closing = Some((handle, cid));
+                    return self.push_action(QueuedAction::Disconnect { cid });
+                }
+                if self.cid.is_some()
+                    && self.cid != Some(cid)
+                    && self.handle == Some(handle)
+                    && self.connect_psm == Some(psm)
+                {
+                    self.closing = Some((handle, cid));
+                    return self.push_action(QueuedAction::Disconnect { cid });
+                }
+                return Ok(());
+            }
+            // An earlier request may have opened it.
+            self.given_up.take_if(|g| *g == (handle, psm));
+            self.withdraw_connect();
+        }
 
         let expected = self.connect_psm.unwrap_or(self.local_psm.get());
         if psm != expected {
@@ -850,7 +898,15 @@ impl<
         direction: ChannelDirection,
         reason: Status,
     ) -> Result<(), Error> {
+        if self.closing == Some((handle, cid)) {
+            self.closing = None;
+            return Ok(());
+        }
+        if direction == ChannelDirection::Outbound {
+            self.given_up.take_if(|g| *g == (handle, psm));
+        }
         let refused = self.is_opening()
+            && !self.connect_is_queued()
             && direction == ChannelDirection::Outbound
             && self.handle == Some(handle)
             && self.connect_psm == Some(psm);
@@ -878,9 +934,29 @@ impl<
         self.cid.is_none() && !self.is_opening() && !self.connect_requested
     }
 
-    /// Returns whether a client's channel request has no answer yet.
+    /// Returns whether a client waits for its channel.
     fn is_opening(&self) -> bool {
         self.role == ObexRole::Client && self.cid.is_none() && self.state == ObexState::Connecting
+    }
+
+    /// Returns whether the request for the channel has not left yet.
+    fn connect_is_queued(&self) -> bool {
+        (&self.actions)
+            .into_iter()
+            .any(|action| matches!(action, QueuedAction::Connect { .. }))
+    }
+
+    /// Takes back the request for the channel. Returns whether it was in time.
+    fn withdraw_connect(&mut self) -> bool {
+        let queued = self.actions.len();
+        for _ in 0..queued {
+            if let Some(action) = self.actions.pop_front()
+                && !matches!(action, QueuedAction::Connect { .. })
+            {
+                let _ = self.actions.push_back(action);
+            }
+        }
+        self.actions.len() < queued
     }
 
     fn begin_connect(&mut self, handle: ConnHandle, psm: u16) -> Result<(), Error> {

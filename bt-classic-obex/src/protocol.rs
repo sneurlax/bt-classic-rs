@@ -533,6 +533,18 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
         });
     }
 
+    /// Removes any queued `SecurityRequired` events.
+    pub fn clear_security_required(&mut self) {
+        let queued = self.events.len();
+        for _ in 0..queued {
+            if let Some(event) = self.events.pop_front()
+                && !matches!(event, QueuedEvent::SecurityRequired { .. })
+            {
+                let _ = self.events.push_back(event);
+            }
+        }
+    }
+
     /// Queues an adapter-level error without changing protocol state.
     pub fn report_error(&mut self, error: Error) {
         self.emit(QueuedEvent::Error(error));

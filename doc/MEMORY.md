@@ -58,26 +58,26 @@ Per-unit costs:
 | `HfpCore` / `HspCore` | engine only | The composed stack holds one core per configured profile plus one shared `RfcommSession`; PCM pairs are caller-provided |
 | `AvrcpController` / `AvrcpTarget` | 9,072 | metadata 2 × 512 + two AVCTP channels; no cover-art state |
 | `AvrcpTarget` with `SmallBufferProfile` | 5,072 | 256-B messages, 336-B packets, 256-B metadata |
-| `AvrcpCoverArt` | 8,424 | 8 × 512-B event bodies + 4 × 512-B out packets |
-| `AvrcpCoverArt` with `SmallCoverArtProfile` | 4,352 | 4 × 256-B event bodies + 2 × 256-B out packets |
+| `AvrcpCoverArt` | 8,448 | 8 × 512-B event bodies + 4 × 512-B out packets |
+| `AvrcpCoverArt` with `SmallCoverArtProfile` | 4,376 | 4 × 256-B event bodies + 2 × 256-B out packets |
 | `ObexSession` | 7,536 | 8 × 512-B event bodies + 4 × 512-B out packets |
-| `ObexL2capTransport` | 440 | L2CAP policy/lifecycle and 8 remembered links × 16; no session |
-| `ObexRfcommTransport` | 792 | Reassembly buffer, RFCOMM policy, and 8 remembered links × 16; no session |
-| `DualBearer` | 1,240 | Two transports plus active-bearer state; no session |
-| `BipClient` | 8,376 | `ObexSession` + `SdpProbe` |
-| `BipServer` | 7,984 | `ObexSession` |
-| `PbapClient` | 9,288 | One `ObexSession` + two transports + `SdpProbe` |
-| `PbapServer` (dual) | 8,784 | One `ObexSession` + `DualBearer` + profile state |
-| `PbapL2capServer` | 7,984 | One `ObexSession` + L2CAP transport |
-| `PbapRfcommServer` | 8,336 | One `ObexSession` + RFCOMM transport |
-| `MapClient` | 9,296 | One `ObexSession` + two transports + `SdpProbe` |
-| `MapServer` (dual) | 8,784 | One `ObexSession` + `DualBearer` + profile state |
-| `MapL2capServer` | 7,984 | One `ObexSession` + L2CAP transport |
-| `MapRfcommServer` | 8,336 | One `ObexSession` + RFCOMM transport |
-| `MapNotificationClient` | 9,160 | One `ObexSession` + two transports + `SdpProbe` |
-| `MapNotificationServer` (dual) | 8,784 | One `ObexSession` + `DualBearer` + profile state |
-| `MapNotificationL2capServer` | 7,984 | One `ObexSession` + L2CAP transport |
-| `MapNotificationRfcommServer` | 8,336 | One `ObexSession` + RFCOMM transport |
+| `ObexL2capTransport` | 456 | L2CAP policy/lifecycle and 8 remembered links × 16; no session |
+| `ObexRfcommTransport` | 800 | Reassembly buffer, RFCOMM policy, and 8 remembered links × 16; no session |
+| `DualBearer` | 1,264 | Two transports plus active-bearer state; no session |
+| `BipClient` | 8,400 | `ObexSession` + `SdpProbe` |
+| `BipServer` | 8,000 | `ObexSession` |
+| `PbapClient` | 9,312 | One `ObexSession` + two transports + `SdpProbe` |
+| `PbapServer` (dual) | 8,808 | One `ObexSession` + `DualBearer` + profile state |
+| `PbapL2capServer` | 8,000 | One `ObexSession` + L2CAP transport |
+| `PbapRfcommServer` | 8,344 | One `ObexSession` + RFCOMM transport |
+| `MapClient` | 9,320 | One `ObexSession` + two transports + `SdpProbe` |
+| `MapServer` (dual) | 8,808 | One `ObexSession` + `DualBearer` + profile state |
+| `MapL2capServer` | 8,000 | One `ObexSession` + L2CAP transport |
+| `MapRfcommServer` | 8,344 | One `ObexSession` + RFCOMM transport |
+| `MapNotificationClient` | 9,192 | One `ObexSession` + two transports + `SdpProbe` |
+| `MapNotificationServer` (dual) | 8,808 | One `ObexSession` + `DualBearer` + profile state |
+| `MapNotificationL2capServer` | 8,000 | One `ObexSession` + L2CAP transport |
+| `MapNotificationRfcommServer` | 8,344 | One `ObexSession` + RFCOMM transport |
 | `HidHost` | 5,976 | 4 devices × (256-B descriptor + 256-B report) |
 | `HidDevice` | 4,120 | descriptor + report + out queue |
 | SBC `Encoder` / `Decoder` | 2,432 / 1,632 | codec state |

@@ -601,16 +601,15 @@ impl<
     }
 
     fn poll_action<'a>(&'a mut self, core: &'a mut Self::Core) -> Option<ObexAction<'a>> {
-        // Queued actions belong to a transport and not to the session: a refusal
+        // Channel actions belong to a transport and not to the session: a refusal
         // for the second bearer goes out while the first one has the channel.
-        let transport = if self.l2cap.has_queued_action() {
-            Transport::L2cap
-        } else if self.rfcomm.has_queued_action() {
-            Transport::Rfcomm
-        } else {
-            self.transport()?
-        };
-        match transport {
+        if let Some(action) = self.l2cap.poll_channel_action() {
+            return Some(ObexAction::L2cap(action));
+        }
+        if let Some(action) = self.rfcomm.poll_channel_action() {
+            return Some(action);
+        }
+        match self.transport()? {
             Transport::L2cap => {
                 ObexL2capTransport::poll_action(&mut self.l2cap, core).map(ObexAction::L2cap)
             }

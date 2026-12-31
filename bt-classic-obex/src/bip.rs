@@ -317,6 +317,7 @@ pub struct BipClient<
     transport: ObexL2capTransport<PACKET, BODY, ACTIONS, EVENTS, OUT>,
     discovery: SdpProbe<sdp::RecordInfo>,
     discovery_uuid: Uuid,
+    sdp_disconnect: Option<ConnHandle>,
     handle: Option<ConnHandle>,
     error: Option<Error>,
     now: Instant,
@@ -360,6 +361,7 @@ impl<
             transport,
             discovery: sdp::bip_discovery().with_max_bytes(config.sdp_max_bytes),
             discovery_uuid: config.discovery_uuid,
+            sdp_disconnect: None,
             handle: None,
             error: None,
             now: Instant::ZERO,
@@ -373,13 +375,11 @@ impl<
     /// search and then for the OBEX channel.
     pub fn connect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
-        if self.discovery.is_active()
-            || !matches!(
-                self.transport.state(),
-                ObexState::Idle | ObexState::WaitingForLink | ObexState::WaitingForSecurity
-            )
-        {
+        if self.discovery.is_active() || !self.transport.is_unused() {
             return Err(Error::UnexpectedState);
+        }
+        if let Some(L2capAction::SdpDisconnect { handle: prev }) = self.discovery.pop_action() {
+            self.sdp_disconnect = Some(prev);
         }
         self.discovery
             .start_with(handle, self.discovery_uuid)
@@ -396,7 +396,9 @@ impl<
         psm: u16,
     ) -> Result<(), Error> {
         self.now = now;
-        self.cancel_discovery();
+        if self.discovery.is_active() {
+            return Err(Error::UnexpectedState);
+        }
         self.transport
             .connect_direct(&mut self.core, now, handle, psm)?;
         self.handle = Some(handle);
@@ -508,6 +510,9 @@ impl<
 
     /// Returns the next action to apply to the core.
     pub fn poll_action(&mut self) -> Option<L2capAction<'_>> {
+        if let Some(handle) = self.sdp_disconnect.take() {
+            return Some(L2capAction::SdpDisconnect { handle });
+        }
         if let Some(action) = self.discovery.pop_action() {
             return Some(action);
         }
@@ -580,14 +585,15 @@ impl<
         self.now = now;
         self.transport
             .handle_core_event(&mut self.core, now, event)?;
-        if let Some(LinkEvent::Disconnected { handle, .. }) = event.link()
-            && self.handle == Some(handle)
-        {
-            if self.discovery.is_active() && self.error.is_none() {
-                self.error = Some(Error::NotFound);
+        if let Some(LinkEvent::Disconnected { handle, .. }) = event.link() {
+            self.sdp_disconnect.take_if(|h| *h == handle);
+            if self.handle == Some(handle) {
+                if self.discovery.is_active() && self.error.is_none() {
+                    self.error = Some(Error::NotFound);
+                }
+                self.discovery.reset();
+                self.handle = None;
             }
-            self.discovery.reset();
-            self.handle = None;
         }
         match event.l2cap() {
             Some(L2capEvent::Opened {
@@ -648,7 +654,9 @@ impl<
 
     fn cancel_discovery(&mut self) {
         if self.discovery.is_active() {
-            if let Some(handle) = self.handle {
+            if self.discovery.cid().is_none() && self.discovery.has_action() {
+                self.discovery.reset();
+            } else if let Some(handle) = self.handle {
                 self.discovery.abort(handle);
             } else {
                 self.discovery.reset();

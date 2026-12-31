@@ -134,9 +134,24 @@ impl HspDevice for DefaultHspAudioGateway<'static> {
     }
 }
 
+#[inline(never)]
+fn new_device(role: HspRole) -> Result<Box<dyn HspDevice>, String> {
+    match role {
+        HspRole::Headset => DefaultHspHeadset::new(HspConfig::headset(), shared_pcm::pcm_u8())
+            .map(|device| Box::new(device) as Box<dyn HspDevice>)
+            .map_err(|error| format!("create the HSP headset: {error:?}")),
+        HspRole::AudioGateway => DefaultHspAudioGateway::new(
+            HspConfig::audio_gateway(channel(SERVER_CHANNEL)),
+            shared_pcm::pcm_u8(),
+        )
+        .map(|device| Box::new(device) as Box<dyn HspDevice>)
+        .map_err(|error| format!("create the HSP Audio Gateway: {error:?}")),
+    }
+}
+
 /// A spawned HSP peer together with our facade and HCI link.
 pub struct HspHarness {
-    session: LiveAudioSession<Box<dyn HspDevice>>,
+    session: Box<LiveAudioSession<Box<dyn HspDevice>>>,
     role: HspRole,
 }
 
@@ -147,19 +162,7 @@ impl HspHarness {
             HspRole::Headset => PeerRole::HspAudioGateway,
             HspRole::AudioGateway => PeerRole::HspHeadset,
         };
-        let device: Box<dyn HspDevice> = match role {
-            HspRole::Headset => Box::new(
-                DefaultHspHeadset::new(HspConfig::headset(), shared_pcm::pcm_u8())
-                    .map_err(|error| format!("create the HSP headset: {error:?}"))?,
-            ),
-            HspRole::AudioGateway => Box::new(
-                DefaultHspAudioGateway::new(
-                    HspConfig::audio_gateway(channel(SERVER_CHANNEL)),
-                    shared_pcm::pcm_u8(),
-                )
-                .map_err(|error| format!("create the HSP Audio Gateway: {error:?}"))?,
-            ),
-        };
+        let device = new_device(role)?;
 
         let mut session = LiveAudioSession::spawn(
             peer_role,

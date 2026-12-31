@@ -13,6 +13,7 @@
 #![allow(dead_code)]
 
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
@@ -95,13 +96,44 @@ fn host_config(wideband: bool) -> HostConfig {
     }
 }
 
+#[inline(never)]
+fn connect_link(path: &Path, config: HostConfig) -> Result<Box<HciLink>, String> {
+    let stream = UnixStream::connect(path)
+        .map_err(|error| format!("connect to peer HCI socket: {error}"))?;
+    HciLink::new(stream, DefaultHost::new(config))
+        .map(Box::new)
+        .map_err(|error| format!("wrap HCI socket: {error}"))
+}
+
+#[inline(never)]
+fn new_sink(sink_config: SinkConfig) -> Result<Box<A2dpSink<'static>>, String> {
+    A2dpSink::new(
+        sink_config,
+        shared_pcm::pcm_ring_i16(bt_classic_a2dp::sink::DEFAULT_PCM_SAMPLES),
+    )
+    .map(Box::new)
+    .map_err(|error| format!("create sink: {error:?}"))
+}
+
+#[inline(never)]
+fn new_hfp(wideband: bool) -> Result<Box<DefaultHfpHandsFree<'static>>, String> {
+    let config = HfpConfig {
+        server_channel: ServerChannel::new(SERVER_CHANNEL).unwrap(),
+        ..HfpConfig::hands_free()
+    }
+    .with_wideband(wideband);
+    DefaultHfpHandsFree::new(config, shared_pcm::pcm_i16())
+        .map(Box::new)
+        .map_err(|error| format!("create the HFP Hands-Free unit: {error:?}"))
+}
+
 /// A live peer source + Audio Gateway plus our A2DP sink and Hands-Free unit.
 pub struct A2dpSinkHfpHarness {
     peer: Peer,
-    link: HciLink,
+    link: Box<HciLink>,
     clock: Clock,
-    sink: A2dpSink<'static>,
-    hfp: DefaultHfpHandsFree<'static>,
+    sink: Box<A2dpSink<'static>>,
+    hfp: Box<DefaultHfpHandsFree<'static>>,
     sink_events: Vec<A2dpEvent>,
     hfp_events: Vec<HfpEvent>,
     pending_sco: PendingSco,
@@ -119,7 +151,7 @@ impl A2dpSinkHfpHarness {
         capabilities: HfpCapabilities,
         secure: bool,
         sink_config: SinkConfig,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let wideband = codec.wideband();
         let clock = Clock::new();
         let options = PeerOptions {
@@ -139,28 +171,15 @@ impl A2dpSinkHfpHarness {
         .map_err(|error| format!("spawn peer: {error}"))?;
         peer.wait_ready(StdDuration::from_secs(20))?;
 
-        let stream = UnixStream::connect(peer.socket_path())
-            .map_err(|error| format!("connect to peer HCI socket: {error}"))?;
-        let mut link = HciLink::new(stream, DefaultHost::new(host_config(wideband)))
-            .map_err(|error| format!("wrap HCI socket: {error}"))?;
+        let mut link = connect_link(peer.socket_path(), host_config(wideband))?;
         link.stack.init(clock.now());
         // `wait_initialized` registers the AVDTP PSM for our listening sink.
         wait_initialized(&mut link, &clock, StdDuration::from_secs(10))?;
 
-        let mut sink = A2dpSink::new(
-            sink_config,
-            shared_pcm::pcm_ring_i16(bt_classic_a2dp::sink::DEFAULT_PCM_SAMPLES),
-        )
-        .map_err(|error| format!("create sink: {error:?}"))?;
+        let mut sink = new_sink(sink_config)?;
         sink.listen(clock.now())
             .map_err(|error| format!("listen for an inbound stream: {error:?}"))?;
-        let config = HfpConfig {
-            server_channel: ServerChannel::new(SERVER_CHANNEL).unwrap(),
-            ..HfpConfig::hands_free()
-        }
-        .with_wideband(wideband);
-        let hfp = DefaultHfpHandsFree::new(config, shared_pcm::pcm_i16())
-            .map_err(|error| format!("create the HFP Hands-Free unit: {error:?}"))?;
+        let hfp = new_hfp(wideband)?;
         hfp.register_psms(&mut link.stack, bt_classic_core::OwnerId::UNOWNED)
             .map_err(|error| format!("register the RFCOMM PSM: {error:?}"))?;
 
@@ -173,7 +192,7 @@ impl A2dpSinkHfpHarness {
         peer.signal_rust_ready()
             .map_err(|error| format!("signal rust ready: {error}"))?;
 
-        let mut harness = Self {
+        let mut harness = Box::new(Self {
             peer,
             link,
             clock,
@@ -184,7 +203,7 @@ impl A2dpSinkHfpHarness {
             pending_sco: PendingSco::new(false),
             codec,
             capabilities,
-        };
+        });
         harness.wait_sink_state(SinkState::Streaming, StdDuration::from_secs(15))?;
         Ok(harness)
     }
@@ -445,7 +464,7 @@ impl A2dpSinkHfpHarness {
     }
 
     /// Waits for the peer to exit and validates its combined result.
-    pub fn finish(mut self) -> Result<(), String> {
+    pub fn finish(&mut self) -> Result<(), String> {
         let deadline = StdInstant::now() + FINISH_TIMEOUT;
         loop {
             if let Err(error) = self.pump() {

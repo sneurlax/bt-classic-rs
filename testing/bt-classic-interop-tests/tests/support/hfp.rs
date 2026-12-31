@@ -182,9 +182,27 @@ impl HfpDevice for DefaultHfpAudioGateway<'static> {
     }
 }
 
+#[inline(never)]
+fn new_device(role: HfpRole, wideband: bool) -> Result<Box<dyn HfpDevice>, String> {
+    match role {
+        HfpRole::HandsFree => DefaultHfpHandsFree::new(
+            HfpConfig::hands_free().with_wideband(wideband),
+            shared_pcm::pcm_i16(),
+        )
+        .map(|device| Box::new(device) as Box<dyn HfpDevice>)
+        .map_err(|error| format!("create the HFP Hands-Free unit: {error:?}")),
+        HfpRole::AudioGateway => DefaultHfpAudioGateway::new(
+            HfpConfig::audio_gateway(channel(SERVER_CHANNEL)).with_wideband(wideband),
+            shared_pcm::pcm_i16(),
+        )
+        .map(|device| Box::new(device) as Box<dyn HfpDevice>)
+        .map_err(|error| format!("create the HFP Audio Gateway: {error:?}")),
+    }
+}
+
 /// A spawned HFP peer together with our facade and HCI link.
 pub struct HfpHarness {
-    session: LiveAudioSession<Box<dyn HfpDevice>>,
+    session: Box<LiveAudioSession<Box<dyn HfpDevice>>>,
     role: HfpRole,
 }
 
@@ -196,22 +214,7 @@ impl HfpHarness {
             HfpRole::AudioGateway => PeerRole::HfpHandsFree,
         };
         let wideband = codec.wideband();
-        let device: Box<dyn HfpDevice> = match role {
-            HfpRole::HandsFree => Box::new(
-                DefaultHfpHandsFree::new(
-                    HfpConfig::hands_free().with_wideband(wideband),
-                    shared_pcm::pcm_i16(),
-                )
-                .map_err(|error| format!("create the HFP Hands-Free unit: {error:?}"))?,
-            ),
-            HfpRole::AudioGateway => Box::new(
-                DefaultHfpAudioGateway::new(
-                    HfpConfig::audio_gateway(channel(SERVER_CHANNEL)).with_wideband(wideband),
-                    shared_pcm::pcm_i16(),
-                )
-                .map_err(|error| format!("create the HFP Audio Gateway: {error:?}"))?,
-            ),
-        };
+        let device = new_device(role, wideband)?;
 
         let mut session = LiveAudioSession::spawn(
             peer_role,

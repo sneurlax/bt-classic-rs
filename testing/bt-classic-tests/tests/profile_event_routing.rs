@@ -12,8 +12,8 @@ use bt_classic_avrcp::{
     DefaultAvrcpCoverArt,
 };
 use bt_classic_core::{
-    ChannelDirection, ChannelId, ConnectionResult, Event, L2capAction, L2capChannelParams,
-    PendingActions,
+    ChannelDirection, ChannelId, ConnectionResult, EncryptionEnabled, Event, L2capAction,
+    L2capChannelParams, PendingActions, SecurityState,
 };
 use bt_classic_hfp::{DefaultHfpHandsFree, HfpConfig, HfpFacade};
 use bt_classic_hid::{
@@ -22,9 +22,12 @@ use bt_classic_hid::{
 };
 use bt_classic_hsp::{DefaultHspHeadset, HspConfig, HspFacade};
 use bt_classic_map::{DefaultMapClient, DefaultMapNotificationClient, MapConfig};
-use bt_classic_obex::{BipClientConfig, DefaultBipClient};
-use bt_classic_pbap::{DefaultPbapClient, PbapConfig};
-use bt_classic_rfcomm::{DefaultRfcommSession, RfcommConfig};
+use bt_classic_obex::{BipClientConfig, DefaultBipClient, ObexAction, RfcommObexAction};
+use bt_classic_pbap::{
+    ClientEvent, DefaultPbapClient, DefaultPbapRfcommServer, DefaultPbapServer, PbapConfig,
+    ServerEvent,
+};
+use bt_classic_rfcomm::{DefaultRfcommSession, RfcommConfig, RfcommEvent, ServerChannel};
 use bt_classic_spp::{DefaultSpp, SppConfig};
 use bt_classic_tests::support::pcm as shared_pcm;
 use bt_core::{BdAddr, ConnHandle, Instant, Role, Status};
@@ -545,4 +548,190 @@ fn cover_art_uses_the_link_it_is_given() {
         cover.poll_action(),
         Some(L2capAction::Connect { handle, psm: 0x1001, .. }) if handle == player
     ));
+}
+
+fn link_up(raw: u16) -> Event<'static> {
+    Event::Connected {
+        handle: ConnHandle::new(raw).unwrap(),
+        addr: BdAddr::new([raw as u8; 6]),
+        role: Role::Central,
+        encryption: EncryptionEnabled::Off,
+    }
+}
+
+fn link_secured(raw: u16) -> Event<'static> {
+    Event::EncryptionChanged {
+        handle: ConnHandle::new(raw).unwrap(),
+        status: Status::SUCCESS,
+        encryption: EncryptionEnabled::OnAesCcm,
+        key_size: Some(16),
+        security: SecurityState {
+            authenticated: true,
+            encryption: EncryptionEnabled::OnAesCcm,
+            key_size: 16,
+            ..SecurityState::NONE
+        },
+    }
+}
+
+fn connect_pbap(client: &mut DefaultPbapClient, over_rfcomm: bool, handle: ConnHandle) {
+    let now = Instant::from_micros(0);
+    if over_rfcomm {
+        let channel = ServerChannel::new(5).unwrap();
+        client.connect_channel(now, handle, channel)
+    } else {
+        client.connect_direct(now, handle, 0x1025)
+    }
+    .unwrap();
+}
+
+/// The security requirement is about the link that carries the session, also when
+/// an OBEX client connects on another link than the first one, and when the
+/// application makes the client after the links came up.
+#[test]
+fn an_obex_client_checks_the_link_it_connects_on() {
+    let now = Instant::from_micros(0);
+    let second = ConnHandle::new(2).unwrap();
+    for (over_rfcomm, late) in [(false, false), (false, true), (true, false), (true, true)] {
+        for secure in [None, Some(1), Some(2)] {
+            let case = format!("over RFCOMM: {over_rfcomm}, late: {late}, secure link: {secure:?}");
+            let mut client = DefaultPbapClient::new(PbapConfig::DEFAULT).unwrap();
+            let links = [1, 2].into_iter().filter(|_| !late).map(link_up);
+            for event in links.chain(secure.map(link_secured)) {
+                client.handle_core_event(now, &event).unwrap();
+            }
+            connect_pbap(&mut client, over_rfcomm, second);
+
+            let mut asked = false;
+            while let Some(event) = client.poll_event() {
+                asked |= matches!(
+                    event,
+                    ClientEvent::SecurityRequired { handle, .. } if handle == second
+                );
+            }
+            let ready = secure == Some(2);
+            assert_eq!(asked, !ready, "{case}");
+            if !ready {
+                assert!(client.poll_action().is_none(), "{case}");
+                client.handle_core_event(now, &link_secured(2)).unwrap();
+            }
+            assert!(client.poll_action().is_some(), "{case}");
+        }
+    }
+}
+
+/// The core also asks for the security of a link when its device opens another
+/// service. Neither a client nor an RFCOMM-only server takes that for its own
+/// next link.
+#[test]
+fn an_obex_client_only_waits_for_the_security_of_its_own_link() {
+    let now = Instant::from_micros(0);
+    let first_ends = Event::Disconnected {
+        handle: handle(),
+        addr: BdAddr::new([1; 6]),
+        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+    };
+    let second_wanted = Event::SecurityRequired {
+        handle: ConnHandle::new(2).unwrap(),
+        addr: BdAddr::new([2; 6]),
+        psm: CONTROL_PSM,
+        requirements: PbapConfig::DEFAULT.security.unwrap(),
+    };
+    let third = ConnHandle::new(3).unwrap();
+    for over_rfcomm in [false, true] {
+        let mut client = DefaultPbapClient::new(PbapConfig::DEFAULT).unwrap();
+        for event in [&link_up(1), &link_up(2), &first_ends, &second_wanted] {
+            client.handle_core_event(now, event).unwrap();
+        }
+        client.handle_core_event(now, &link_up(3)).unwrap();
+        connect_pbap(&mut client, over_rfcomm, third);
+        let mut asked = vec![];
+        while let Some(event) = client.poll_event() {
+            if let ClientEvent::SecurityRequired { handle, .. } = event {
+                asked.push(handle);
+            }
+        }
+        assert_eq!(asked, [third]);
+
+        // On a secure link the client connects at once, and only once.
+        let mut client = DefaultPbapClient::new(PbapConfig::DEFAULT).unwrap();
+        for event in [&link_up(1), &link_secured(1)] {
+            client.handle_core_event(now, event).unwrap();
+        }
+        connect_pbap(&mut client, over_rfcomm, handle());
+        assert!(client.poll_action().is_some());
+        for event in [&second_wanted, &link_secured(1)] {
+            client.handle_core_event(now, event).unwrap();
+        }
+        assert!(client.poll_action().is_none(), "opens a second channel");
+    }
+
+    // An RFCOMM-only server also ignores a security request for another link
+    // after its first link ended, and still asks for security for the third.
+    let mut server = DefaultPbapRfcommServer::new(PbapConfig::DEFAULT).unwrap();
+    server.listen(now).unwrap();
+    for event in [&link_up(1), &link_up(2), &first_ends, &second_wanted] {
+        server.handle_core_event(now, event).unwrap();
+    }
+    let mut asked_before = vec![];
+    while let Some(event) = server.poll_event() {
+        if let ServerEvent::SecurityRequired { handle, .. } = event {
+            asked_before.push(handle);
+        }
+    }
+    assert_eq!(asked_before, [handle()]);
+    let request = RfcommEvent::Incoming {
+        handle: third,
+        dlci: 2,
+        server_channel: PbapConfig::DEFAULT.rfcomm_server_channel,
+    };
+    server.handle_rfcomm_event(now, &request).unwrap();
+    let mut asked = vec![];
+    while let Some(event) = server.poll_event() {
+        if let ServerEvent::SecurityRequired { handle, .. } = event {
+            asked.push(handle);
+        }
+    }
+    assert_eq!(asked, [third]);
+}
+
+/// A server that the application makes while the device is connected never sees
+/// the link come up, and still accepts the device once the link is secure.
+#[test]
+fn an_obex_server_made_on_an_open_link_sees_its_security() {
+    let now = Instant::from_micros(0);
+    for over_rfcomm in [false, true] {
+        let mut server = DefaultPbapServer::new(PbapConfig::DEFAULT).unwrap();
+        server.listen(now).unwrap();
+        for secure in [false, true] {
+            if secure {
+                server.handle_core_event(now, &link_secured(1)).unwrap();
+            }
+            let handle = handle();
+            if over_rfcomm {
+                let request = RfcommEvent::Incoming {
+                    handle,
+                    dlci: 2,
+                    server_channel: PbapConfig::DEFAULT.rfcomm_server_channel,
+                };
+                server.handle_rfcomm_event(now, &request).unwrap();
+            } else {
+                let request = Event::L2capChannelRequest {
+                    handle,
+                    cid: ChannelId::new(0x40).unwrap(),
+                    psm: bt_classic_pbap::PSM,
+                };
+                server.handle_core_event(now, &request).unwrap();
+            }
+            let mut accepted = false;
+            while let Some(action) = server.poll_action() {
+                accepted |= matches!(
+                    action,
+                    ObexAction::L2cap(L2capAction::Accept { .. })
+                        | ObexAction::Rfcomm(RfcommObexAction::Accept { .. })
+                );
+            }
+            assert_eq!(accepted, secure, "over RFCOMM: {over_rfcomm}");
+        }
+    }
 }

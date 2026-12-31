@@ -513,6 +513,40 @@ fn client_navigates_and_pulls_phonebook_listing_and_vcard() {
     );
 }
 
+/// The application may make a facade while the device is connected already. Such
+/// a facade never gets the `Connected` event.
+#[test]
+fn a_facade_made_on_an_open_link_connects_once_it_is_secure() {
+    for late_client in [true, false] {
+        let mut harness = Harness::new();
+        harness.client = TestClient::new(PbapConfig::DEFAULT).unwrap();
+        harness.server = TestServer::new(PbapConfig::DEFAULT).unwrap();
+        let (now, handle) = (harness.now, harness.pair.handle);
+        let connected = |addr| CoreEvent::Connected {
+            handle,
+            addr,
+            role: Role::Central,
+            encryption: Default::default(),
+        };
+        if late_client {
+            harness.server.handle_core_event(now, &connected(PEER_B))
+        } else {
+            harness.client.handle_core_event(now, &connected(PEER_A))
+        }
+        .unwrap();
+        harness.server.listen(now).unwrap();
+        harness.client.connect(now, handle).unwrap();
+        harness.settle();
+        assert!(harness.client_has(ClientApp::SecurityRequired));
+        assert!(!harness.client_has(ClientApp::Connected));
+
+        harness.pair.secure();
+        harness.settle();
+        assert!(harness.client.is_connected(), "late client: {late_client}");
+        assert!(harness.server.is_connected(), "late client: {late_client}");
+    }
+}
+
 #[test]
 fn an_unanswered_pull_times_out_and_leaves_the_session_usable() {
     let mut harness = Harness::new();

@@ -8,7 +8,8 @@
 
 use bt_classic_core::{
     ChannelDirection, ChannelId, ConnectionResult, Event, HostOps, L2capAction, L2capChannelParams,
-    L2capEvent, LinkEvent, OwnerId, Psm, PsmPolicy, SecurityRequirements, SecurityState,
+    L2capEvent, Link, LinkEvent, Links, OwnerId, Psm, PsmPolicy, SecurityRequirements,
+    SecurityState,
 };
 use bt_core::collections::Deque;
 use bt_core::{BdAddr, ConnHandle, Instant, Status};
@@ -95,10 +96,9 @@ pub struct ObexL2capTransport<
     local_psm: Psm,
     state: ObexState,
     handle: Option<ConnHandle>,
-    addr: Option<BdAddr>,
     cid: Option<ChannelId>,
     mtu: u16,
-    security: SecurityState,
+    links: Links,
     awaiting_security: bool,
     connect_requested: bool,
     connect_psm: Option<u16>,
@@ -138,10 +138,9 @@ impl<
             local_psm,
             state: ObexState::Idle,
             handle: None,
-            addr: None,
             cid: None,
             mtu: 0,
-            security: SecurityState::NONE,
+            links: Links::new(),
             awaiting_security: false,
             connect_requested: false,
             connect_psm: None,
@@ -192,8 +191,10 @@ impl<
 
     /// Returns the peer address reported with the ACL link.
     #[must_use]
-    pub const fn addr(&self) -> Option<BdAddr> {
-        self.addr
+    pub fn addr(&self) -> Option<BdAddr> {
+        self.link()
+            .map(|link| link.addr)
+            .filter(|addr| !addr.is_null())
     }
 
     /// Returns the local L2CAP channel used by the OBEX connection.
@@ -266,7 +267,7 @@ impl<
         ) {
             return Err(Error::UnexpectedState);
         }
-        self.handle = Some(handle);
+        self.use_link(handle);
         self.connect_requested = true;
         self.connect_psm = Some(psm);
         if !self.security_satisfied() {
@@ -469,21 +470,39 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.links.update(link);
             return match link {
-                LinkEvent::Connected { handle, addr } => self.on_connected(core, handle, addr),
+                LinkEvent::Connected { handle, .. } => self.on_connected(core, handle),
                 LinkEvent::Disconnected { handle, reason } => {
                     self.on_disconnected(core, handle, reason)
                 }
-                LinkEvent::SecurityState { handle, state } => self.on_security(handle, state),
+                LinkEvent::SecurityState { handle, .. } => self.on_security(handle),
                 LinkEvent::SecurityRequired {
                     handle,
                     requirements,
                 } => {
-                    if self.handle.is_some() && self.handle != Some(handle) {
+                    let Event::SecurityRequired { psm, .. } = event else {
                         return Ok(());
+                    };
+                    let owned = match self.role {
+                        ObexRole::Server => {
+                            self.listening
+                                && *psm == self.local_psm.get()
+                                && (self.handle.is_none() || self.handle == Some(handle))
+                        }
+                        ObexRole::Client => {
+                            self.connect_requested
+                                && self.handle == Some(handle)
+                                && self.connect_psm == Some(*psm)
+                        }
+                    };
+                    if owned {
+                        if self.handle == Some(handle) {
+                            self.awaiting_security = true;
+                            self.state = ObexState::WaitingForSecurity;
+                        }
+                        core.raise_security_required(u32::from(handle.raw()), requirements);
                     }
-                    self.awaiting_security = true;
-                    core.raise_security_required(u32::from(handle.raw()), requirements);
                     Ok(())
                 }
             };
@@ -663,14 +682,12 @@ impl<
         &mut self,
         core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>,
         handle: ConnHandle,
-        addr: BdAddr,
     ) -> Result<(), Error> {
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
         self.handle = Some(handle);
-        self.addr = Some(addr);
-        if !self.security_satisfied() {
+        if self.wants_link() && !self.security_satisfied() {
             self.require_security(core);
             return Ok(());
         }
@@ -695,11 +712,10 @@ impl<
         Ok(())
     }
 
-    fn on_security(&mut self, handle: ConnHandle, state: SecurityState) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+    fn on_security(&mut self, handle: ConnHandle) -> Result<(), Error> {
+        if self.handle != Some(handle) {
             return Ok(());
         }
-        self.security = state;
         if self.awaiting_security && self.security_satisfied() {
             self.awaiting_security = false;
             self.link_ready()?;
@@ -869,9 +885,35 @@ impl<
             .map_err(|_| Error::NoResources)
     }
 
+    /// Returns whether this transport currently wants to open or accept a
+    /// channel on its ACL link.
+    fn wants_link(&self) -> bool {
+        match self.role {
+            ObexRole::Server => self.listening,
+            ObexRole::Client => self.connect_requested,
+        }
+    }
+
+    /// Returns the ACL link that the transport follows.
+    fn link(&self) -> Option<Link> {
+        self.links.by_handle(self.handle?)
+    }
+
+    /// Follows the link that the caller connects on. A wait for the security of
+    /// another link ends.
+    fn use_link(&mut self, handle: ConnHandle) {
+        if self.handle != Some(handle) {
+            self.handle = Some(handle);
+            self.awaiting_security = false;
+        }
+    }
+
     fn security_satisfied(&self) -> bool {
         match self.config.security {
-            Some(requirements) => requirements.is_satisfied_by(self.security),
+            Some(requirements) => requirements.is_satisfied_by(
+                self.link()
+                    .map_or(SecurityState::NONE, |link| link.security),
+            ),
             None => true,
         }
     }
@@ -889,10 +931,8 @@ impl<
 
     fn reset_link(&mut self) {
         self.handle = None;
-        self.addr = None;
         self.cid = None;
         self.mtu = 0;
-        self.security = SecurityState::NONE;
         self.awaiting_security = false;
         self.connect_requested = false;
         self.connect_psm = None;

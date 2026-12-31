@@ -82,6 +82,14 @@ feeds each SDU to `ObexSession::received` and maps `poll_packet` to
 client that needs SDP discovery owns a core `SdpProbe` and calls
 `connect_direct` with the PSM it selects.
 
+Both transports remember the security of every ACL link. A client may connect
+on any link, and the configured requirement applies to that one. An application
+may also make a client or a server while the link is up. The transport then
+learns the security with the next event that reports it, so answer
+`SecurityRequired` with `authenticate` even when the link is secure already.
+A server that is made late queues no `Listen` action for that link. Register its
+RFCOMM server channel with `RfcommSession::listen`.
+
 ## RFCOMM transport and sharing
 
 `ObexRfcommTransport` consumes `RfcommEvent` and returns `ObexAction::Rfcomm`

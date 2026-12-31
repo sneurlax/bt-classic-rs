@@ -59,6 +59,15 @@ const ACTION_DATA_LEN: usize = MAX_DATA_BYTES + CONTROL_RESERVE * MAX_CONTROL_FR
 const CREDIT_FRAME_LEN: usize = 5;
 const MAX_CONTROL_FRAME: usize = mcc::MAX_VALUE_LEN + MAX_FRAME_OVERHEAD + 2;
 
+/// Maximum number of L2CAP channels tracked while closing concurrently.
+const MAX_CLOSING: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClosingChannel {
+    cid: ChannelId,
+    sent: bool,
+}
+
 /// Session timing and flow-control configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -280,9 +289,6 @@ enum ActionMeta {
         offset: usize,
         len: usize,
     },
-    Disconnect {
-        cid: ChannelId,
-    },
 }
 
 fn frame_error_label(error: FrameError) -> &'static str {
@@ -430,7 +436,20 @@ pub struct RfcommSession<
     peer_l2cap_mtu: u16,
     local_frame_size: u16,
     server_channels: u32,
+    /// Requests for an L2CAP channel that `disconnect` gave up on and that have
+    /// no answer yet.
+    abandoned: u8,
+    /// Whether the current `WaitL2cap` connect action has already been handed
+    /// out by `poll_action`.
+    connect_sent: bool,
+    /// L2CAP channels the session has given up and is closing, together with
+    /// whether their disconnect action has already been handed out. Kept
+    /// independent of `actions` so `reset_link(false)` and full data queues
+    /// never drop a channel close.
+    closing: [Option<ClosingChannel>; MAX_CLOSING],
     flow_off: bool,
+    /// Whether any channel has been open on this multiplexer.
+    channel_opened: bool,
     dlcs: Vec<Dlc<TX_CAPACITY>, MAX_DLCS>,
     pending_outbound: Vec<u8, MAX_DLCS>,
     tx_cursor: usize,
@@ -1816,5 +1835,375 @@ mod tests {
 
         let held = credits_after(3, &send_all(&mut b), 6);
         assert_eq!(held, b.dlcs[0].rx_credits);
+    }
+
+    #[test]
+    fn the_responder_opens_channels_once_the_peer_has_one() {
+        let (mut a, mut b) = sessions(config());
+        b.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.listen(Instant::ZERO, handle(1), server(5)).unwrap();
+        open_l2cap(&mut a, &mut b);
+        assert_eq!(
+            b.connect(Instant::ZERO, handle(1), server(5)),
+            Err(Error::UnexpectedState)
+        );
+        assert_eq!(settle(&mut a, &mut b).0, [6]);
+
+        b.connect(Instant::ZERO, handle(1), server(5)).unwrap();
+        // Direction bit 1: the responder reaches a server of the initiator.
+        assert_eq!(settle(&mut b, &mut a).0, [11]);
+
+        b.send(11, b"hello").unwrap();
+        assert_eq!(settle(&mut b, &mut a).1, 5);
+
+        // That also holds after the first channel has closed.
+        b.close(11).unwrap();
+        a.close(6).unwrap();
+        settle(&mut a, &mut b);
+        b.connect(Instant::ZERO, handle(1), server(5)).unwrap();
+        assert_eq!(settle(&mut b, &mut a).0, [11]);
+
+        // Cancelling a waiting connect of the responder uses its direction bit.
+        crowd(&mut b);
+        b.connect(Instant::ZERO, handle(1), server(6)).unwrap();
+        b.close(13).unwrap();
+        assert_eq!(closed(&mut b), [13]);
+        assert_eq!(b.close(13), Err(Error::NotFound));
+    }
+
+    fn l2cap_opened(cid: u16) -> Event<'static> {
+        Event::L2capChannelOpened {
+            handle: handle(1),
+            cid: channel(cid),
+            psm: frame::PSM,
+            mtu: 672,
+            direction: ChannelDirection::Outbound,
+        }
+    }
+
+    fn l2cap_closed(cid: u16) -> Event<'static> {
+        Event::L2capChannelClosed {
+            handle: handle(1),
+            cid: channel(cid),
+            psm: frame::PSM,
+            direction: ChannelDirection::Outbound,
+            reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+        }
+    }
+
+    #[test]
+    fn a_refused_l2cap_channel_closes_every_waiting_channel() {
+        let (mut a, _) = sessions(config());
+        for _ in 0..2 {
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            a.connect(Instant::ZERO, handle(1), server(4)).unwrap();
+            drain_session_actions(&mut a);
+            let refused = Event::L2capChannelClosed {
+                handle: handle(1),
+                cid: channel(0x40),
+                psm: frame::PSM,
+                direction: ChannelDirection::Outbound,
+                reason: Status::REJECTED_DUE_TO_SECURITY_REASONS,
+            };
+            a.handle_core_event(Instant::ZERO, &refused).unwrap();
+            // DLCI 0 is the multiplexer. The session can be used again.
+            let mut ended = closed(&mut a);
+            ended.sort_unstable();
+            assert_eq!(ended, [0, 6, 8]);
+        }
+    }
+
+    fn drain_session_actions(session: &mut Session) {
+        for _ in 0..64 {
+            if session.poll_action().is_none() {
+                return;
+            }
+        }
+        panic!("actions did not drain");
+    }
+
+    #[test]
+    fn a_silent_peer_closes_every_waiting_channel() {
+        let (mut a, mut b) = sessions(config());
+        b.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(4)).unwrap();
+        open_l2cap(&mut a, &mut b);
+        for _ in 0..64 {
+            let Some(deadline) = a.next_deadline() else {
+                break;
+            };
+            a.handle_timeout(deadline);
+            drain_session_actions(&mut a);
+        }
+        assert!(a.next_deadline().is_none());
+        let mut ended = closed(&mut a);
+        ended.sort_unstable();
+        assert_eq!(ended, [0, 6, 8]);
+    }
+
+    #[test]
+    fn a_new_attempt_survives_the_end_of_a_closed_channel() {
+        let (mut a, _) = sessions(config());
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+            .unwrap();
+        a.disconnect(Instant::ZERO).unwrap();
+        assert_eq!(closed(&mut a), [0, 6]);
+
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+            .unwrap();
+        assert_eq!(closed(&mut a), []);
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x41))
+            .unwrap();
+        assert!(matches!(a.poll_action(), Some(L2capAction::Send { .. })));
+
+        // The peer can still refuse the new attempt.
+        a.disconnect(Instant::ZERO).unwrap();
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x41))
+            .unwrap();
+        closed(&mut a);
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x42))
+            .unwrap();
+        assert_eq!(closed(&mut a), [0, 6]);
+    }
+
+    #[test]
+    fn disconnect_cancels_a_pending_l2cap_channel() {
+        let opened = l2cap_opened(0x40);
+        let (mut a, _) = sessions(config());
+        a.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.handle_core_event(Instant::ZERO, &opened).unwrap();
+        assert!(a.poll_action().is_none(), "the channel of another session");
+
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.disconnect(Instant::ZERO).unwrap();
+        assert_eq!(closed(&mut a), [0, 6]);
+
+        // The peer had already accepted the request.
+        a.handle_core_event(Instant::ZERO, &opened).unwrap();
+        assert!(matches!(
+            a.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == channel(0x40)
+        ));
+        assert!(a.poll_action().is_none());
+        assert!(a.connect(Instant::ZERO, handle(1), server(3)).is_ok());
+    }
+
+    #[test]
+    fn a_new_attempt_survives_a_cancelled_attempt_being_refused() {
+        let (mut a, _) = sessions(config());
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.disconnect(Instant::ZERO).unwrap();
+        assert_eq!(closed(&mut a), [0, 6]);
+
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+            .unwrap();
+        assert_eq!(closed(&mut a), []);
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x41))
+            .unwrap();
+        assert!(matches!(a.poll_action(), Some(L2capAction::Send { .. })));
+    }
+
+    #[test]
+    fn one_channel_is_left_after_several_cancelled_attempts() {
+        let (mut a, _) = sessions(config());
+        for _ in 0..2 {
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            drain_session_actions(&mut a);
+            a.disconnect(Instant::ZERO).unwrap();
+        }
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        // The peer answers all three requests.
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+            .unwrap();
+        assert!(matches!(a.poll_action(), Some(L2capAction::Send { .. })));
+        for cid in [0x41, 0x42] {
+            a.handle_core_event(Instant::ZERO, &l2cap_opened(cid))
+                .unwrap();
+            assert!(matches!(
+                a.poll_action(),
+                Some(L2capAction::Disconnect { cid: closed }) if closed == channel(cid)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_cancel_before_the_request_left_takes_only_the_request_back() {
+        let (mut a, _) = sessions(config());
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+            .unwrap();
+        a.disconnect(Instant::ZERO).unwrap();
+
+        // The first channel still has to be closed.
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.disconnect(Instant::ZERO).unwrap();
+        assert!(matches!(
+            a.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == channel(0x40)
+        ));
+        assert!(a.poll_action().is_none());
+
+        // Nothing was asked for, so this channel belongs to another session.
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x41))
+            .unwrap();
+        assert!(a.poll_action().is_none());
+    }
+
+    #[test]
+    fn multiple_closing_channels_do_not_abort_a_new_attempt() {
+        let (mut a, _) = sessions(config());
+        // Open and disconnect two channels without waiting for their Closed events.
+        for cid in [0x40, 0x41] {
+            a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+            drain_session_actions(&mut a);
+            a.handle_core_event(Instant::ZERO, &l2cap_opened(cid))
+                .unwrap();
+            drain_session_actions(&mut a);
+            a.disconnect(Instant::ZERO).unwrap();
+            drain_session_actions(&mut a);
+            closed(&mut a);
+        }
+        // Start a third attempt while 0x40 and 0x41 are both still closing.
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        // Delayed Closed for 0x40 must not abort attempt 3.
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+            .unwrap();
+        assert_eq!(closed(&mut a), []);
+        // Inbound Closed on RFCOMM PSM must not abort attempt 3 either.
+        let inbound_closed = Event::L2capChannelClosed {
+            handle: handle(1),
+            cid: channel(0x45),
+            psm: frame::PSM,
+            direction: ChannelDirection::Inbound,
+            reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+        };
+        a.handle_core_event(Instant::ZERO, &inbound_closed).unwrap();
+        assert_eq!(closed(&mut a), []);
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x42))
+            .unwrap();
+        assert!(matches!(a.poll_action(), Some(L2capAction::Send { .. })));
+    }
+
+    #[test]
+    fn late_open_adopts_and_drops_unsent_connect() {
+        let (mut a, _) = sessions(config());
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.disconnect(Instant::ZERO).unwrap();
+        closed(&mut a);
+
+        // Attempt 2 queued Connect but has not been polled yet.
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        // Attempt 1 opens before poll_action runs: adopt 0x40, drop unsent Connect.
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+            .unwrap();
+        assert!(matches!(a.poll_action(), Some(L2capAction::Send { .. })));
+        assert!(a.poll_action().is_none());
+
+        // Closing 0x40 leaves abandoned == 0 so Attempt 3's refusal is reported.
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+            .unwrap();
+        closed(&mut a);
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x41))
+            .unwrap();
+        assert_eq!(closed(&mut a), [0, 6]);
+    }
+
+    #[test]
+    fn reset_and_full_actions_keep_abandoned_disconnects() {
+        let (mut a, _) = sessions(config());
+        // Attempt 1 cancelled (abandoned = 1), Attempt 2 opens 0x40.
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.disconnect(Instant::ZERO).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        drain_session_actions(&mut a);
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x40))
+            .unwrap();
+        drain_session_actions(&mut a);
+
+        // Fill actions with 11 inbound rejects, then Attempt 1 opens 0x41 and 0x40 closes
+        // before poll_action runs. Disconnect(0x41) must still survive.
+        for cid in 0x50..0x5b {
+            let req = Event::L2capChannelRequest {
+                handle: handle(1),
+                cid: channel(cid),
+                psm: frame::PSM,
+            };
+            let _ = a.handle_core_event(Instant::ZERO, &req);
+        }
+        a.handle_core_event(Instant::ZERO, &l2cap_opened(0x41))
+            .unwrap();
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+            .unwrap();
+        assert!(matches!(
+            a.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == channel(0x41)
+        ));
+    }
+
+    #[test]
+    fn inbound_mux_teardown_clears_channel_opened() {
+        let (mut a, mut b) = sessions(config());
+        a.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        b.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        open_l2cap(&mut b, &mut a);
+        assert_eq!(settle(&mut b, &mut a).0, [6]);
+        // Peer opened DLC 6 on mux 1; tear down mux 1.
+        a.handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+            .unwrap();
+        closed(&mut a);
+        // On a second inbound mux before any peer DLC opens, responder connect must wait.
+        a.handle_core_event(
+            Instant::ZERO,
+            &Event::L2capChannelOpened {
+                handle: handle(1),
+                cid: channel(0x41),
+                psm: frame::PSM,
+                mtu: 672,
+                direction: ChannelDirection::Inbound,
+            },
+        )
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let n = frame::encode(
+            &mut buf,
+            0,
+            true,
+            frame::control(FrameType::Sabm, true),
+            None,
+            &[],
+        )
+        .unwrap();
+        a.handle_core_event(
+            Instant::ZERO,
+            &Event::L2capData {
+                handle: handle(1),
+                cid: channel(0x41),
+                data: &buf[..n],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            a.connect(Instant::ZERO, handle(1), server(5)),
+            Err(Error::UnexpectedState)
+        );
     }
 }

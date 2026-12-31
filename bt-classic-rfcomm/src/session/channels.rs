@@ -21,11 +21,6 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         self.bind_handle(handle)?;
-        if matches!(self.role, Some(RfcommRole::Initiator))
-            && !matches!(self.mux_state, MuxState::Closed)
-        {
-            return Err(Error::UnexpectedState);
-        }
         self.server_channels |= 1u32 << (server_channel.get() - 1);
         Ok(())
     }
@@ -45,6 +40,11 @@ impl<
     /// If the multiplexer is not open yet, the session opens L2CAP to PSM
     /// `0x0003`, starts the multiplexer, and then opens the DLC. Several DLCs
     /// may be queued before the multiplexer becomes ready.
+    ///
+    /// On a multiplexer that the peer started, this returns
+    /// [`Error::UnexpectedState`] until a first channel has opened. The peer is
+    /// about to open one, and it may be for the same profile. Two devices that
+    /// connect to each other would then use one channel each.
     pub fn connect(
         &mut self,
         now: Instant,
@@ -55,12 +55,13 @@ impl<
         self.bind_handle(handle)?;
         if matches!(self.role, Some(RfcommRole::Acceptor))
             && !matches!(self.mux_state, MuxState::Closed)
+            && !self.channel_opened
         {
             return Err(Error::UnexpectedState);
         }
-        self.role = Some(RfcommRole::Initiator);
         let server_channel = server_channel.get();
-        let dlci = frame::dlci_for(server_channel, true);
+        let initiator = matches!(self.mux_state, MuxState::Closed) || self.command_bit();
+        let dlci = frame::dlci_for(server_channel, initiator);
         if matches!(self.mux_state, MuxState::Closing)
             || self.pending_outbound.contains(&server_channel)
             || self.dlc_index(dlci).is_some()
@@ -76,6 +77,7 @@ impl<
             }
             MuxState::Closed => {
                 self.queue_connect()?;
+                self.role = Some(RfcommRole::Initiator);
                 self.mux_state = MuxState::WaitL2cap;
             }
             _ => {}
@@ -222,7 +224,8 @@ impl<
 
     /// Takes back a [`Self::connect`] that has not started yet.
     fn cancel_connect(&mut self, dlci: u8) -> Result<(), Error> {
-        let waiting = |&server_channel: &u8| frame::dlci_for(server_channel, true) == dlci;
+        let initiator = self.command_bit();
+        let waiting = |&server_channel: &u8| frame::dlci_for(server_channel, initiator) == dlci;
         let position = self.pending_outbound.iter().position(waiting);
         let position = position.ok_or(Error::NotFound)?;
         let _ = self.pending_outbound.remove(position);
@@ -249,7 +252,22 @@ impl<
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
         let Some(cid) = self.cid else {
-            return Err(Error::UnexpectedState);
+            if !matches!(self.mux_state, MuxState::WaitL2cap) {
+                return Err(Error::UnexpectedState);
+            }
+            self.close_all(Status::CONNECTION_TERMINATED_BY_LOCAL_HOST);
+            self.mux_state = MuxState::Closed;
+            self.role = None;
+            // Drop any unsent Connect; a request that already left via
+            // `poll_action` can still open a channel, which `on_l2cap_opened`
+            // closes then.
+            self.actions
+                .retain(|action| !matches!(action, ActionMeta::Connect { .. }));
+            if self.connect_sent {
+                self.connect_sent = false;
+                self.abandoned = self.abandoned.saturating_add(1);
+            }
+            return Ok(());
         };
         match self.mux_state {
             MuxState::Open => {

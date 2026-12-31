@@ -94,6 +94,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
         self.handle = Some(handle);
         self.dlci = Some(dlci);
+        self.requested = None;
         self.session_active = true;
         self.state = HfpState::Connecting;
         if self.role == HfpRole::HandsFree {
@@ -119,9 +120,20 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
 
     pub(super) fn on_rfcomm_closed(&mut self, handle: ConnHandle, dlci: u8, reason: Status) {
         let is_data_dlc = self.dlci == Some(dlci);
-        if !is_data_dlc && dlci != 0 {
+        // The peer refused the DLC, or did not answer: no DLCI is known yet.
+        let refused = self.dlci.is_none()
+            && self
+                .requested
+                .is_some_and(|expected| dlci == 0 || dlci == expected);
+        let mux_closed = dlci == 0
+            && (self.dlci.is_some()
+                || self.session_active
+                || refused
+                || matches!(self.state, HfpState::Disconnecting));
+        if !is_data_dlc && !refused && !mux_closed {
             return;
         }
+        self.requested = None;
         self.dlci = None;
         self.slc_established = false;
         self.hf_pending = HfPending::None;
@@ -140,7 +152,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.emit(HfpEvent::AudioDisconnected { handle });
         }
 
-        if self.session_active {
+        if self.session_active || refused {
             info!(
                 "hfp",
                 "slc closed",
@@ -150,7 +162,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.emit(HfpEvent::Disconnected { handle, reason });
         }
         self.session_active = false;
-        self.state = if self.role == HfpRole::AudioGateway && self.listening {
+        self.state = if self.listening && self.handle.is_some() {
             HfpState::Listening
         } else {
             HfpState::Idle

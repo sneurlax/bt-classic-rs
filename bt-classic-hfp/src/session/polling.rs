@@ -200,6 +200,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 Ok(SdpProbeOutcome::Record { .. } | SdpProbeOutcome::Ignored) => {}
                 Err(error) => {
                     let error = Error::from(error);
+                    if self.state == HfpState::Discovering {
+                        self.end_attempt();
+                    }
                     self.emit(HfpEvent::Error(error));
                     return Err(error);
                 }

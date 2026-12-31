@@ -270,7 +270,8 @@ accepts an optional `name: b"..."` override; `SERVICE_NAME` and
   is served by `HfpAudioGateway::connect` / `HspAudioGateway::connect` (or
   `HfpCore::connect` / `HspCore::connect`), which discovers the peer's
   Hands-Free (`0x111E`) or Headset (`0x1108`) record and opens the DLC on its
-  RFCOMM server channel. `HfpHandsFree::listen` and `HspHeadset::listen` accept
+  RFCOMM server channel. If the peer refuses it, the facade reports
+  `Disconnected` and can connect again. `HfpHandsFree::listen` and `HspHeadset::listen` accept
   an Audio-Gateway-initiated SLC, and the AG's own `listen` still covers the
   headset-initiated direction. Do not page the headset to force the SLC; paging
   leaves it idle on a link it never uses for the profile.

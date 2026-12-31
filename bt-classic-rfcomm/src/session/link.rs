@@ -90,9 +90,30 @@ impl<
             None if matches!(direction, ChannelDirection::Outbound)
                 && matches!(self.mux_state, MuxState::WaitL2cap) =>
             {
+                if self.connect_sent {
+                    self.connect_sent = false;
+                } else if self.abandoned > 0 {
+                    // An earlier cancelled request opened before the new
+                    // `Connect` left `actions`: adopt it and drop the unsent
+                    // `Connect` so `abandoned` stays exact.
+                    self.abandoned -= 1;
+                    self.actions
+                        .retain(|action| !matches!(action, ActionMeta::Connect { .. }));
+                } else {
+                    return Ok(());
+                }
                 self.handle = Some(handle);
                 self.cid = Some(cid);
                 self.role = Some(RfcommRole::Initiator);
+            }
+            // `disconnect` gave up on this channel while it was being opened.
+            _ if self.abandoned > 0
+                && matches!(direction, ChannelDirection::Outbound)
+                && self.handle == Some(handle) =>
+            {
+                self.queue_disconnect(cid)?;
+                self.abandoned -= 1;
+                return Ok(());
             }
             _ => return Ok(()),
         }

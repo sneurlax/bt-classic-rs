@@ -990,6 +990,10 @@ impl<B: ObexBearer> bt_classic_obex::ObexActionSource for MapNotificationBearerS
         MapNotificationBearerServer::poll_action(self)
     }
 
+    fn poll_rfcomm_listen(&mut self) -> Option<(ConnHandle, ServerChannel)> {
+        self.bearer.poll_rfcomm_listen()
+    }
+
     fn obex_send_complete(&mut self, result: Result<(), bt_classic_rfcomm::Error>) {
         MapNotificationBearerServer::send_complete(self, result);
     }

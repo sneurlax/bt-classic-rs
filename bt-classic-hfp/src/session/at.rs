@@ -89,12 +89,18 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     }
 
     pub(super) fn on_slc_opened(&mut self, handle: ConnHandle, dlci: u8) {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        if self.handle.is_some_and(|current| current != handle)
+            || (self.handle.is_none() && self.target.is_some() && !self.listening)
+        {
             return;
         }
+        self.discovery.abort(handle);
         self.handle = Some(handle);
         self.dlci = Some(dlci);
         self.requested = None;
+        self.target = None;
+        self.target_link = None;
+        self.deferred_channel = None;
         self.session_active = true;
         self.state = HfpState::Connecting;
         if self.role == HfpRole::HandsFree {
@@ -133,6 +139,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if !is_data_dlc && !refused && !mux_closed {
             return;
         }
+        // The session may have moved on to another link.
+        if self.handle.is_some_and(|current| current != handle)
+            || (self.handle.is_none() && self.target.is_some())
+        {
+            return;
+        }
         self.requested = None;
         self.dlci = None;
         self.slc_established = false;
@@ -162,7 +174,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.emit(HfpEvent::Disconnected { handle, reason });
         }
         self.session_active = false;
-        self.state = if self.listening && self.handle.is_some() {
+        self.state = if self.target.is_some() {
+            HfpState::WaitingForLink
+        } else if self.listening && self.handle.is_some() {
             HfpState::Listening
         } else {
             HfpState::Idle

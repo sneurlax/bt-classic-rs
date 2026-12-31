@@ -182,6 +182,15 @@ impl ObexActionSource for ObexFacade {
         }
     }
 
+    fn poll_rfcomm_listen(&mut self) -> Option<(bt_core::ConnHandle, ServerChannel)> {
+        match self {
+            #[cfg(feature = "pbap-server")]
+            Self::Pbap(pbap) => ObexActionSource::poll_rfcomm_listen(pbap),
+            #[cfg(feature = "map-server")]
+            Self::Map(map) => ObexActionSource::poll_rfcomm_listen(map),
+        }
+    }
+
     fn obex_send_complete(&mut self, result: Result<(), bt_classic_rfcomm::Error>) {
         match self {
             #[cfg(feature = "pbap-server")]
@@ -752,11 +761,13 @@ impl<
         #[cfg(any(feature = "pbap-server", feature = "map-server"))]
         if let Some(obex) = self.obex.as_mut() {
             Listening::listen(obex, now)?;
+            drain_obex_rfcomm_listens(obex, &mut self.mux, now)?;
         }
 
         #[cfg(feature = "map-server")]
         if let Some(mns) = self.map_notification.as_mut() {
             Listening::listen(mns, now)?;
+            drain_obex_rfcomm_listens(mns, &mut self.mux, now)?;
         }
 
         Ok(())
@@ -787,7 +798,9 @@ impl<
                 spp.handle_tx_ready();
             }
         }
-        if matches!(routed.event, Event::Disconnected { .. }) {
+        // The session drops its handle when its own link goes down. Another
+        // link's teardown must not touch the open DLCs or the active call.
+        if matches!(routed.event, Event::Disconnected { .. }) && self.mux.handle().is_none() {
             // The session usually closes every DLC and emits `Closed` events
             // before this point; clear the routing table anyway so a session
             // that reset without events cannot leave a stale DLCI owner.
@@ -862,6 +875,12 @@ impl<
             && let Some(obex) = self.obex.as_mut()
         {
             note_error(&mut error, obex.handle_core_event(now, &routed.event));
+            if routed.event.link().is_some() {
+                note_error(
+                    &mut error,
+                    drain_obex_rfcomm_listens(obex, &mut self.mux, now),
+                );
+            }
         }
 
         #[cfg(feature = "map-server")]
@@ -869,6 +888,12 @@ impl<
             && let Some(mns) = self.map_notification.as_mut()
         {
             note_error(&mut error, mns.handle_core_event(now, &routed.event));
+            if routed.event.link().is_some() {
+                note_error(
+                    &mut error,
+                    drain_obex_rfcomm_listens(mns, &mut self.mux, now),
+                );
+            }
         }
 
         error.map_or(Ok(()), Err)
@@ -907,6 +932,7 @@ impl<
 
         #[cfg(feature = "spp")]
         if let Some(spp) = self.spp.as_mut() {
+            spp.flush(&mut self.mux);
             while let Some(action) = spp.poll_action() {
                 action.apply_for(SPP_OWNER, core, now, &mut self.pending)?;
             }
@@ -1578,8 +1604,31 @@ fn is_sco_event(event: &Event<'_>) -> bool {
     )
 }
 
+#[cfg(any(feature = "pbap-server", feature = "map-server"))]
+fn drain_obex_rfcomm_listens<
+    F: ObexActionSource,
+    const D: usize,
+    const T: usize,
+    const R: usize,
+    const E: usize,
+>(
+    facade: &mut F,
+    rfcomm: &mut bt_classic_rfcomm::RfcommSession<D, T, R, E>,
+    now: Instant,
+) -> Result<(), Error> {
+    while let Some((handle, server_channel)) = facade.poll_rfcomm_listen() {
+        bt_classic_obex::RfcommObexAction::Listen {
+            handle,
+            server_channel,
+        }
+        .apply(rfcomm, now)
+        .map_err(Error::Rfcomm)?;
+    }
+    Ok(())
+}
+
 fn is_rfcomm_event(event: &Event<'_>) -> bool {
-    matches!(event, Event::Connected { .. } | Event::Disconnected { .. }) || event.l2cap().is_some()
+    event.link().is_some() || event.l2cap().is_some()
 }
 
 /// Records a facade failure, logging it and keeping the first one for the

@@ -72,6 +72,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         &mut self,
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Option<ActionKind> {
+        self.find_target(rfcomm);
         self.flush_at(rfcomm);
         self.own_action_kind()
             .or_else(|| rfcomm.has_action().then_some(ActionKind::Rfcomm))
@@ -115,7 +116,14 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.now = now;
         if let Some(link) = event.link() {
             return match link {
-                LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr, rfcomm),
+                LinkEvent::Connected { handle, addr } => {
+                    let link = Link {
+                        handle,
+                        addr,
+                        security: SecurityState::NONE,
+                    };
+                    self.on_link(link, rfcomm)
+                }
                 LinkEvent::Disconnected { handle, reason } => self.on_disconnected(handle, reason),
                 LinkEvent::SecurityState { handle, state } => {
                     self.on_security(handle, state, rfcomm)
@@ -124,6 +132,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                     handle,
                     requirements,
                 } => {
+                    if self.handle != Some(handle) {
+                        return Ok(());
+                    }
                     self.awaiting_security = true;
                     self.emit(HspEvent::SecurityRequired {
                         handle,
@@ -168,12 +179,15 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.is_sdp_input(event) {
             match self.discovery.handle_event(event) {
                 Ok(SdpProbeOutcome::Complete { info, .. }) => {
-                    self.peer_volume_control = Some(info.volume_control);
                     if let Some(handle) = self.handle
                         && self.dlci.is_none()
+                        && self.state == HspState::Discovering
                     {
+                        self.peer_volume_control = Some(info.volume_control);
                         let channel = info.server_channel.unwrap_or(self.config.server_channel);
-                        self.begin_rfcomm(handle, channel, rfcomm)?;
+                        if let Err(error) = self.begin_rfcomm(handle, channel, rfcomm) {
+                            self.emit(HspEvent::Error(error));
+                        }
                     }
                 }
                 Ok(SdpProbeOutcome::Record { .. } | SdpProbeOutcome::Ignored) => {}

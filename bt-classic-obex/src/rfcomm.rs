@@ -644,6 +644,29 @@ impl<
         None
     }
 
+    /// Removes and returns the next queued RFCOMM `Listen` action, leaving all
+    /// other queued actions in order.
+    pub fn poll_rfcomm_listen(&mut self) -> Option<(ConnHandle, ServerChannel)> {
+        let mut found = None;
+        let count = self.actions.len();
+        for _ in 0..count {
+            let Some(action) = self.actions.pop_front() else {
+                break;
+            };
+            if found.is_none()
+                && let QueuedAction::Listen {
+                    handle,
+                    server_channel,
+                } = action
+            {
+                found = Some((handle, server_channel));
+            } else {
+                let _ = self.actions.push_back(action);
+            }
+        }
+        found
+    }
+
     /// Queues a rejection for an inbound DLC owned by another profile.
     ///
     /// Composed servers use this when a DLC arrives on the PBAP/RFCOMM server

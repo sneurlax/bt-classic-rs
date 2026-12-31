@@ -548,16 +548,17 @@ macro_rules! impl_hsp_facade {
             }
 
             fn handle_core_event(&mut self, now: Instant, event: &Event<'_>) -> Result<(), Error> {
-                if event.l2cap().is_some() || matches!(event, Event::Disconnected { .. }) {
-                    let result = self.rfcomm.handle_core_event(now, event);
-                    self.engine.drain_rfcomm(now, &mut self.rfcomm);
-                    if let Err(error) = result {
-                        self.engine.emit_rfcomm_error(error);
-                        return Err(Error::Rfcomm(error));
-                    }
+                // The session follows one ACL link at a time and tracks all
+                // active links, so it needs the link events as well.
+                let result = self.rfcomm.handle_core_event(now, event);
+                self.engine.drain_rfcomm(now, &mut self.rfcomm);
+                if let Err(error) = result {
+                    self.engine.emit_rfcomm_error(error);
+                    return Err(Error::Rfcomm(error));
                 }
                 self.engine
                     .handle_core_event(now, event, &mut self.rfcomm)?;
+                self.engine.find_target(&mut self.rfcomm);
                 self.engine.flush_at(&mut self.rfcomm);
                 Ok(())
             }
@@ -565,6 +566,7 @@ macro_rules! impl_hsp_facade {
             fn handle_timeout(&mut self, now: Instant) {
                 self.rfcomm.handle_timeout(now);
                 self.engine.drain_rfcomm(now, &mut self.rfcomm);
+                self.engine.find_target(&mut self.rfcomm);
                 self.engine.flush_at(&mut self.rfcomm);
                 self.engine.handle_timeout(now);
             }

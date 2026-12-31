@@ -48,22 +48,14 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         ) {
             return Err(Error::UnexpectedState);
         }
-        self.addr = Some(addr);
-        self.connect_requested = true;
-        match self.handle {
-            Some(handle) => {
-                if !self.security_satisfied() {
-                    self.require_security();
-                    return Ok(());
-                }
-                self.connect_requested = false;
-                self.begin_discovery(handle)
-            }
-            None => {
-                self.state = HspState::WaitingForLink;
-                Ok(())
-            }
-        }
+        self.target = Some(addr);
+        self.target_link = None;
+        self.deferred_channel = None;
+        // Let `find_target` validate and move the shared RFCOMM session before
+        // starting discovery, so a busy or closing multiplexer on another link
+        // is handled consistently.
+        self.state = HspState::WaitingForLink;
+        Ok(())
     }
 
     pub(crate) fn ring(&mut self, now: Instant) -> Result<(), Error> {
@@ -138,7 +130,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.now = now;
-        self.connect_requested = false;
+        self.target = None;
+        self.target_link = None;
+        self.deferred_channel = None;
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }
@@ -157,10 +151,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                     reason: Status::CONNECTION_TERMINATED_BY_LOCAL_HOST,
                 });
             }
-        } else if self.listening && self.handle.is_some() {
-            self.state = HspState::Listening;
         } else {
-            self.state = HspState::Idle;
+            self.state = self.resting_state();
         }
         match result {
             Ok(()) => Ok(()),

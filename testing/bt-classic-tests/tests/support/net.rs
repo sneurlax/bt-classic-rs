@@ -61,8 +61,9 @@ impl<F: Profile + ActionSource> Node<F> {
     }
 
     fn link_up(&mut self, now: Instant, handle: ConnHandle, addr: BdAddr) {
-        establish_link(&mut self.host, &self.controller, now, handle, addr);
         // `establish_link` consumes the events of the host.
+        self.service(now);
+        establish_link(&mut self.host, &self.controller, now, handle, addr);
         let connected = Event::Connected {
             handle,
             addr,
@@ -99,6 +100,8 @@ pub struct Net<F, P> {
     pub peers: [Node<P>; 2],
     /// How many L2CAP channels the local device asked each peer for.
     pub asked: [usize; 2],
+    /// The peers that do not answer for now.
+    pub silent: [bool; 2],
 }
 
 impl<F: Profile + ActionSource, P: Profile + ActionSource> Net<F, P> {
@@ -108,6 +111,7 @@ impl<F: Profile + ActionSource, P: Profile + ActionSource> Net<F, P> {
             local,
             peers,
             asked: [0; 2],
+            silent: [false; 2],
         }
     }
 
@@ -149,7 +153,10 @@ impl<F: Profile + ActionSource, P: Profile + ActionSource> Net<F, P> {
             let host = &mut self.peers[peer].host;
             host.handle_acl_data(now, link, pb, &data).unwrap();
         }
-        for peer in &mut self.peers {
+        for (peer, silent) in self.peers.iter_mut().zip(self.silent) {
+            if silent {
+                continue;
+            }
             peer.service(now);
             while let Some(tx) = peer.host.poll_acl(&mut buffer) {
                 let (link, pb, data) = (tx.handle, tx.pb, tx.data.to_vec());

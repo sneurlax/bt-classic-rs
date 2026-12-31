@@ -263,7 +263,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     }
 
     pub(super) fn on_sco_failed(&mut self, addr: BdAddr, status: Status) {
-        if self.addr.is_some() && self.addr != Some(addr) {
+        if self.addr.or(self.target).is_some_and(|peer| peer != addr) {
             return;
         }
         if self.try_basic_setup_after_enhanced(status) {
@@ -324,7 +324,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.state = if self.slc_established {
                 HfpState::Connected
             } else {
-                HfpState::Idle
+                self.resting_state()
             };
         }
         if let Some(acl) = self.handle {

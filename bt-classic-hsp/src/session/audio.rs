@@ -96,7 +96,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     }
 
     pub(super) fn on_sco_failed(&mut self, addr: BdAddr, status: Status) {
-        if self.addr.is_some() && self.addr != Some(addr) {
+        if self.addr.or(self.target).is_some_and(|peer| peer != addr) {
             return;
         }
         self.sco_pending = false;
@@ -112,7 +112,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.next_audio = None;
         self.sco_pending = false;
         if self.state == HspState::Audio {
-            self.state = HspState::Connected;
+            self.state = if self.dlci.is_some() {
+                HspState::Connected
+            } else {
+                self.resting_state()
+            };
         }
         if let Some(acl) = self.handle {
             info!("hsp", "audio down", u16("handle", acl.raw()));

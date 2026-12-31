@@ -103,6 +103,11 @@ pub trait ObexBearer {
     /// Returns the next action to apply.
     fn poll_action<'a>(&'a mut self, core: &'a mut Self::Core) -> Option<ObexAction<'a>>;
 
+    /// Removes and returns the next queued RFCOMM `Listen` action, if any.
+    fn poll_rfcomm_listen(&mut self) -> Option<(ConnHandle, ServerChannel)> {
+        None
+    }
+
     /// Commits or retries the RFCOMM send most recently returned by
     /// [`Self::poll_action`].
     fn send_complete(
@@ -345,6 +350,10 @@ impl<
         ObexRfcommTransport::poll_action(self, core)
     }
 
+    fn poll_rfcomm_listen(&mut self) -> Option<(ConnHandle, ServerChannel)> {
+        ObexRfcommTransport::poll_rfcomm_listen(self)
+    }
+
     fn send_complete(
         &mut self,
         core: &mut Self::Core,
@@ -584,6 +593,10 @@ impl<
             return ObexL2capTransport::poll_action(&mut self.l2cap, core).map(ObexAction::L2cap);
         }
         ObexRfcommTransport::poll_action(&mut self.rfcomm, core)
+    }
+
+    fn poll_rfcomm_listen(&mut self) -> Option<(ConnHandle, ServerChannel)> {
+        ObexRfcommTransport::poll_rfcomm_listen(&mut self.rfcomm)
     }
 
     fn send_complete(

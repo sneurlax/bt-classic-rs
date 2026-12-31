@@ -548,7 +548,7 @@ macro_rules! impl_hsp_facade {
             }
 
             fn handle_core_event(&mut self, now: Instant, event: &Event<'_>) -> Result<(), Error> {
-                if event.l2cap().is_some() {
+                if event.l2cap().is_some() || matches!(event, Event::Disconnected { .. }) {
                     let result = self.rfcomm.handle_core_event(now, event);
                     self.engine.drain_rfcomm(now, &mut self.rfcomm);
                     if let Err(error) = result {
@@ -581,7 +581,9 @@ macro_rules! impl_hsp_facade {
             }
 
             fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
-                self.engine.disconnect(now, &mut self.rfcomm)
+                let result = self.engine.disconnect(now, &mut self.rfcomm);
+                self.engine.drain_rfcomm(now, &mut self.rfcomm);
+                result
             }
 
             fn register_psms(

@@ -154,6 +154,10 @@ impl<
                 data: &self.credit_frame[..len],
             });
         }
+        if let Some(entry) = self.closing.iter_mut().flatten().find(|e| !e.sent) {
+            entry.sent = true;
+            return Some(L2capAction::Disconnect { cid: entry.cid });
+        }
         let action = self.actions.pop_front()?;
         if matches!(action, ActionMeta::Send { .. }) {
             self.pending_sends = self.pending_sends.saturating_sub(1);
@@ -169,25 +173,29 @@ impl<
                 handle,
                 psm,
                 params,
-            } => L2capAction::Connect {
-                handle,
-                psm,
-                params,
-            },
+            } => {
+                self.connect_sent = true;
+                L2capAction::Connect {
+                    handle,
+                    psm,
+                    params,
+                }
+            }
             ActionMeta::Accept { cid, params } => L2capAction::Accept { cid, params },
             ActionMeta::Reject { cid, result } => L2capAction::Reject { cid, result },
             ActionMeta::Send { cid, offset, len } => L2capAction::Send {
                 cid,
                 data: &self.action_data[offset..offset + len],
             },
-            ActionMeta::Disconnect { cid } => L2capAction::Disconnect { cid },
         })
     }
 
     /// Returns whether an action is queued.
     #[must_use]
     pub fn has_action(&self) -> bool {
-        !self.actions.is_empty() || (self.cid.is_some() && self.credit_grant_due().is_some())
+        self.closing.iter().flatten().any(|e| !e.sent)
+            || !self.actions.is_empty()
+            || (self.cid.is_some() && self.credit_grant_due().is_some())
     }
 
     /// Returns the next application event.
@@ -293,16 +301,28 @@ impl<
                 if self.cid != Some(cid) {
                     // A new attempt may be waiting for its channel already. The
                     // end of an earlier channel says nothing about it.
-                    if self.closing == Some(cid) {
-                        self.closing = None;
+                    if let Some(index) = self
+                        .closing
+                        .iter()
+                        .position(|slot| slot.is_some_and(|e| e.cid == cid))
+                    {
+                        for i in index..MAX_CLOSING - 1 {
+                            self.closing[i] = self.closing[i + 1];
+                        }
+                        self.closing[MAX_CLOSING - 1] = None;
                         return Ok(());
                     }
                     // The session learns its channel identifier when the channel
-                    // opens, so it knows a refused request by the PSM.
-                    let refused = matches!(self.mux_state, MuxState::WaitL2cap)
-                        && psm == frame::PSM
-                        && matches!(direction, ChannelDirection::Outbound);
-                    if !refused {
+                    // opens, so it knows a refused request by the PSM. Requests
+                    // are answered in order.
+                    if psm != frame::PSM || !matches!(direction, ChannelDirection::Outbound) {
+                        return Ok(());
+                    }
+                    if self.abandoned > 0 {
+                        self.abandoned -= 1;
+                        return Ok(());
+                    }
+                    if !matches!(self.mux_state, MuxState::WaitL2cap) || !self.connect_sent {
                         return Ok(());
                     }
                 }

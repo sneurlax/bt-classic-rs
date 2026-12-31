@@ -136,8 +136,26 @@ impl<
     }
 
     pub(super) fn queue_disconnect(&mut self, cid: ChannelId) -> Result<(), Error> {
-        self.closing = Some(cid);
-        self.queue_action(ActionMeta::Disconnect { cid })
+        if let Some(entry) = self.closing.iter_mut().flatten().find(|e| e.cid == cid) {
+            entry.sent = false;
+            return Ok(());
+        }
+        if let Some(slot) = self.closing.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(ClosingChannel { cid, sent: false });
+            return Ok(());
+        }
+        // Evict the oldest channel whose disconnect was already sent, or the
+        // oldest entry if all slots are still unsent.
+        let evict = self
+            .closing
+            .iter()
+            .position(|slot| slot.is_some_and(|e| e.sent))
+            .unwrap_or(0);
+        for index in evict..MAX_CLOSING - 1 {
+            self.closing[index] = self.closing[index + 1];
+        }
+        self.closing[MAX_CLOSING - 1] = Some(ClosingChannel { cid, sent: false });
+        Ok(())
     }
 
     pub(super) fn queue_action(&mut self, action: ActionMeta) -> Result<(), Error> {

@@ -119,10 +119,12 @@ impl<
         self.actions.clear();
         self.action_data_len = 0;
         self.pending_sends = 0;
+        self.connect_sent = false;
         self.rx_backlog.clear();
         self.tx_cursor = 0;
         if clear_handle {
-            self.closing = None;
+            self.abandoned = 0;
+            self.closing = [None; MAX_CLOSING];
             self.handle = None;
         }
     }

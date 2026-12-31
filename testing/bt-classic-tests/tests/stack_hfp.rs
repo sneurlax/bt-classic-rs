@@ -1710,3 +1710,57 @@ fn a_call_ends_while_the_controller_takes_no_audio() {
         "{commands:?}"
     );
 }
+
+#[test]
+fn standalone_hfp_disconnect_drains_and_forwards_link_drop() {
+    let handle = ConnHandle::new(1).unwrap();
+    let now = Instant::from_micros(0);
+    let mut cfg = HfpConfig::hands_free();
+    cfg.security = None;
+    let mut hf: DefaultHfpHandsFree<'static> =
+        HfpHandsFree::new(cfg, shared_pcm::pcm_i16()).unwrap();
+    hf.handle_core_event(
+        now,
+        &Event::Connected {
+            handle,
+            addr: PEER_B,
+            role: Role::Central,
+            encryption: Default::default(),
+        },
+    )
+    .unwrap();
+    // Simulate SDP completion leading to WaitL2cap on RFCOMM channel 3.
+    hf.connect(now, PEER_B).unwrap();
+    while hf.poll_action().is_some() {}
+    // Cancel before L2CAP opens -> disconnect drains rfcomm events cleanly.
+    hf.disconnect(now).unwrap();
+    assert_eq!(hf.state(), bt_classic_hfp::HfpState::Idle);
+    // Start a fresh connect; an unrelated SDP L2capChannelOpened must not
+    // deliver stale Closed(0) and clobber Discovering back to Idle.
+    hf.connect(now, PEER_B).unwrap();
+    assert_eq!(hf.state(), bt_classic_hfp::HfpState::Discovering);
+    hf.handle_core_event(
+        now,
+        &Event::L2capChannelOpened {
+            handle,
+            cid: bt_classic_core::ChannelId::new(0x40).unwrap(),
+            psm: 0x0001,
+            mtu: 672,
+            direction: bt_classic_core::ChannelDirection::Outbound,
+        },
+    )
+    .unwrap();
+    assert_eq!(hf.state(), bt_classic_hfp::HfpState::Discovering);
+
+    // Event::Disconnected is forwarded to internal rfcomm, resetting link state.
+    hf.handle_core_event(
+        now,
+        &Event::Disconnected {
+            handle,
+            addr: PEER_B,
+            reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+        },
+    )
+    .unwrap();
+    assert_eq!(hf.state(), bt_classic_hfp::HfpState::Idle);
+}

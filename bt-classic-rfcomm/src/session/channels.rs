@@ -252,7 +252,22 @@ impl<
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
         let Some(cid) = self.cid else {
-            return Err(Error::UnexpectedState);
+            if !matches!(self.mux_state, MuxState::WaitL2cap) {
+                return Err(Error::UnexpectedState);
+            }
+            self.close_all(Status::CONNECTION_TERMINATED_BY_LOCAL_HOST);
+            self.mux_state = MuxState::Closed;
+            self.role = None;
+            // Drop any unsent Connect; a request that already left via
+            // `poll_action` can still open a channel, which `on_l2cap_opened`
+            // closes then.
+            self.actions
+                .retain(|action| !matches!(action, ActionMeta::Connect { .. }));
+            if self.connect_sent {
+                self.connect_sent = false;
+                self.abandoned = self.abandoned.saturating_add(1);
+            }
+            return Ok(());
         };
         match self.mux_state {
             MuxState::Open => {

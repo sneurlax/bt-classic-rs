@@ -197,6 +197,17 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
 
     pub(super) fn advance_audio(&mut self, samples: usize) {
         let micros = (samples as u64).saturating_mul(1_000_000) / PCM_SAMPLE_RATE;
-        self.next_audio = Some(self.now.wrapping_add(Duration::from_micros(micros.max(1))));
+        let interval = Duration::from_micros(micros.max(1));
+        // The link plays audio at a fixed rate, so a late service pass must not
+        // move the schedule. It starts again when the pass comes more than three
+        // packets late, as in the A2DP source.
+        let next = self.next_audio.unwrap_or(self.now).wrapping_add(interval);
+        let late = Instant::reached(self.now, next)
+            && self.now.elapsed_since(next).as_micros() > 2 * interval.as_micros();
+        self.next_audio = Some(if late {
+            self.now.wrapping_add(interval)
+        } else {
+            next
+        });
     }
 }

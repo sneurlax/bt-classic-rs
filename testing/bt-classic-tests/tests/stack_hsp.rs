@@ -825,6 +825,43 @@ fn transmit_underrun_is_reported_once() {
 }
 
 #[test]
+fn a_late_service_pass_does_not_move_the_audio_schedule() {
+    let handle = ConnHandle::new(1).unwrap();
+    let mut headset: DefaultHspHeadset<'static> =
+        HspHeadset::new(HspConfig::headset(), shared_pcm::pcm_u8()).unwrap();
+    for event in [
+        Event::Connected {
+            handle,
+            addr: PEER_B,
+            role: Role::Central,
+            encryption: Default::default(),
+        },
+        Event::ScoConnected {
+            handle: ConnHandle::new(2).unwrap(),
+            acl_handle: handle,
+            addr: PEER_B,
+            link_type: ScoLinkType::Sco,
+        },
+    ] {
+        headset.handle_core_event(Instant::ZERO, &event).unwrap();
+    }
+    headset.write_pcm(&[0; 600]).unwrap();
+
+    // Returns the number of packets sent and the time of the next one.
+    let mut pass_at = |micros| {
+        headset.handle_timeout(Instant::from_micros(micros));
+        let sent = (0..10).filter(|_| headset.poll_action().is_some()).count();
+        (sent, headset.next_deadline().unwrap().as_micros())
+    };
+    let (sent, interval) = pass_at(0);
+    assert_eq!(sent, 1);
+    assert_eq!(pass_at(interval + 1_000), (1, 2 * interval));
+    assert_eq!(pass_at(5 * interval), (4, 6 * interval));
+    // The schedule starts again when the pass comes even later.
+    assert_eq!(pass_at(9 * interval + 1), (1, 10 * interval + 1));
+}
+
+#[test]
 fn pcm_overrun_is_reported() {
     let mut config = HspConfig::headset();
     config.security = None;

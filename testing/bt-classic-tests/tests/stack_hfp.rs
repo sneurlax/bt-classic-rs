@@ -1528,6 +1528,45 @@ fn a_controller_that_takes_no_audio_does_not_end_the_call() {
 }
 
 #[test]
+fn a_late_service_pass_does_not_move_the_audio_schedule() {
+    let handle = ConnHandle::new(1).unwrap();
+    let mut hands_free: DefaultHfpHandsFree<'static> =
+        HfpHandsFree::new(HfpConfig::hands_free(), shared_pcm::pcm_i16()).unwrap();
+    for event in [
+        Event::Connected {
+            handle,
+            addr: PEER_B,
+            role: Role::Central,
+            encryption: Default::default(),
+        },
+        Event::ScoConnected {
+            handle: ConnHandle::new(2).unwrap(),
+            acl_handle: handle,
+            addr: PEER_B,
+            link_type: ScoLinkType::Sco,
+        },
+    ] {
+        hands_free.handle_core_event(Instant::ZERO, &event).unwrap();
+    }
+    hands_free.write_pcm(&[0; 600]).unwrap();
+
+    // Returns the number of packets sent and the time of the next one.
+    let mut pass_at = |micros| {
+        hands_free.handle_timeout(Instant::from_micros(micros));
+        let sent = (0..10)
+            .filter(|_| hands_free.poll_action().is_some())
+            .count();
+        (sent, hands_free.next_deadline().unwrap().as_micros())
+    };
+    let (sent, interval) = pass_at(0);
+    assert_eq!(sent, 1);
+    assert_eq!(pass_at(interval + 1_000), (1, 2 * interval));
+    assert_eq!(pass_at(5 * interval), (4, 6 * interval));
+    // The schedule starts again when the pass comes even later.
+    assert_eq!(pass_at(9 * interval + 1), (1, 10 * interval + 1));
+}
+
+#[test]
 fn pcm_overrun_is_reported() {
     let mut config = HfpConfig::hands_free();
     config.security = None;

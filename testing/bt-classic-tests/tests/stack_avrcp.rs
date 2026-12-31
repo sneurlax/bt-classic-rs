@@ -984,6 +984,48 @@ fn disconnect_closes_both_roles() {
     );
 }
 
+/// The peer serves neither SDP nor AVCTP. The controller tries the well-known PSM
+/// when the search is refused, and reports that this one was refused as well.
+#[test]
+fn a_controller_reports_a_peer_that_refuses_its_channels() {
+    let mut pair = Pair::with_configs(1024, HostConfig::default(), HostConfig::default());
+    let now = pair.now;
+    let mut controller: AvrcpController = AvrcpController::new(AvrcpConfig::default()).unwrap();
+    controller
+        .handle_core_event(
+            now,
+            &Event::Connected {
+                handle: pair.handle,
+                addr: PEER_B,
+                role: Role::Central,
+                encryption: Default::default(),
+            },
+        )
+        .unwrap();
+    controller.connect(now, PEER_B).unwrap();
+
+    let mut pending = PendingL2cap::default();
+    let mut events = Vec::new();
+    for _ in 0..32 {
+        pending.retry(&mut pair.a, now).unwrap();
+        while let Some(action) = controller.poll_action() {
+            shared_avrcp::apply_action(&mut pair.a, now, action, &mut pending).unwrap();
+        }
+        pair.pump();
+        while let Some(event) = pair.a.poll_event() {
+            controller.handle_core_event(now, &event).unwrap();
+        }
+        while let Some(event) = controller.poll_event() {
+            events.push(seen(event));
+        }
+    }
+    assert!(
+        matches!(events[..], [Seen::Error(_), Seen::Disconnected]),
+        "{events:?}"
+    );
+    assert_eq!(controller.state(), AvrcpState::Idle);
+}
+
 #[test]
 fn default_cover_art_handle_is_reported() {
     let mut harness = Harness::new();

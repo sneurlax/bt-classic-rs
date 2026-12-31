@@ -101,7 +101,7 @@ impl<
             u16("cid", cid.raw()),
             text("requested locally")
         );
-        self.browsing.close();
+        self.browsing.release();
         self.push_action(ControlAction::Disconnect { cid })?;
         if let Some(handle) = self.handle {
             self.emit(QueuedEvent::BrowsingDisconnected { handle });
@@ -117,12 +117,10 @@ impl<
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
         }
-        if let Some(cid) = self.browsing.cid {
-            self.browsing.close();
+        if let Some(cid) = self.browsing.release() {
             let _ = self.push_action(ControlAction::Disconnect { cid });
         }
-        if let Some(cid) = self.control.cid {
-            self.control.close();
+        if let Some(cid) = self.control.release() {
             let _ = self.push_action(ControlAction::Disconnect { cid });
         }
         self.clear_transactions();

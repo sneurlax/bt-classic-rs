@@ -30,6 +30,7 @@ impl<
         handle: ConnHandle,
         reason: Status,
     ) -> Result<(), Error> {
+        self.discovery.link_down(handle);
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
@@ -43,7 +44,6 @@ impl<
                 text("link disconnected")
             );
         }
-        self.discovery.reset();
         self.control.close();
         self.browsing.close();
         self.actions.clear();

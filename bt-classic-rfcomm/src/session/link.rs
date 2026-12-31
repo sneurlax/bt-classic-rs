@@ -9,15 +9,51 @@ impl<
     const MAX_EVENTS: usize,
 > RfcommSession<MAX_DLCS, TX_CAPACITY, RX_BACKLOG, MAX_EVENTS>
 {
-    pub(super) fn bind_handle(&mut self, handle: ConnHandle) -> Result<(), Error> {
-        match self.handle {
-            Some(current) if current != handle => Err(Error::UnexpectedState),
-            Some(_) => Ok(()),
-            None => {
-                self.handle = Some(handle);
-                Ok(())
-            }
+    /// Binds the session to the ACL link that the next connection uses.
+    ///
+    /// The session follows one link at a time, and leaves it for another one
+    /// only while it is idle. `own` is the server channel that the calling
+    /// profile listens on, if any. It ends with the move, and the profile can
+    /// listen again on the new link.
+    ///
+    /// A multiplexer whose last channel has closed is ended first. Returns
+    /// [`Error::WouldBlock`] until that is done, so the caller can try again.
+    /// Returns [`Error::UnexpectedState`] while the session is in use, or
+    /// another profile listens on the current link.
+    pub fn move_to(&mut self, handle: ConnHandle, own: Option<ServerChannel>) -> Result<(), Error> {
+        if self.handle == Some(handle) {
+            return Ok(());
         }
+        let own = own.map_or(0, |channel| 1u32 << (channel.get() - 1));
+        let unused = self.server_channels & !own == 0
+            && self.dlcs.is_empty()
+            && self.pending_outbound.is_empty();
+        if !unused {
+            return Err(Error::UnexpectedState);
+        }
+        if matches!(self.mux_state, MuxState::Closing) {
+            return Err(Error::WouldBlock);
+        }
+        if matches!(self.mux_state, MuxState::Open) {
+            self.disconnect(self.now)?;
+            return Err(Error::WouldBlock);
+        }
+        if self.cid.is_some() || !matches!(self.mux_state, MuxState::Closed) {
+            return Err(Error::UnexpectedState);
+        }
+        self.handle = Some(handle);
+        self.server_channels = 0;
+        Ok(())
+    }
+
+    /// Returns whether the answer to a request on `handle` belongs to one that
+    /// `disconnect` gave up on. Requests on a link are answered in order.
+    pub(super) fn take_abandoned(&mut self, handle: ConnHandle) -> bool {
+        let Some(index) = self.abandoned.iter().position(|link| *link == handle) else {
+            return false;
+        };
+        let _ = self.abandoned.remove(index);
+        true
     }
 
     pub(super) fn on_l2cap_request(
@@ -31,9 +67,6 @@ impl<
         }
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
-        }
-        if self.handle.is_none() {
-            self.handle = Some(handle);
         }
         if self.server_channels == 0 {
             warn!(
@@ -53,6 +86,7 @@ impl<
             self.queue_reject(cid, ConnectionResult::NoResourcesAvailable)?;
             return Ok(());
         }
+        self.handle = Some(handle);
         self.cid = Some(cid);
         self.role = Some(RfcommRole::Acceptor);
         self.mux_state = MuxState::WaitSabm;
@@ -73,12 +107,11 @@ impl<
         if psm != frame::PSM {
             return Ok(());
         }
-        if self.handle.is_some() && self.handle != Some(handle) {
-            return Ok(());
-        }
+        let ours = self.handle.is_none() || self.handle == Some(handle);
         match self.cid {
-            Some(current) if current == cid => {}
-            None if matches!(direction, ChannelDirection::Inbound)
+            Some(current) if current == cid && ours => {}
+            None if ours
+                && matches!(direction, ChannelDirection::Inbound)
                 && self.server_channels != 0
                 && matches!(self.mux_state, MuxState::Closed) =>
             {
@@ -87,16 +120,16 @@ impl<
                 self.role = Some(RfcommRole::Acceptor);
                 self.mux_state = MuxState::WaitSabm;
             }
-            None if matches!(direction, ChannelDirection::Outbound)
+            None if ours
+                && matches!(direction, ChannelDirection::Outbound)
                 && matches!(self.mux_state, MuxState::WaitL2cap) =>
             {
                 if self.connect_sent {
                     self.connect_sent = false;
-                } else if self.abandoned > 0 {
+                } else if self.take_abandoned(handle) {
                     // An earlier cancelled request opened before the new
                     // `Connect` left `actions`: adopt it and drop the unsent
                     // `Connect` so `abandoned` stays exact.
-                    self.abandoned -= 1;
                     self.actions
                         .retain(|action| !matches!(action, ActionMeta::Connect { .. }));
                 } else {
@@ -106,16 +139,14 @@ impl<
                 self.cid = Some(cid);
                 self.role = Some(RfcommRole::Initiator);
             }
-            // `disconnect` gave up on this channel while it was being opened.
-            _ if self.abandoned > 0
-                && matches!(direction, ChannelDirection::Outbound)
-                && self.handle == Some(handle) =>
-            {
-                self.queue_disconnect(cid)?;
-                self.abandoned -= 1;
+            _ => {
+                // `disconnect` gave up on this channel while it was being
+                // opened. The session may have moved to another link since.
+                if matches!(direction, ChannelDirection::Outbound) && self.take_abandoned(handle) {
+                    return self.queue_disconnect(Some(handle), cid);
+                }
                 return Ok(());
             }
-            _ => return Ok(()),
         }
 
         self.peer_l2cap_mtu = mtu.max(5);

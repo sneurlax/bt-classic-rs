@@ -12,7 +12,12 @@ impl<
     /// Registers a server channel for inbound DLCs.
     ///
     /// `handle` binds the session to an ACL connection. A session may listen on
-    /// several server channels, but only one ACL connection at a time.
+    /// several server channels, but only one ACL connection at a time. The
+    /// registration ends when that connection ends or when the session moves to
+    /// another link, so a caller that requires a secure link can check each one
+    /// before it listens again.
+    ///
+    /// An idle session follows `handle` to another link; see [`Self::move_to`].
     pub fn listen(
         &mut self,
         now: Instant,
@@ -20,7 +25,7 @@ impl<
         server_channel: ServerChannel,
     ) -> Result<(), Error> {
         self.now = now;
-        self.bind_handle(handle)?;
+        self.move_to(handle, None)?;
         self.server_channels |= 1u32 << (server_channel.get() - 1);
         Ok(())
     }
@@ -45,6 +50,8 @@ impl<
     /// [`Error::UnexpectedState`] until a first channel has opened. The peer is
     /// about to open one, and it may be for the same profile. Two devices that
     /// connect to each other would then use one channel each.
+    ///
+    /// An idle session follows `handle` to another link; see [`Self::move_to`].
     pub fn connect(
         &mut self,
         now: Instant,
@@ -52,7 +59,7 @@ impl<
         server_channel: ServerChannel,
     ) -> Result<(), Error> {
         self.now = now;
-        self.bind_handle(handle)?;
+        self.move_to(handle, None)?;
         if matches!(self.role, Some(RfcommRole::Acceptor))
             && !matches!(self.mux_state, MuxState::Closed)
             && !self.channel_opened
@@ -265,10 +272,16 @@ impl<
                 .retain(|action| !matches!(action, ActionMeta::Connect { .. }));
             if self.connect_sent {
                 self.connect_sent = false;
-                self.abandoned = self.abandoned.saturating_add(1);
+                if let Some(handle) = self.handle {
+                    if self.abandoned.is_full() {
+                        let _ = self.abandoned.remove(0);
+                    }
+                    let _ = self.abandoned.push(handle);
+                }
             }
             return Ok(());
         };
+        let handle = self.handle;
         match self.mux_state {
             MuxState::Open => {
                 self.close_all(Status::CONNECTION_TERMINATED_BY_LOCAL_HOST);
@@ -281,12 +294,12 @@ impl<
             }
             MuxState::Closed => {
                 self.reset_link(false);
-                self.queue_disconnect(cid)
+                self.queue_disconnect(handle, cid)
             }
             _ => {
                 self.close_all(Status::CONNECTION_TERMINATED_BY_LOCAL_HOST);
                 self.reset_link(false);
-                self.queue_disconnect(cid)
+                self.queue_disconnect(handle, cid)
             }
         }
     }

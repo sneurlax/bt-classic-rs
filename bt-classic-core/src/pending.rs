@@ -640,8 +640,16 @@ impl PendingSdp {
         handle: ConnHandle,
         owner: OwnerId,
     ) -> Result<(), Error> {
+        // A connect, search, or continuation that still waits for the link's
+        // one SDP client belongs to the abandoned search. Drop all three so
+        // they cannot run after this owner gives up or restarts.
+        self.connects.retain(|queued| *queued != (handle, owner));
+        self.searches
+            .retain(|queued| (queued.handle, queued.owner) != (handle, owner));
+        self.continues.retain(|queued| *queued != (handle, owner));
         match stack.sdp_disconnect_for(handle, owner) {
-            Ok(()) | Err(Error::NotFound) => Ok(()),
+            // The client of another owner means that this one has none.
+            Ok(()) | Err(Error::NotFound | Error::NotOwner) => Ok(()),
             Err(Error::WouldBlock) => {
                 if !self
                     .disconnects
@@ -926,6 +934,7 @@ mod tests {
         sco_defer: Cell<bool>,
         sco_fail: Cell<Option<&'static str>>,
         sdp_defer: Cell<bool>,
+        sdp_not_owner: Cell<bool>,
         sdp_fail: Cell<Option<&'static str>>,
         sdp_owners: RefCell<std::vec::Vec<OwnerId>>,
     }
@@ -961,6 +970,9 @@ mod tests {
             self.record(call);
             if self.sdp_defer.get() {
                 return Err(Error::WouldBlock);
+            }
+            if self.sdp_not_owner.get() && call == "sdp_disconnect" {
+                return Err(Error::NotOwner);
             }
             if self.sdp_fail.get() == Some(call) {
                 return Err(Error::Unsupported);
@@ -1466,6 +1478,38 @@ mod tests {
             &[first, second],
             "same-owner connects are deduplicated while another owner stays queued"
         );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn an_sdp_disconnect_drops_the_waiting_connect_of_its_owner() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let first = OwnerId::new(1);
+        let second = OwnerId::new(2);
+        let pattern = [Uuid::Uuid16(0x1101)];
+        let attributes = [AttributeRange::single(0x0000)];
+        let mut fake = Fake::default();
+        fake.sdp_defer.set(true);
+        let mut pending = PendingSdp::new();
+        pending.connect_for(&mut fake, now, handle, first).unwrap();
+        pending
+            .search_attributes_for(&mut fake, now, handle, &pattern, &attributes, 672, first)
+            .unwrap();
+        pending
+            .continue_transaction_for(&mut fake, now, handle, first)
+            .unwrap();
+        pending.connect_for(&mut fake, now, handle, second).unwrap();
+
+        fake.sdp_defer.set(false);
+        fake.sdp_not_owner.set(true);
+        pending.disconnect_for(&mut fake, handle, first).unwrap();
+        fake.sdp_not_owner.set(false);
+        fake.calls.borrow_mut().clear();
+        fake.sdp_owners.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.calls.borrow(), &["sdp_connect"]);
+        assert_eq!(&*fake.sdp_owners.borrow(), &[second]);
         assert!(pending.is_empty());
     }
 

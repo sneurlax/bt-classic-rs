@@ -3,12 +3,12 @@
 use bt_core::{debug, info, warn};
 
 use bt_classic_core::{
-    ChannelDirection, EscoParams, Event, L2capEvent, LinkEvent, PacketStatusFlag, ScoLinkType,
-    ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    ChannelDirection, EscoParams, Event, L2capEvent, Link, LinkEvent, PacketStatusFlag,
+    ScoLinkType, ScoParams, SecurityState, sdp::SDP_PSM, sdp::SdpProbe, sdp::SdpProbeOutcome,
 };
 use bt_classic_rfcomm::{MAX_DATA_EVENT, RfcommEvent, RfcommSession, ServerChannel};
 use bt_classic_sbc::msbc::{MSBC_PACKET_LEN, MSBC_PCM_SAMPLES, MsbcDecoder, MsbcEncoder};
-use bt_core::collections::Deque;
+use bt_core::collections::{Deque, Vec};
 use bt_core::{BdAddr, ConnHandle, Duration, HostRejectReason, Instant, Status};
 
 use super::at::{
@@ -104,6 +104,8 @@ enum AgAwait {
     Bcs(AudioCodec),
 }
 
+const MAX_ABANDONED_SCO: usize = 4;
+
 /// The shared HFP implementation.
 pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     role: HfpRole,
@@ -118,7 +120,12 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     requested: Option<u8>,
     sco_handle: Option<ConnHandle>,
     state: HfpState,
-    connect_requested: bool,
+    /// The device that a `connect` waits for.
+    target: Option<BdAddr>,
+    /// Cached link for `target` when `Links` was full on arrival.
+    target_link: Option<Link>,
+    /// Discovered RFCOMM channel waiting for an idle multiplexer to close.
+    deferred_channel: Option<ServerChannel>,
     listening: bool,
     awaiting_security: bool,
     security: SecurityState,
@@ -155,7 +162,11 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     tx_underrun_reported: bool,
     rx_underrun_reported: bool,
     sco_pending: bool,
+    sco_cmd_sent: bool,
     sco_setup_fallback: bool,
+    /// ACL links and addresses of in-flight SCO setups/accepts abandoned during
+    /// teardown or a link move.
+    abandoned_sco: Vec<(ConnHandle, Option<BdAddr>), MAX_ABANDONED_SCO>,
     control: Deque<ControlAction, CONTROL_ACTIONS>,
     events: Deque<HfpEvent, EVENTS>,
     events_dropped: u32,

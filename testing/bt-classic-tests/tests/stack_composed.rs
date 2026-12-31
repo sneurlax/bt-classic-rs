@@ -15,22 +15,24 @@ use bt_classic_a2dp::SinkConfig;
 #[cfg(feature = "sink")]
 use bt_classic_avrcp::AvrcpConfig;
 use bt_classic_core::{
-    AttributeRange, ChannelDirection, ChannelId, ConnectionResult, HostOps, L2capAction,
-    L2capChannelParams, OwnerId, PendingActions, PsmPolicy, RoutedEvent, ScoParams,
+    AttributeRange, ChannelDirection, ChannelId, ConnectionResult, EncryptionEnabled, HostOps,
+    L2capAction, L2capChannelParams, OwnerId, PendingActions, PsmPolicy, RoutedEvent, ScoParams,
+    SecurityRequirements, SecurityState,
 };
 use bt_classic_core::{pcm::PcmBuffers, pcm::PcmRing};
-use bt_classic_hfp::HfpConfig;
 #[cfg(feature = "sink")]
 use bt_classic_hfp::HfpRole;
-use bt_classic_hsp::HspConfig;
+use bt_classic_hfp::{HfpConfig, HfpState};
 #[cfg(feature = "sink")]
 use bt_classic_hsp::HspRole;
+use bt_classic_hsp::{HspConfig, HspState};
 use bt_classic_rfcomm::{MccType, Pn, ServerChannel, frame, mcc};
 use bt_core::{ConnHandle, Error, HostRejectReason, Role, Status, Uuid};
 
 const HFP_CHANNEL: u8 = 3;
 const HSP_CHANNEL: u8 = 4;
 const SPP_CHANNEL: u8 = 5;
+const FIRST: bt_core::BdAddr = bt_core::BdAddr::new([1; 6]);
 
 fn channel(raw: u8) -> ServerChannel {
     ServerChannel::new(raw).unwrap()
@@ -61,6 +63,7 @@ struct FakeStack {
     rejects: usize,
     disconnects: usize,
     sco_accepts: usize,
+    sco_disconnects: Vec<ConnHandle>,
     sdp_connect_owners: Vec<OwnerId>,
     sdp_disconnect_owners: Vec<OwnerId>,
     sdp_search_owners: Vec<OwnerId>,
@@ -82,6 +85,7 @@ impl FakeStack {
             rejects: 0,
             disconnects: 0,
             sco_accepts: 0,
+            sco_disconnects: Vec::new(),
             sdp_connect_owners: Vec::new(),
             sdp_disconnect_owners: Vec::new(),
             sdp_search_owners: Vec::new(),
@@ -261,7 +265,8 @@ impl HostOps for FakeStack {
         Ok(())
     }
 
-    fn disconnect_sco(&mut self, _handle: ConnHandle) -> Result<(), Error> {
+    fn disconnect_sco(&mut self, handle: ConnHandle) -> Result<(), Error> {
+        self.sco_disconnects.push(handle);
         Ok(())
     }
 }
@@ -375,7 +380,7 @@ fn open_dlc(fixture: &mut Fixture, dlci: u8) {
 fn connected_event() -> bt_classic_core::Event<'static> {
     bt_classic_core::Event::Connected {
         handle: handle(),
-        addr: bt_core::BdAddr::NULL,
+        addr: FIRST,
         role: Role::Central,
         encryption: Default::default(),
     }
@@ -742,7 +747,7 @@ fn a_profile_connects_on_the_multiplexer_that_the_peer_started() {
         .stack
         .spp()
         .unwrap()
-        .connect_channel(now, bt_core::BdAddr::NULL, channel(PEER_CHANNEL))
+        .connect_channel(now, FIRST, channel(PEER_CHANNEL))
         .unwrap();
     fixture.stack.service(now, &mut fixture.fake).unwrap();
 
@@ -765,7 +770,7 @@ fn a_refused_connection_reaches_the_profile_that_asked() {
         .stack
         .spp()
         .unwrap()
-        .connect_channel(now, bt_core::BdAddr::NULL, channel(9))
+        .connect_channel(now, FIRST, channel(9))
         .unwrap();
     fixture.stack.service(now, &mut fixture.fake).unwrap();
     assert_eq!(fixture.fake.connects, 1);
@@ -869,7 +874,7 @@ fn hfp_and_hsp_share_one_rfcomm_session() {
             now,
             RoutedEvent::new(
                 bt_classic_core::Event::ScoConnectionRequest {
-                    addr: bt_core::BdAddr::NULL,
+                    addr: FIRST,
                     link_type: bt_classic_core::ScoLinkType::Sco,
                 },
                 None,
@@ -887,7 +892,7 @@ fn hfp_and_hsp_share_one_rfcomm_session() {
                 bt_classic_core::Event::ScoConnected {
                     handle: ConnHandle::new(2).unwrap(),
                     acl_handle: handle(),
-                    addr: bt_core::BdAddr::NULL,
+                    addr: FIRST,
                     link_type: bt_classic_core::ScoLinkType::Sco,
                 },
                 None,
@@ -908,18 +913,8 @@ fn audio_profiles_tag_their_sdp_transactions_with_distinct_owners() {
         .handle_event(now, RoutedEvent::new(connected_event(), None))
         .unwrap();
 
-    fixture
-        .stack
-        .hfp()
-        .unwrap()
-        .connect(now, bt_core::BdAddr::NULL)
-        .unwrap();
-    fixture
-        .stack
-        .hsp()
-        .unwrap()
-        .connect(now, bt_core::BdAddr::NULL)
-        .unwrap();
+    fixture.stack.hfp().unwrap().connect(now, FIRST).unwrap();
+    fixture.stack.hsp().unwrap().connect(now, FIRST).unwrap();
     fixture.stack.service(now, &mut fixture.fake).unwrap();
 
     assert_eq!(
@@ -959,7 +954,7 @@ fn link_teardown_resets_every_rfcomm_profile() {
             RoutedEvent::new(
                 bt_classic_core::Event::Disconnected {
                     handle: handle(),
-                    addr: bt_core::BdAddr::NULL,
+                    addr: FIRST,
                     reason: Status::CONNECTION_TERMINATED_BY_LOCAL_HOST,
                 },
                 None,
@@ -1044,7 +1039,7 @@ fn deadlines_aggregate_the_session_and_profiles() {
         .stack
         .spp()
         .unwrap()
-        .connect_channel(now, bt_core::BdAddr::NULL, channel(1))
+        .connect_channel(now, FIRST, channel(1))
         .unwrap();
     fixture.stack.service(now, &mut fixture.fake).unwrap();
 
@@ -1123,17 +1118,12 @@ fn sibling_refused_connect_preserves_listening_and_discovering_profiles() {
     fixture.stack.service(now, &mut fixture.fake).unwrap();
 
     // HFP starts SDP discovery; HSP is listening; SPP's RFCOMM L2CAP is refused.
-    fixture
-        .stack
-        .hfp()
-        .unwrap()
-        .connect(now, bt_core::BdAddr::NULL)
-        .unwrap();
+    fixture.stack.hfp().unwrap().connect(now, FIRST).unwrap();
     fixture
         .stack
         .spp()
         .unwrap()
-        .connect_channel(now, bt_core::BdAddr::NULL, channel(9))
+        .connect_channel(now, FIRST, channel(9))
         .unwrap();
     fixture.stack.service(now, &mut fixture.fake).unwrap();
     assert_eq!(
@@ -1201,7 +1191,7 @@ fn rejecting_inbound_dlc_does_not_abort_outbound_connect_on_same_channel() {
         .stack
         .spp()
         .unwrap()
-        .connect_channel(now, bt_core::BdAddr::NULL, channel(6))
+        .connect_channel(now, FIRST, channel(6))
         .unwrap();
     fixture.stack.service(now, &mut fixture.fake).unwrap();
     fixture
@@ -1283,4 +1273,988 @@ fn rejecting_inbound_dlc_does_not_abort_outbound_connect_on_same_channel() {
         .unwrap();
     fixture.stack.service(now, &mut fixture.fake).unwrap();
     assert!(fixture.stack.spp().unwrap().is_connected());
+}
+
+/// A second device, on another link than [`connected_event`].
+const SECOND: bt_core::BdAddr = bt_core::BdAddr::new([2; 6]);
+
+fn second_handle() -> ConnHandle {
+    ConnHandle::new(2).unwrap()
+}
+
+fn second_connected_event() -> bt_classic_core::Event<'static> {
+    bt_classic_core::Event::Connected {
+        handle: second_handle(),
+        addr: SECOND,
+        role: Role::Central,
+        encryption: Default::default(),
+    }
+}
+
+fn close_dlc(fixture: &mut Fixture, dlci: u8) {
+    let now = bt_core::Instant::ZERO;
+    let disc = control_frame(dlci, true, frame::control(frame::FrameType::Disc, true));
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(l2cap_data(&disc), Some(RFCOMM_OWNER)))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+}
+
+/// Passes on an event that belongs to no profile, then runs a service pass.
+fn pass_event(fixture: &mut Fixture, event: bt_classic_core::Event<'_>) {
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(event, None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+}
+
+/// A stack that serves the first of two links, with or without voice profiles.
+fn two_link_fixture(voice: bool, security: Option<SecurityRequirements>) -> Fixture {
+    let mut fixture = fixture_unlistened_with(|config| {
+        if !voice {
+            (config.hfp, config.hsp) = (None, None);
+        }
+        let spp = bt_classic_spp::SppConfig::server(channel(SPP_CHANNEL));
+        config.spp = Some(spp.with_security(security));
+    });
+    fixture.stack.listen(bt_core::Instant::ZERO).unwrap();
+    pass_event(&mut fixture, connected_event());
+    pass_event(&mut fixture, second_connected_event());
+    fixture
+}
+
+/// Returns whether HFP, HSP and SPP have reported an error.
+fn reported_errors(fixture: &mut Fixture) -> [bool; 3] {
+    use {bt_classic_hfp::HfpEvent, bt_classic_hsp::HspEvent, bt_classic_spp::SppEvent};
+    const LOOP_BOUND: usize = 10_000;
+    let mut reported = [false; 3];
+    for _ in 0..LOOP_BOUND {
+        let Some(event) = fixture.stack.hfp().unwrap().poll_event() else {
+            break;
+        };
+        reported[0] |= matches!(event, HfpEvent::Error(_));
+    }
+    for _ in 0..LOOP_BOUND {
+        let Some(event) = fixture.stack.hsp().unwrap().poll_event() else {
+            break;
+        };
+        reported[1] |= matches!(event, HspEvent::Error(_));
+    }
+    let mut spp = fixture.stack.spp().unwrap();
+    for _ in 0..LOOP_BOUND {
+        let Some(event) = spp.poll_event() else {
+            break;
+        };
+        reported[2] |= matches!(event, SppEvent::Error(_));
+    }
+    reported
+}
+
+/// The profiles share one session, which follows one link. A profile does not
+/// take it away from the others.
+#[test]
+fn a_connect_to_another_device_leaves_the_other_servers_alone() {
+    let mut fixture = two_link_fixture(true, None);
+    let now = bt_core::Instant::ZERO;
+    let mut spp = fixture.stack.spp().unwrap();
+    assert!(spp.connect_channel(now, SECOND, channel(9)).is_err());
+    fixture.stack.hfp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.hsp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    assert_eq!(reported_errors(&mut fixture), [true, true, false]);
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(handle()));
+    for raw in [HFP_CHANNEL, HSP_CHANNEL, SPP_CHANNEL] {
+        assert!(fixture.stack.is_listening_on(channel(raw)));
+    }
+    assert_eq!(fixture.fake.connects, 0);
+}
+
+/// The link of the other device can come up after the request, too.
+#[test]
+fn a_waiting_connect_that_cannot_start_is_reported() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    pass_event(&mut fixture, connected_event());
+    fixture.stack.hfp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.hsp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.spp().unwrap().connect(now, SECOND).unwrap();
+    assert_eq!(reported_errors(&mut fixture), [false; 3]);
+
+    pass_event(&mut fixture, second_connected_event());
+    assert_eq!(reported_errors(&mut fixture), [true; 3]);
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(handle()));
+}
+
+#[test]
+fn the_only_server_moves_to_the_device_that_it_connects_to() {
+    let mut fixture = two_link_fixture(false, None);
+    let now = bt_core::Instant::ZERO;
+    // The peer uses the serial port, and the application ends that.
+    open_inbound_mux(&mut fixture);
+    open_dlc(&mut fixture, SPP_CHANNEL << 1);
+    let mut spp = fixture.stack.spp().unwrap();
+    assert!(spp.is_connected());
+    spp.disconnect(now).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    // The session still closes the multiplexer on the first link.
+    let mut spp = fixture.stack.spp().unwrap();
+    spp.connect_channel(now, SECOND, channel(9)).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 0);
+    let closed = control_frame(0, true, frame::control(frame::FrameType::Ua, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(l2cap_data(&closed), Some(RFCOMM_OWNER)),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 1);
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(second_handle()));
+    assert!(fixture.stack.is_listening_on(channel(SPP_CHANNEL)));
+}
+
+#[test]
+fn the_end_of_an_attempt_says_nothing_about_the_next_device() {
+    let mut fixture = two_link_fixture(false, None);
+    let now = bt_core::Instant::ZERO;
+    let mut spp = fixture.stack.spp().unwrap();
+    spp.connect_channel(now, FIRST, channel(9)).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let mut spp = fixture.stack.spp().unwrap();
+    spp.disconnect(now).unwrap();
+    spp.connect_channel(now, SECOND, channel(9)).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 2);
+
+    let mut spp = fixture.stack.spp().unwrap();
+    assert_eq!(spp.state(), bt_classic_spp::SppState::Connecting);
+    for _ in 0..10_000 {
+        let Some(event) = spp.poll_event() else {
+            break;
+        };
+        assert!(!matches!(
+            event,
+            bt_classic_spp::SppEvent::Disconnected { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_profile_knows_the_security_of_a_link_that_it_did_not_follow() {
+    let required = SecurityRequirements {
+        authentication: true,
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let mut fixture = two_link_fixture(false, Some(required));
+    let now = bt_core::Instant::ZERO;
+    pass_event(
+        &mut fixture,
+        bt_classic_core::Event::EncryptionChanged {
+            handle: second_handle(),
+            status: Status::SUCCESS,
+            encryption: EncryptionEnabled::OnAesCcm,
+            key_size: Some(16),
+            security: SecurityState {
+                authenticated: true,
+                encryption: EncryptionEnabled::OnAesCcm,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        },
+    );
+    let mut spp = fixture.stack.spp().unwrap();
+    spp.connect_channel(now, SECOND, channel(9)).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.connects, 1);
+}
+
+#[test]
+fn a_request_waits_while_another_device_uses_the_session() {
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    pass_event(&mut fixture, connected_event());
+    fixture.stack.hfp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.hsp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.spp().unwrap().connect(now, SECOND).unwrap();
+
+    // Another device opens the multiplexer for a service that is not here, and
+    // closes it again.
+    open_inbound_mux(&mut fixture);
+    close_dlc(&mut fixture, 0);
+    let stack = &mut fixture.stack;
+    assert_eq!(stack.hfp().unwrap().state(), HfpState::WaitingForLink);
+    assert_eq!(stack.hsp().unwrap().state(), HspState::WaitingForLink);
+    assert_eq!(
+        stack.spp().unwrap().state(),
+        bt_classic_spp::SppState::WaitingForLink
+    );
+}
+
+/// Disconnecting another ACL link must not wipe the shared RFCOMM DLCI table
+/// of the link that is in use.
+#[test]
+fn other_link_disconnect_preserves_active_dlc() {
+    let mut fixture = fixture_unlistened();
+    let now = bt_core::Instant::ZERO;
+    pass_event(&mut fixture, connected_event());
+    pass_event(&mut fixture, second_connected_event());
+
+    // SPP moves the shared session to SECOND and opens a channel there.
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, SECOND, channel(9))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capChannelOpened {
+                    handle: second_handle(),
+                    cid: cid(),
+                    psm: bt_classic_rfcomm::PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let ua0 = control_frame(0, true, frame::control(frame::FrameType::Ua, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capData {
+                    handle: second_handle(),
+                    cid: cid(),
+                    data: &ua0,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let mut pn_val = [0u8; 8];
+    Pn {
+        dlci: 18,
+        flow_control: 0,
+        priority: 0,
+        ack_timer: 0,
+        max_frame_size: 127,
+        max_retransmissions: 0,
+        credits: 0,
+    }
+    .encode(&mut pn_val);
+    let mut info = [0u8; 16];
+    let info_len = mcc::encode_info(&mut info, MccType::Pn, false, &pn_val).unwrap();
+    let mut buf = [0u8; 32];
+    let pn_len = frame::encode(
+        &mut buf,
+        0,
+        false,
+        frame::control(frame::FrameType::Uih, false),
+        None,
+        &info[..info_len],
+    )
+    .unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capData {
+                    handle: second_handle(),
+                    cid: cid(),
+                    data: &buf[..pn_len],
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let ua18 = control_frame(18, true, frame::control(frame::FrameType::Ua, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capData {
+                    handle: second_handle(),
+                    cid: cid(),
+                    data: &ua18,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert!(fixture.stack.spp().unwrap().is_connected());
+
+    // FIRST disconnects; SECOND's DLC routing must stay intact.
+    pass_event(
+        &mut fixture,
+        bt_classic_core::Event::Disconnected {
+            handle: handle(),
+            addr: FIRST,
+            reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+        },
+    );
+    let mut data_frame = [0u8; 32];
+    let data_len = frame::encode(
+        &mut data_frame,
+        18,
+        false,
+        frame::control(frame::FrameType::Uih, false),
+        None,
+        b"ping",
+    )
+    .unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capData {
+                    handle: second_handle(),
+                    cid: cid(),
+                    data: &data_frame[..data_len],
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    let mut got = Vec::new();
+    let mut spp = fixture.stack.spp().unwrap();
+    for _ in 0..10_000 {
+        let Some(event) = spp.poll_event() else {
+            break;
+        };
+        if let bt_classic_spp::SppEvent::Data { data, .. } = event {
+            got.extend_from_slice(data);
+        }
+    }
+    assert_eq!(got, b"ping");
+}
+
+/// If another profile takes the shared RFCOMM session onto another link before
+/// a profile's SDP search completes, the profile reports `Error` instead of
+/// silently returning to `Idle`.
+#[test]
+fn search_ending_after_another_profile_took_session_reports_error() {
+    let mut fixture = fixture_unlistened();
+    let now = bt_core::Instant::ZERO;
+    pass_event(&mut fixture, connected_event());
+    pass_event(&mut fixture, second_connected_event());
+
+    // SPP and HSP start SDP searches on FIRST while HFP moves the shared
+    // session to SECOND.
+    fixture.stack.spp().unwrap().connect(now, FIRST).unwrap();
+    fixture.stack.hsp().unwrap().connect(now, FIRST).unwrap();
+    fixture.stack.hfp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    // Complete HFP's SDP search on SECOND with channel 6 so RFCOMM opens on SECOND.
+    // Raw SDP attribute list: ServiceClassIdList (0x0001) + ProtocolDescriptorList (0x0004).
+    let record_bytes = |uuid: u16| -> [u8; 25] {
+        let [hi, lo] = uuid.to_be_bytes();
+        [
+            0x09, 0x00, 0x01, 0x35, 0x03, 0x19, hi, lo, 0x09, 0x00, 0x04, 0x35, 0x0c, 0x35, 0x03,
+            0x19, 0x01, 0x00, 0x35, 0x05, 0x19, 0x00, 0x03, 0x08, 0x06,
+        ]
+    };
+    let hfp_record = record_bytes(0x111e);
+    let hsp_record = record_bytes(0x1108);
+    let spp_record = record_bytes(0x1101);
+    let sdp_open = |h: ConnHandle, raw_cid: u16| bt_classic_core::Event::L2capChannelOpened {
+        handle: h,
+        cid: ChannelId::new(raw_cid).unwrap(),
+        psm: bt_classic_core::sdp::SDP_PSM,
+        mtu: 672,
+        direction: ChannelDirection::Outbound,
+    };
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(sdp_open(second_handle(), 0x50), Some(HFP_OWNER)),
+        )
+        .unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::SdpServiceRecord {
+                    handle: second_handle(),
+                    record_handle: 1,
+                    attributes: bt_classic_core::AttributeList::new(&hfp_record),
+                },
+                Some(HFP_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::SdpComplete {
+                    handle: second_handle(),
+                    total_records: 1,
+                },
+                Some(HFP_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(second_handle()));
+
+    // Now HSP and SPP finish their SDP searches on FIRST while RFCOMM is in
+    // WaitL2cap on SECOND. Both handle_event calls must return Ok and emit Error.
+    for (owner, raw_cid, record) in [
+        (HSP_OWNER, 0x51, &hsp_record),
+        (SPP_OWNER, 0x52, &spp_record),
+    ] {
+        fixture
+            .stack
+            .handle_event(
+                now,
+                RoutedEvent::new(sdp_open(handle(), raw_cid), Some(owner)),
+            )
+            .unwrap();
+        fixture
+            .stack
+            .handle_event(
+                now,
+                RoutedEvent::new(
+                    bt_classic_core::Event::SdpServiceRecord {
+                        handle: handle(),
+                        record_handle: 2,
+                        attributes: bt_classic_core::AttributeList::new(record),
+                    },
+                    Some(owner),
+                ),
+            )
+            .unwrap();
+        fixture
+            .stack
+            .handle_event(
+                now,
+                RoutedEvent::new(
+                    bt_classic_core::Event::SdpComplete {
+                        handle: handle(),
+                        total_records: 1,
+                    },
+                    Some(owner),
+                ),
+            )
+            .unwrap();
+    }
+    assert_eq!(reported_errors(&mut fixture), [false, true, true]);
+    assert_eq!(fixture.stack.hsp().unwrap().state(), HspState::Idle);
+    assert_eq!(
+        fixture.stack.spp().unwrap().state(),
+        bt_classic_spp::SppState::Idle
+    );
+}
+
+#[test]
+fn hfp_connect_and_security_wait_for_a_closing_mux_on_another_link() {
+    let now = bt_core::Instant::ZERO;
+    let security = SecurityRequirements {
+        authentication: true,
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let mut fixture = fixture_unlistened_with(|config| {
+        config.hsp = None;
+        config.hfp = Some(bt_classic_stack::HfpRoleConfig::AudioGateway(
+            bt_classic_hfp::HfpConfig {
+                security: Some(security),
+                ..bt_classic_hfp::HfpConfig::audio_gateway(channel(HFP_CHANNEL))
+            },
+        ));
+    });
+    // Both links come up; HFP follows FIRST while SPP takes the mux to SECOND.
+    pass_event(&mut fixture, connected_event());
+    pass_event(&mut fixture, second_connected_event());
+
+    // SPP connects to SECOND, opens an RFCOMM mux, and closes its DLC leaving
+    // an unused open multiplexer on SECOND.
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, SECOND, channel(6))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let cid2 = ChannelId::new(0x41).unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capChannelOpened {
+                    handle: second_handle(),
+                    cid: cid2,
+                    psm: bt_classic_rfcomm::PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let ua0 = control_frame(0, true, frame::control(frame::FrameType::Ua, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capData {
+                    handle: second_handle(),
+                    cid: cid2,
+                    data: &ua0,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    // Peer rejects the DLC with DM(12) so the mux on SECOND stays Open and unused.
+    let dm12 = control_frame(12, true, frame::control(frame::FrameType::Dm, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capData {
+                    handle: second_handle(),
+                    cid: cid2,
+                    data: &dm12,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    let assert_no_hfp_error = |fixture: &mut Fixture| {
+        for _ in 0..10_000 {
+            let Some(event) = fixture.stack.hfp().unwrap().poll_event() else {
+                break;
+            };
+            assert!(
+                !matches!(event, bt_classic_hfp::HfpEvent::Error(_)),
+                "unexpected HFP error: {event:?}"
+            );
+        }
+    };
+
+    // HFP asks for FIRST while SECOND holds the unused open mux: service()
+    // starts closing SECOND's mux (WouldBlock) instead of skipping move_to.
+    fixture.stack.hfp().unwrap().connect(now, FIRST).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(
+        fixture.stack.hfp().unwrap().state(),
+        HfpState::WaitingForLink
+    );
+    assert_no_hfp_error(&mut fixture);
+
+    // FIRST finishes authentication and encryption while SECOND's mux is still
+    // closing: on_security must not fail with Error::Rfcomm(WouldBlock).
+    pass_event(
+        &mut fixture,
+        bt_classic_core::Event::EncryptionChanged {
+            handle: handle(),
+            status: Status::SUCCESS,
+            encryption: EncryptionEnabled::OnAesCcm,
+            key_size: Some(16),
+            security: SecurityState {
+                authenticated: true,
+                encryption: EncryptionEnabled::OnAesCcm,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        },
+    );
+    assert_no_hfp_error(&mut fixture);
+
+    // Now SECOND finishes closing its mux; HFP moves to FIRST and starts SDP.
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capChannelClosed {
+                    handle: second_handle(),
+                    cid: cid2,
+                    psm: bt_classic_rfcomm::PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::SUCCESS,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(handle()));
+    assert_eq!(fixture.stack.hfp().unwrap().state(), HfpState::Discovering);
+    assert_no_hfp_error(&mut fixture);
+}
+
+#[cfg(feature = "pbap")]
+#[test]
+fn obex_rfcomm_listener_blocks_move_and_tolerates_stale_listen() {
+    let now = bt_core::Instant::ZERO;
+
+    // Case A: Dual-bearer PBAP (security = None) and SPP both listen on FIRST.
+    // Even before service() runs, PBAP's RFCOMM Listen is registered on the
+    // shared session, so SPP cannot steal the session to SECOND.
+    let mut fixture = fixture_unlistened_with(|config| {
+        config.hfp = None;
+        config.hsp = None;
+        config.spp = Some(bt_classic_spp::SppConfig::server(channel(SPP_CHANNEL)));
+        config.obex_server = Some(ObexServerConfig::Pbap(bt_classic_pbap::PbapConfig {
+            security: None,
+            ..bt_classic_pbap::PbapConfig::DEFAULT
+        }));
+    });
+    fixture.stack.listen(now).unwrap();
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(second_connected_event(), None))
+        .unwrap();
+    assert_eq!(
+        fixture.stack.spp().unwrap().connect(now, SECOND),
+        Err(bt_classic_spp::Error::Rfcomm(
+            bt_classic_rfcomm::Error::UnexpectedState
+        ))
+    );
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    // Case B: PBAP requires security on FIRST while SPP has none. SPP moves
+    // the shared session to SECOND; when FIRST later becomes secure and PBAP
+    // queues a stale Listen for FIRST, handle_event and service() must not fail.
+    let security = SecurityRequirements {
+        authentication: true,
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let mut fixture = fixture_unlistened_with(|config| {
+        config.hfp = None;
+        config.hsp = None;
+        config.spp = Some(bt_classic_spp::SppConfig::server(channel(SPP_CHANNEL)));
+        config.obex_server = Some(ObexServerConfig::Pbap(bt_classic_pbap::PbapConfig {
+            security: Some(security),
+            ..bt_classic_pbap::PbapConfig::DEFAULT
+        }));
+    });
+    fixture.stack.listen(now).unwrap();
+    pass_event(&mut fixture, connected_event());
+    pass_event(&mut fixture, second_connected_event());
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, SECOND, channel(6))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(second_handle()));
+
+    pass_event(
+        &mut fixture,
+        bt_classic_core::Event::EncryptionChanged {
+            handle: handle(),
+            status: Status::SUCCESS,
+            encryption: EncryptionEnabled::OnAesCcm,
+            key_size: Some(16),
+            security: SecurityState {
+                authenticated: true,
+                encryption: EncryptionEnabled::OnAesCcm,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        },
+    );
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(second_handle()));
+
+    // Case C: Stale PBAP Listen on FIRST must not steal the shared session
+    // during SPP's SDP discovery on SECOND or tear down an unused open mux on
+    // SECOND.
+    let mut fixture = fixture_unlistened_with(|config| {
+        config.hfp = None;
+        config.hsp = None;
+        config.spp = Some(bt_classic_spp::SppConfig::server(channel(SPP_CHANNEL)));
+        config.obex_server = Some(ObexServerConfig::Pbap(bt_classic_pbap::PbapConfig {
+            security: Some(security),
+            ..bt_classic_pbap::PbapConfig::DEFAULT
+        }));
+    });
+    fixture.stack.pbap().unwrap().listen(now).unwrap();
+    pass_event(&mut fixture, connected_event());
+    pass_event(&mut fixture, second_connected_event());
+    fixture.stack.spp().unwrap().connect(now, SECOND).unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(second_handle()));
+    assert_eq!(
+        fixture.stack.spp().unwrap().state(),
+        bt_classic_spp::SppState::Discovering
+    );
+    pass_event(
+        &mut fixture,
+        bt_classic_core::Event::EncryptionChanged {
+            handle: handle(),
+            status: Status::SUCCESS,
+            encryption: EncryptionEnabled::OnAesCcm,
+            key_size: Some(16),
+            security: SecurityState {
+                authenticated: true,
+                encryption: EncryptionEnabled::OnAesCcm,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        },
+    );
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(second_handle()));
+    assert_eq!(
+        fixture.stack.spp().unwrap().state(),
+        bt_classic_spp::SppState::Discovering
+    );
+
+    // Unused open mux on SECOND while FIRST completes security: stale Listen
+    // must leave SECOND's open mux intact for an immediate connect_channel.
+    let mut fixture = fixture_unlistened_with(|config| {
+        config.hfp = None;
+        config.hsp = None;
+        config.spp = Some(bt_classic_spp::SppConfig::server(channel(SPP_CHANNEL)));
+        config.obex_server = Some(ObexServerConfig::Pbap(bt_classic_pbap::PbapConfig {
+            security: Some(security),
+            ..bt_classic_pbap::PbapConfig::DEFAULT
+        }));
+    });
+    fixture.stack.pbap().unwrap().listen(now).unwrap();
+    pass_event(&mut fixture, connected_event());
+    pass_event(&mut fixture, second_connected_event());
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, SECOND, channel(6))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let cid2 = ChannelId::new(0x42).unwrap();
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capChannelOpened {
+                    handle: second_handle(),
+                    cid: cid2,
+                    psm: bt_classic_rfcomm::PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let ua0 = control_frame(0, true, frame::control(frame::FrameType::Ua, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capData {
+                    handle: second_handle(),
+                    cid: cid2,
+                    data: &ua0,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    let dm12 = control_frame(12, true, frame::control(frame::FrameType::Dm, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capData {
+                    handle: second_handle(),
+                    cid: cid2,
+                    data: &dm12,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    pass_event(
+        &mut fixture,
+        bt_classic_core::Event::EncryptionChanged {
+            handle: handle(),
+            status: Status::SUCCESS,
+            encryption: EncryptionEnabled::OnAesCcm,
+            key_size: Some(16),
+            security: SecurityState {
+                authenticated: true,
+                encryption: EncryptionEnabled::OnAesCcm,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        },
+    );
+    assert_eq!(fixture.stack.rfcomm_handle(), Some(second_handle()));
+    assert_eq!(
+        fixture
+            .stack
+            .spp()
+            .unwrap()
+            .connect_channel(now, SECOND, channel(6)),
+        Ok(())
+    );
+}
+
+#[test]
+fn composed_stack_routes_late_sco_for_abandoned_hfp_link_when_active_audio_is_none() {
+    let now = bt_core::Instant::ZERO;
+    let mut fixture = two_link_fixture(true, None);
+    // Open an inbound RFCOMM multiplexer and HFP DLC on FIRST so active_audio
+    // becomes Some(Slot::Hfp).
+    fixture.fake.channel_owner = Some(RFCOMM_OWNER);
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(
+                bt_classic_core::Event::L2capChannelOpened {
+                    handle: handle(),
+                    cid: cid(),
+                    psm: bt_classic_rfcomm::PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Inbound,
+                },
+                Some(RFCOMM_OWNER),
+            ),
+        )
+        .unwrap();
+    let sabm0 = control_frame(0, true, frame::control(frame::FrameType::Sabm, true));
+    fixture
+        .stack
+        .handle_event(
+            now,
+            RoutedEvent::new(l2cap_data(&sabm0), Some(RFCOMM_OWNER)),
+        )
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    open_dlc(&mut fixture, (HFP_CHANNEL << 1) | 1);
+
+    // Peer requests SCO on FIRST; service() polls AcceptSco (setting sco_cmd_sent).
+    let sco_req = bt_classic_core::Event::ScoConnectionRequest {
+        addr: FIRST,
+        link_type: bt_classic_core::ScoLinkType::Esco,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(sco_req.clone(), None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.sco_accepts, 1);
+
+    // Close HFP's DLC on FIRST: active_audio becomes None and HFP records FIRST
+    // in abandoned_sco.
+    close_dlc(&mut fixture, (HFP_CHANNEL << 1) | 1);
+
+    // Late ScoConnected arrives for FIRST while active_audio is None:
+    // ComposedStack must still route it to HFP via tracks_sco_event so HFP
+    // emits DisconnectSco instead of leaking the voice link.
+    let sco_handle = ConnHandle::new(0x105).unwrap();
+    let late_sco = bt_classic_core::Event::ScoConnected {
+        handle: sco_handle,
+        acl_handle: handle(),
+        addr: FIRST,
+        link_type: bt_classic_core::ScoLinkType::Esco,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(late_sco, None))
+        .unwrap();
+    fixture.fake.sco_disconnects.clear();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(
+        fixture.fake.sco_disconnects,
+        vec![sco_handle],
+        "expected DisconnectSco for abandoned HFP voice link"
+    );
+
+    // Same-link dual-audio case: HFP abandons an in-flight SCO on FIRST and
+    // closes its DLC, then HSP opens its DLC on the same link FIRST
+    // (active_audio = Some(Slot::Hsp)). The late ScoConnected on FIRST must go
+    // only to HFP (which disconnects it), not to HSP.
+    open_dlc(&mut fixture, (HFP_CHANNEL << 1) | 1);
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(sco_req.clone(), None))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(fixture.fake.sco_accepts, 2);
+    close_dlc(&mut fixture, (HFP_CHANNEL << 1) | 1);
+    open_dlc(&mut fixture, (HSP_CHANNEL << 1) | 1);
+    for _ in 0..10_000 {
+        if fixture.stack.hsp().unwrap().poll_event().is_none() {
+            break;
+        }
+    }
+
+    let sco_handle2 = ConnHandle::new(0x106).unwrap();
+    let late_sco2 = bt_classic_core::Event::ScoConnected {
+        handle: sco_handle2,
+        acl_handle: handle(),
+        addr: FIRST,
+        link_type: bt_classic_core::ScoLinkType::Esco,
+    };
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(late_sco2, None))
+        .unwrap();
+    fixture.fake.sco_disconnects.clear();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+    assert_eq!(
+        fixture.fake.sco_disconnects,
+        vec![sco_handle2],
+        "expected HFP to disconnect late abandoned SCO on shared link"
+    );
+    for _ in 0..10_000 {
+        let Some(event) = fixture.stack.hsp().unwrap().poll_event() else {
+            break;
+        };
+        assert!(
+            !matches!(event, bt_classic_hsp::HspEvent::AudioConnected { .. }),
+            "HSP must not adopt HFP's abandoned SCO: {event:?}"
+        );
+    }
 }

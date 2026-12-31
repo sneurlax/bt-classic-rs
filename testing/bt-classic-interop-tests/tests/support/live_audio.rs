@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
@@ -84,10 +85,19 @@ pub trait LiveAudioDevice {
     }
 }
 
+#[inline(never)]
+fn connect_link(path: &Path, host_config: HostConfig) -> Result<Box<HciLink>, String> {
+    let stream = UnixStream::connect(path)
+        .map_err(|error| format!("connect to peer HCI socket: {error}"))?;
+    HciLink::new(stream, DefaultHost::new(host_config))
+        .map(Box::new)
+        .map_err(|error| format!("wrap HCI socket: {error}"))
+}
+
 /// A spawned peer, our HCI link, and one audio-profile facade.
 pub struct LiveAudioSession<D: LiveAudioDevice> {
     pub peer: Peer,
-    pub link: HciLink,
+    pub link: Box<HciLink>,
     pub clock: Clock,
     pub device: D,
     pub events: Vec<D::Event>,
@@ -106,7 +116,7 @@ impl<D: LiveAudioDevice> LiveAudioSession<D> {
         host_config: HostConfig,
         tuning: PeerTuning,
         device: D,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let clock = Clock::new();
         let mut peer = Peer::spawn(PeerOptions {
             role: peer_role,
@@ -120,10 +130,7 @@ impl<D: LiveAudioDevice> LiveAudioSession<D> {
         .map_err(|error| format!("spawn peer: {error}"))?;
         peer.wait_ready(READY_TIMEOUT)?;
 
-        let stream = UnixStream::connect(peer.socket_path())
-            .map_err(|error| format!("connect to peer HCI socket: {error}"))?;
-        let mut link = HciLink::new(stream, DefaultHost::new(host_config))
-            .map_err(|error| format!("wrap HCI socket: {error}"))?;
+        let mut link = connect_link(peer.socket_path(), host_config)?;
         link.stack.init(clock.now());
         wait_initialized(&mut link, &clock, INIT_TIMEOUT)?;
         link.stack
@@ -136,7 +143,7 @@ impl<D: LiveAudioDevice> LiveAudioSession<D> {
         peer.signal_rust_ready()
             .map_err(|error| format!("signal rust ready: {error}"))?;
 
-        Ok(Self {
+        Ok(Box::new(Self {
             peer,
             link,
             clock,
@@ -144,7 +151,7 @@ impl<D: LiveAudioDevice> LiveAudioSession<D> {
             events: Vec::new(),
             pending_sco: PendingSco::new(false),
             handle: None,
-        })
+        }))
     }
 
     /// The current time used by the profile.

@@ -78,7 +78,12 @@ impl RfcommObexAction<'_> {
             Self::Listen {
                 handle,
                 server_channel,
-            } => rfcomm.listen(now, handle, server_channel),
+            } => {
+                if rfcomm.handle().is_some_and(|current| current != handle) {
+                    return Ok(());
+                }
+                rfcomm.listen(now, handle, server_channel)
+            }
             Self::Connect {
                 handle,
                 server_channel,
@@ -112,6 +117,11 @@ impl RfcommObexAction<'_> {
 pub trait ObexActionSource {
     /// Returns the next queued action.
     fn poll_obex_action(&mut self) -> Option<ObexAction<'_>>;
+
+    /// Removes and returns the next queued RFCOMM `Listen` action, if any.
+    fn poll_rfcomm_listen(&mut self) -> Option<(ConnHandle, ServerChannel)> {
+        None
+    }
 
     /// Reports the result of the most recent RFCOMM `Send`.
     ///

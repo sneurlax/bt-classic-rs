@@ -38,6 +38,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
     }
 
     /// Starts discovery to the peer at `addr`.
+    ///
+    /// Only the ACL link to `addr` is used. The search starts when that link is
+    /// up; [`Self::flush`] looks for it. Until then a listening core still
+    /// serves other devices, and the first one that opens the profile's channel
+    /// ends the request. [`HfpEvent::Error`] reports that the RFCOMM session is
+    /// in use on another link.
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
         self.engine.connect(now, addr)
     }
@@ -67,11 +73,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
     /// this before calling.
     pub fn handle_rfcomm_event(&mut self, now: Instant, event: &RfcommEvent<'_>) {
         match event {
-            RfcommEvent::ChannelOpened { .. }
-                if !matches!(
-                    self.engine.state(),
-                    HfpState::Connecting | HfpState::Listening
-                ) =>
+            RfcommEvent::ChannelOpened { handle, .. }
+                if !self.engine.can_accept_channel(*handle) =>
             {
                 return;
             }
@@ -102,11 +105,20 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HfpCore<'a, SCO_PACKET, E
         self.engine.poll_event()
     }
 
-    /// Flushes queued AT lines into `rfcomm`.
+    /// Returns whether `event` is a synchronous-link event owned by this core's
+    /// active, in-flight, or abandoned voice link.
+    #[must_use]
+    pub fn tracks_sco_event(&self, event: &Event<'_>) -> bool {
+        self.engine.tracks_sco_event(event)
+    }
+
+    /// Flushes queued AT lines into `rfcomm`, and starts a `connect` that waits
+    /// if the link of its device is up.
     pub fn flush<const D: usize, const T: usize, const R: usize, const E: usize>(
         &mut self,
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) {
+        self.engine.find_target(rfcomm);
         self.engine.flush_at(rfcomm);
     }
 

@@ -720,10 +720,11 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
                     return Ok(());
                 }
                 LinkEvent::Disconnected { handle, reason } => {
+                    self.discovery.link_down(handle);
                     if self.handle == Some(handle) || self.handle.is_none() {
                         let _ = self.avdtp.handle_core_event(now, event);
                         self.drain_avdtp();
-                        self.reset_link();
+                        self.clear_connection_state();
                         self.emit(A2dpEvent::Disconnected { handle, reason });
                     }
                     return Ok(());
@@ -1145,8 +1146,12 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
             avdtp::Event::ProtocolError { error } => self.fail(Error::Malformed(error)),
             avdtp::Event::Disconnected { .. } => {
                 // The facade emits `Disconnected` once from the ACL link event;
-                // the session has already reset its own state.
-                self.reset_link();
+                // the session has already reset its own state. Abort any active
+                // SDP discovery so a later link can still run one.
+                if let Some(handle) = self.handle {
+                    self.discovery.abort(handle);
+                }
+                self.clear_connection_state();
             }
             _ => {}
         }
@@ -1458,11 +1463,6 @@ impl<'a, const MEDIA_LEN: usize> A2dpSource<'a, MEDIA_LEN> {
         self.initiated = false;
         self.remote_record = None;
         self.state = SourceState::Idle;
-    }
-
-    fn reset_link(&mut self) {
-        self.discovery.reset();
-        self.clear_connection_state();
     }
 
     fn advance_deadline(&self, frames: usize, samples_per_frame: u32, sample_rate: u32) -> Instant {

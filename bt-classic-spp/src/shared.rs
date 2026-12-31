@@ -11,7 +11,8 @@
 //! stack disables `auto_accept` and routes inbound DLCs by server channel).
 
 use bt_classic_core::{
-    Event, HostOps, L2capAction, LinkEvent, SecurityState, sdp::SdpProbe, sdp::SdpProbeOutcome,
+    Event, HostOps, L2capAction, Link, LinkEvent, SecurityState, sdp::SdpProbe,
+    sdp::SdpProbeOutcome,
 };
 use bt_classic_rfcomm::{MAX_DATA_EVENT, RfcommEvent, RfcommSession, ServerChannel, frame};
 use bt_core::collections::Deque;
@@ -93,7 +94,10 @@ pub struct SppCore<const MAX_EVENTS: usize = 16> {
     dlci: Option<u8>,
     requested: Option<u8>,
     listening: bool,
-    connect_requested: bool,
+    /// The device that a `connect` waits for.
+    target: Option<BdAddr>,
+    /// Cached link for `target` when `Links` was full on arrival.
+    target_link: Option<Link>,
     direct_channel: Option<ServerChannel>,
     awaiting_security: bool,
     security: SecurityState,
@@ -122,7 +126,8 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
             dlci: None,
             requested: None,
             listening: false,
-            connect_requested: false,
+            target: None,
+            target_link: None,
             direct_channel: None,
             awaiting_security: false,
             security: SecurityState::NONE,
@@ -153,10 +158,14 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         self.handle
     }
 
-    /// Returns the peer address, once known.
+    /// Returns the address of the peer, or of the device that a `connect` waits
+    /// for.
     #[must_use]
     pub const fn peer_addr(&self) -> Option<BdAddr> {
-        self.addr
+        match self.target {
+            Some(addr) => Some(addr),
+            None => self.addr,
+        }
     }
 
     /// Returns the open RFCOMM DLCI.
@@ -215,6 +224,14 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
     }
 
     /// Connects to the Serial Port service at `addr`.
+    ///
+    /// Only the ACL link to `addr` is used. If it is not up yet, the request
+    /// waits for it. Until then a listening server still serves other devices,
+    /// and the first one that opens the serial port ends the request.
+    ///
+    /// Returns [`bt_classic_rfcomm::Error::UnexpectedState`] if `rfcomm` is in
+    /// use on another link. [`SppEvent::Error`] reports that for a request that
+    /// had to wait.
     pub fn connect<const D: usize, const T: usize, const R: usize, const E: usize>(
         &mut self,
         now: Instant,
@@ -252,24 +269,81 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         ) {
             return Err(Error::UnexpectedState);
         }
-        self.addr = Some(addr);
-        self.connect_requested = true;
+        self.target = Some(addr);
+        self.target_link = None;
         self.direct_channel = channel;
-        match self.handle {
-            Some(handle) => {
-                if !self.security_satisfied() {
-                    self.require_security();
-                    return Ok(());
-                }
-                self.connect_requested = false;
-                match self.direct_channel.take() {
-                    Some(channel) => self.begin_rfcomm(handle, channel, rfcomm),
-                    None => self.begin_discovery(handle),
-                }
+        let link = rfcomm.link(addr).or_else(|| {
+            if !addr.is_null() && self.addr == Some(addr) {
+                self.handle.map(|handle| Link {
+                    handle,
+                    addr,
+                    security: self.security,
+                })
+            } else {
+                None
+            }
+        });
+        match link {
+            Some(link) => {
+                self.target_link = Some(link);
+                self.serve_target(link, rfcomm)
             }
             None => {
                 self.state = SppState::WaitingForLink;
                 Ok(())
+            }
+        }
+    }
+
+    /// Starts the `connect` that waits if the link of its device is up already.
+    fn find_target<const D: usize, const T: usize, const R: usize, const E: usize>(
+        &mut self,
+        rfcomm: &mut RfcommSession<D, T, R, E>,
+    ) {
+        if (self.state == SppState::WaitingForLink
+            || self.target != self.addr
+            || rfcomm.handle() != self.handle)
+            && let Some(link) = self.target.and_then(|addr| {
+                rfcomm
+                    .link(addr)
+                    .or_else(|| self.target_link.filter(|link| link.addr == addr))
+                    .or_else(|| {
+                        if !addr.is_null() && self.addr == Some(addr) {
+                            self.handle.map(|handle| Link {
+                                handle,
+                                addr,
+                                security: self.security,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+            })
+        {
+            self.target_link = Some(link);
+            if let Err(error) = self.serve_target(link, rfcomm) {
+                self.emit(QueuedEvent::Error(error));
+            }
+        }
+    }
+
+    /// Starts the `connect` that waits for the device on `link`.
+    fn serve_target<const D: usize, const T: usize, const R: usize, const E: usize>(
+        &mut self,
+        link: Link,
+        rfcomm: &mut RfcommSession<D, T, R, E>,
+    ) -> Result<(), Error> {
+        let own = self.listening.then_some(self.config.server_channel);
+        match rfcomm.move_to(link.handle, own) {
+            Ok(()) => self.use_link(link, rfcomm),
+            // The next call of `find_target` tries again.
+            Err(bt_classic_rfcomm::Error::WouldBlock) => {
+                self.state = SppState::WaitingForLink;
+                Ok(())
+            }
+            Err(error) => {
+                self.end_attempt();
+                Err(error.into())
             }
         }
     }
@@ -388,7 +462,8 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
         self.now = now;
-        self.connect_requested = false;
+        self.target = None;
+        self.target_link = None;
         self.direct_channel = None;
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
@@ -406,18 +481,8 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
                     reason: Status::CONNECTION_TERMINATED_BY_LOCAL_HOST,
                 });
             }
-        } else if self.listening && self.handle.is_some() {
-            self.state = if self.awaiting_security {
-                SppState::WaitingForSecurity
-            } else {
-                SppState::Listening
-            };
-        } else if self.handle.is_some() {
-            self.state = SppState::Idle;
-        } else if self.listening {
-            self.state = SppState::WaitingForLink;
         } else {
-            self.state = SppState::Idle;
+            self.state = self.resting_state();
         }
         match result {
             Ok(()) => Ok(()),
@@ -425,6 +490,16 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
             | Err(bt_classic_rfcomm::Error::NotFound) => Ok(()),
             Err(error) => Err(Error::Rfcomm(error)),
         }
+    }
+
+    /// Starts a `connect` that had to wait for `rfcomm` to close a channel.
+    ///
+    /// Call this before [`Self::poll_action`].
+    pub fn flush<const D: usize, const T: usize, const R: usize, const E: usize>(
+        &mut self,
+        rfcomm: &mut RfcommSession<D, T, R, E>,
+    ) {
+        self.find_target(rfcomm);
     }
 
     /// Returns the next queued SDP action.
@@ -510,20 +585,44 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
 
         if let Some(link) = event.link() {
             match link {
-                LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr, rfcomm)?,
-                LinkEvent::Disconnected { handle, .. } => {
-                    if self.handle.is_none() || self.handle == Some(handle) {
+                LinkEvent::Connected { handle, addr } => {
+                    let link = Link {
+                        handle,
+                        addr,
+                        security: SecurityState::NONE,
+                    };
+                    self.on_link(link, rfcomm)?;
+                }
+                LinkEvent::Disconnected { handle, reason } => {
+                    self.discovery.link_down(handle);
+                    if self.target_link.is_some_and(|link| link.handle == handle) {
+                        self.target_link = None;
+                    }
+                    if self.handle == Some(handle) {
+                        let aborting_connect = self.state == SppState::Discovering
+                            || self.requested.is_some()
+                            || (self.target.is_some() && self.target == self.addr);
+                        if self.session_active || aborting_connect {
+                            self.emit(QueuedEvent::Disconnected { handle, reason });
+                        }
                         self.reset_link();
                     }
                 }
                 LinkEvent::SecurityState { handle, state } => {
+                    if let Some(cached) = self
+                        .target_link
+                        .as_mut()
+                        .filter(|link| link.handle == handle)
+                    {
+                        cached.security = state;
+                    }
                     self.on_security(handle, state, rfcomm)?
                 }
                 LinkEvent::SecurityRequired {
                     handle,
                     requirements,
                 } => {
-                    if self.handle.is_some() && self.handle != Some(handle) {
+                    if self.handle != Some(handle) {
                         return Ok(());
                     }
                     self.awaiting_security = true;
@@ -642,18 +741,46 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         None
     }
 
-    fn on_connected<const D: usize, const T: usize, const R: usize, const E: usize>(
+    /// Uses `link` if a `connect` waits for its device, or if there is no other
+    /// link for the server.
+    fn on_link<const D: usize, const T: usize, const R: usize, const E: usize>(
         &mut self,
-        handle: ConnHandle,
-        addr: BdAddr,
+        link: Link,
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
-        if self.handle.is_some() {
+        if self.target == Some(link.addr) {
+            let link = rfcomm.link(link.addr).unwrap_or(link);
+            self.target_link = Some(link);
+            if let Err(error) = self.serve_target(link, rfcomm) {
+                self.emit(QueuedEvent::Error(error));
+            }
             return Ok(());
         }
-        self.handle = Some(handle);
-        if self.addr.is_none() {
-            self.addr = Some(addr);
+        if self.handle.is_some()
+            || (self.target.is_some() && !self.listening)
+            || rfcomm
+                .handle()
+                .is_some_and(|current| current != link.handle)
+        {
+            return Ok(());
+        }
+        self.use_link(link, rfcomm)
+    }
+
+    fn use_link<const D: usize, const T: usize, const R: usize, const E: usize>(
+        &mut self,
+        link: Link,
+        rfcomm: &mut RfcommSession<D, T, R, E>,
+    ) -> Result<(), Error> {
+        if self.handle != Some(link.handle) {
+            if let Some(old_handle) = self.handle {
+                self.discovery.abort(old_handle);
+            }
+            self.handle = Some(link.handle);
+            self.addr = Some(link.addr);
+            self.security = link.security;
+            // Security requested for another link does not count for this one.
+            self.awaiting_security = false;
         }
         if !self.security_satisfied() {
             self.require_security();
@@ -668,14 +795,69 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         state: SecurityState,
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        // The state of another link says nothing about the next one.
+        if self.handle != Some(handle) {
             return Ok(());
         }
         self.security = state;
         if self.awaiting_security && self.security_satisfied() {
             self.awaiting_security = false;
             if !self.session_active {
-                self.link_ready(rfcomm)?;
+                let had_target = self.target.is_some() && self.target == self.addr;
+                if rfcomm.handle() != Some(handle) {
+                    if had_target {
+                        if self.target_link.is_none() {
+                            self.target_link = self.addr.map(|addr| Link {
+                                handle,
+                                addr,
+                                security: self.security,
+                            });
+                        }
+                        self.state = SppState::WaitingForLink;
+                    } else if self.listening {
+                        self.handle = None;
+                        self.addr = None;
+                        self.security = SecurityState::NONE;
+                        self.state = self.resting_state();
+                    }
+                    return Ok(());
+                }
+                if let Err(error) = self.link_ready(rfcomm) {
+                    if matches!(error, Error::Rfcomm(bt_classic_rfcomm::Error::WouldBlock)) {
+                        if had_target {
+                            self.target = self.addr;
+                            if self.target_link.is_none() {
+                                self.target_link = self.addr.map(|addr| Link {
+                                    handle,
+                                    addr,
+                                    security: self.security,
+                                });
+                            }
+                            self.state = SppState::WaitingForLink;
+                        } else if self.listening {
+                            if rfcomm.handle() != Some(handle) {
+                                self.handle = None;
+                                self.addr = None;
+                                self.security = SecurityState::NONE;
+                            }
+                            self.state = self.resting_state();
+                        }
+                        return Ok(());
+                    }
+                    if had_target {
+                        self.end_attempt();
+                        self.emit(QueuedEvent::Error(error));
+                    } else if self.listening && rfcomm.handle() != Some(handle) {
+                        // Another profile moved the shared RFCOMM session while
+                        // we waited for security on this link.
+                        self.handle = None;
+                        self.addr = None;
+                        self.security = SecurityState::NONE;
+                        self.state = self.resting_state();
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
         }
         Ok(())
@@ -694,14 +876,19 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
                 self.state = SppState::Listening;
             }
         }
-        if self.connect_requested {
-            self.connect_requested = false;
-            match self.direct_channel.take() {
-                Some(channel) => self.begin_rfcomm(handle, channel, rfcomm)?,
-                None => self.begin_discovery(handle)?,
-            }
+        if self.target.is_none() {
+            return Ok(());
         }
-        Ok(())
+        if self.target != self.addr {
+            self.state = SppState::WaitingForLink;
+            return Ok(());
+        }
+        self.target = None;
+        self.target_link = None;
+        match self.direct_channel.take() {
+            Some(channel) => self.begin_rfcomm(handle, channel, rfcomm),
+            None => self.begin_discovery(handle),
+        }
     }
 
     fn begin_discovery(&mut self, handle: ConnHandle) -> Result<(), Error> {
@@ -718,6 +905,17 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
     ) -> Result<(), Error> {
         self.state = SppState::Connecting;
         if let Err(error) = rfcomm.connect(self.now, handle, server_channel) {
+            if error == bt_classic_rfcomm::Error::WouldBlock {
+                self.target = self.addr;
+                self.target_link = self.addr.map(|addr| Link {
+                    handle,
+                    addr,
+                    security: self.security,
+                });
+                self.direct_channel = Some(server_channel);
+                self.state = SppState::WaitingForLink;
+                return Ok(());
+            }
             self.end_attempt();
             return Err(error.into());
         }
@@ -731,12 +929,24 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
 
     /// Leaves an outgoing connection attempt that failed before it had a DLC.
     fn end_attempt(&mut self) {
+        self.target = None;
+        self.target_link = None;
+        self.direct_channel = None;
         self.requested = None;
-        self.state = if self.listening {
+        self.state = self.resting_state();
+    }
+
+    /// The state without a data channel or an attempt to open one.
+    fn resting_state(&self) -> SppState {
+        if self.target.is_some() || (self.listening && self.handle.is_none()) {
+            SppState::WaitingForLink
+        } else if self.listening && self.awaiting_security {
+            SppState::WaitingForSecurity
+        } else if self.listening {
             SppState::Listening
         } else {
             SppState::Idle
-        };
+        }
     }
 
     fn on_record<const D: usize, const T: usize, const R: usize, const E: usize>(
@@ -747,11 +957,23 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         let Some(handle) = self.handle else {
             return Ok(());
         };
-        if self.dlci.is_some() || matches!(self.state, SppState::Connected) {
+        if self.dlci.is_some()
+            || !matches!(
+                self.state,
+                SppState::Discovering | SppState::WaitingForSecurity
+            )
+        {
             return Ok(());
         }
-        let channel = info.server_channel.ok_or(Error::NotFound)?;
-        self.begin_rfcomm(handle, channel, rfcomm)
+        let Some(channel) = info.server_channel else {
+            self.end_attempt();
+            self.emit(QueuedEvent::Error(Error::NotFound));
+            return Ok(());
+        };
+        if let Err(error) = self.begin_rfcomm(handle, channel, rfcomm) {
+            self.emit(QueuedEvent::Error(error));
+        }
+        Ok(())
     }
 
     fn security_satisfied(&self) -> bool {
@@ -776,21 +998,19 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
     }
 
     fn reset_link(&mut self) {
-        self.discovery.reset();
         self.handle = None;
-        self.addr = None;
+        // A `connect` to another device still waits for its link.
+        if self.target == self.addr.take() {
+            self.target = None;
+            self.target_link = None;
+            self.direct_channel = None;
+        }
         self.dlci = None;
         self.requested = None;
-        self.connect_requested = false;
-        self.direct_channel = None;
         self.awaiting_security = false;
         self.security = SecurityState::NONE;
         self.session_active = false;
-        self.state = if self.listening {
-            SppState::WaitingForLink
-        } else {
-            SppState::Idle
-        };
+        self.state = self.resting_state();
     }
 
     fn rfcomm_step(event: RfcommEvent<'_>, data: &mut [u8; MAX_DATA_EVENT]) -> RfcommStep {
@@ -822,7 +1042,9 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
     }
 
     fn on_channel_opened(&mut self, handle: ConnHandle, dlci: u8) {
-        if self.handle.is_some() && self.handle != Some(handle) {
+        if self.handle.is_some_and(|current| current != handle)
+            || (self.handle.is_none() && self.target.is_some() && !self.listening)
+        {
             return;
         }
         if let Some(current) = self.dlci {
@@ -833,11 +1055,14 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
             self.emit(QueuedEvent::Error(Error::NoResources));
             return;
         }
+        self.discovery.abort(handle);
         self.handle = Some(handle);
         self.dlci = Some(dlci);
         self.requested = None;
         self.session_active = true;
-        self.connect_requested = false;
+        self.target = None;
+        self.target_link = None;
+        self.direct_channel = None;
         self.state = SppState::Connected;
         let Some(server_channel) = ServerChannel::new(frame::server_channel(dlci)) else {
             return;
@@ -866,6 +1091,12 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         if !is_data_dlc && !refused && !mux_closed {
             return;
         }
+        // The session may have moved on to another link.
+        if self.handle.is_some_and(|current| current != handle)
+            || (self.handle.is_none() && self.target.is_some())
+        {
+            return;
+        }
         let handle = self.handle.unwrap_or(handle);
         let was_active = self.session_active || refused;
         self.requested = None;
@@ -874,15 +1105,7 @@ impl<const MAX_EVENTS: usize> SppCore<MAX_EVENTS> {
         if was_active {
             self.emit(QueuedEvent::Disconnected { handle, reason });
         }
-        if self.handle.is_some() && self.listening {
-            self.state = SppState::Listening;
-        } else if self.handle.is_some() {
-            self.state = SppState::Idle;
-        } else if self.listening {
-            self.state = SppState::WaitingForLink;
-        } else {
-            self.state = SppState::Idle;
-        }
+        self.state = self.resting_state();
     }
 
     fn queue_data(&mut self, handle: ConnHandle, dlci: u8, bytes: &[u8]) {

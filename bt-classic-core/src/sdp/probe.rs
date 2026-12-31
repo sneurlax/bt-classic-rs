@@ -206,12 +206,19 @@ impl<T: Copy, C: Copy> SdpProbe<T, C> {
         self.discovery.owns_transaction(handle)
     }
 
-    /// Abandons an active discovery and queues a channel close.
+    /// Abandons an active discovery and closes its channel, as described for
+    /// [`Discovery::abort`].
     pub fn abort(&mut self, handle: ConnHandle) {
         self.discovery.abort(handle);
     }
 
-    /// Resets discovery without queueing an action.
+    /// Forgets the link `handle`, which went down, as described for
+    /// [`Discovery::link_down`].
+    pub fn link_down(&mut self, handle: ConnHandle) {
+        self.discovery.link_down(handle);
+    }
+
+    /// Resets discovery on every link without queueing an action.
     pub fn reset(&mut self) {
         self.discovery.reset();
     }

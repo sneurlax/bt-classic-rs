@@ -58,12 +58,18 @@ and reports the advertised profile version.
 5. Call `close` to close only the data channel, or `disconnect` to tear down
    the RFCOMM multiplexer and the L2CAP channel.
 
-If `connect` or `listen` is called before the ACL connection exists, the facade
-waits for `Event::Connected`. If the link does not satisfy the configured
-security requirements, the facade emits `SppEvent::SecurityRequired` and waits
-for the core's security state to satisfy `SppConfig::security` before starting
-SDP, RFCOMM, or accepting an inbound connection. A `disconnect` ends the
-`connect` that waits; `listen` stays in force.
+The facade follows one ACL link at a time. `connect` uses only the link of the
+device that it names, and waits for that link if it is not up yet. If the facade
+follows another link and has no channel there, it moves. `listen` serves the
+first device that connects, until its link ends. A server serves other devices
+also while a `connect` waits, and the first one that opens the serial port ends
+the request.
+
+If the link does not satisfy the configured security requirements, the facade
+emits `SppEvent::SecurityRequired` and waits for the core's security state to
+satisfy `SppConfig::security` before starting SDP, RFCOMM, or accepting an
+inbound connection. Every ACL link has to meet the requirements again. A
+`disconnect` ends the `connect` that waits; `listen` stays in force.
 
 ### Shared RFCOMM
 

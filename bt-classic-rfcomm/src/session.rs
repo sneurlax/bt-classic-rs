@@ -12,10 +12,11 @@ use bt_core::{debug, info, warn};
 
 use bt_classic_core::{
     ChannelDirection, ChannelId, ConnectionResult, CoreEventHandler, Event, L2capAction,
-    L2capChannelParams, L2capEvent, LinkEvent, OwnerId, PsmPolicy, Registrar, Timeline,
+    L2capChannelParams, L2capEvent, Link, LinkEvent, Links, OwnerId, PsmPolicy, Registrar,
+    Timeline,
 };
 use bt_core::collections::{Deque, Vec};
-use bt_core::{ConnHandle, Duration, Instant, Status};
+use bt_core::{BdAddr, ConnHandle, Duration, Instant, Status};
 
 use crate::error::{Error, FrameError};
 use crate::frame::{self, Frame, FrameType, ServerChannel};
@@ -59,11 +60,14 @@ const ACTION_DATA_LEN: usize = MAX_DATA_BYTES + CONTROL_RESERVE * MAX_CONTROL_FR
 const CREDIT_FRAME_LEN: usize = 5;
 const MAX_CONTROL_FRAME: usize = mcc::MAX_VALUE_LEN + MAX_FRAME_OVERHEAD + 2;
 
+/// Maximum number of unanswered L2CAP connect requests tracked across links.
+const MAX_ABANDONED: usize = 8;
 /// Maximum number of L2CAP channels tracked while closing concurrently.
-const MAX_CLOSING: usize = 4;
+const MAX_CLOSING: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClosingChannel {
+    handle: Option<ConnHandle>,
     cid: ChannelId,
     sent: bool,
 }
@@ -426,6 +430,7 @@ pub struct RfcommSession<
 > {
     config: RfcommConfig,
     now: Instant,
+    links: Links,
     handle: Option<ConnHandle>,
     cid: Option<ChannelId>,
     role: Option<RfcommRole>,
@@ -436,9 +441,9 @@ pub struct RfcommSession<
     peer_l2cap_mtu: u16,
     local_frame_size: u16,
     server_channels: u32,
-    /// Requests for an L2CAP channel that `disconnect` gave up on and that have
-    /// no answer yet.
-    abandoned: u8,
+    /// The links of the L2CAP channels that `disconnect` gave up on while they
+    /// had no answer yet, one entry for each request.
+    abandoned: Vec<ConnHandle, MAX_ABANDONED>,
     /// Whether the current `WaitL2cap` connect action has already been handed
     /// out by `poll_action`.
     connect_sent: bool,
@@ -2205,5 +2210,34 @@ mod tests {
             a.connect(Instant::ZERO, handle(1), server(5)),
             Err(Error::UnexpectedState)
         );
+    }
+
+    #[test]
+    fn a_multiplexer_without_a_channel_does_not_hold_the_session() {
+        // Either side can be the one that moves.
+        for initiator in [true, false] {
+            let (mut a, mut b) = connected(config());
+            let (first, second) = if initiator {
+                (&mut a, &mut b)
+            } else {
+                (&mut b, &mut a)
+            };
+            let own = first.is_listening(server(3)).then_some(server(3));
+            let next = handle(2);
+            assert_eq!(first.move_to(next, own), Err(Error::UnexpectedState));
+
+            second.close(6).unwrap();
+            settle(first, second);
+            assert_eq!(first.move_to(next, own), Err(Error::WouldBlock));
+            carry(first, second);
+            assert!(matches!(
+                second.poll_action(),
+                Some(L2capAction::Disconnect { .. })
+            ));
+            first
+                .handle_core_event(Instant::ZERO, &l2cap_closed(0x40))
+                .unwrap();
+            assert_eq!(first.move_to(next, own), Ok(()));
+        }
     }
 }

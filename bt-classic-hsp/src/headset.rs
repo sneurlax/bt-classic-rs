@@ -36,10 +36,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> HspHeadset<'a, SCO_PACKET
 
     /// Connects to the Audio Gateway at `addr`.
     ///
-    /// SDP discovery starts as soon as the ACL handle is known through
-    /// [`Event::Connected`](bt_classic_core::Event::Connected).
+    /// Only the ACL link to `addr` is used. SDP discovery starts as soon as
+    /// [`Event::Connected`](bt_classic_core::Event::Connected) reports it.
     pub fn connect(&mut self, now: Instant, addr: BdAddr) -> Result<(), Error> {
-        self.engine.connect(now, addr)
+        self.engine.connect(now, addr)?;
+        self.engine.find_target(&mut self.rfcomm);
+        Ok(())
     }
 
     /// Starts accepting an Audio-Gateway-initiated service-level connection on

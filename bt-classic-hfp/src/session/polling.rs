@@ -27,9 +27,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 let action = self.control.pop_front()?;
                 Some(match action {
                     ControlAction::Setup { handle, params } => {
+                        self.sco_cmd_sent = true;
                         HfpAction::SetupSco { handle, params }
                     }
                     ControlAction::Accept { handle, params } => {
+                        self.sco_cmd_sent = true;
                         HfpAction::AcceptSco { handle, params }
                     }
                     ControlAction::Reject { handle, reason } => {
@@ -72,6 +74,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         &mut self,
         rfcomm: &mut RfcommSession<D, T, R, E>,
     ) -> Option<ActionKind> {
+        self.find_target(rfcomm);
         self.flush_at(rfcomm);
         self.own_action_kind()
             .or_else(|| rfcomm.has_action().then_some(ActionKind::Rfcomm))
@@ -115,7 +118,14 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.now = now;
         if let Some(link) = event.link() {
             return match link {
-                LinkEvent::Connected { handle, addr } => self.on_connected(handle, addr, rfcomm),
+                LinkEvent::Connected { handle, addr } => {
+                    let link = Link {
+                        handle,
+                        addr,
+                        security: SecurityState::NONE,
+                    };
+                    self.on_link(link, rfcomm)
+                }
                 LinkEvent::Disconnected { handle, reason } => self.on_disconnected(handle, reason),
                 LinkEvent::SecurityState { handle, state } => {
                     self.on_security(handle, state, rfcomm)
@@ -124,6 +134,9 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                     handle,
                     requirements,
                 } => {
+                    if self.handle != Some(handle) {
+                        return Ok(());
+                    }
                     self.awaiting_security = true;
                     self.emit(HfpEvent::SecurityRequired {
                         handle,
@@ -168,7 +181,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if self.is_sdp_input(event) {
             match self.discovery.handle_event(event) {
                 Ok(SdpProbeOutcome::Complete { info, .. }) => {
-                    if self.role == HfpRole::HandsFree {
+                    // The peer may have opened the channel in the meantime.
+                    // The exchange on it says more than the record.
+                    if self.role == HfpRole::HandsFree
+                        && self.dlci.is_none()
+                        && self.state == HfpState::Discovering
+                    {
                         self.peer_profile_version = info.profile_version;
                         self.peer_features = info.features;
                         if info.profile_version != 0
@@ -192,9 +210,12 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                     }
                     if let Some(handle) = self.handle
                         && self.dlci.is_none()
+                        && self.state == HfpState::Discovering
                     {
                         let channel = info.server_channel.unwrap_or(self.config.server_channel);
-                        self.begin_rfcomm(handle, channel, rfcomm)?;
+                        if let Err(error) = self.begin_rfcomm(handle, channel, rfcomm) {
+                            self.emit(HfpEvent::Error(error));
+                        }
                     }
                 }
                 Ok(SdpProbeOutcome::Record { .. } | SdpProbeOutcome::Ignored) => {}

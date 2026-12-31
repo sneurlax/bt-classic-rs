@@ -136,6 +136,12 @@ tunes that session; the profile crates' own RFCOMM configurations are ignored on
 this path. `ComposedStack::disconnect_rfcomm` tears down the whole shared
 session, so it affects every RFCOMM profile at once.
 
+The RFCOMM profiles share one link: the first one that comes up, until it ends.
+A `connect` to a device on another link moves the session there only if no other
+profile listens or has a channel on it. Otherwise the request ends, and the
+profile reports `Error`. SPP returns the error instead if the link is up
+already.
+
 See [`ARCHITECTURE.md`](ARCHITECTURE.md#multi-profile-composition) for the
 composition contract, [`API.md`](API.md#composed-stack-bt-classic-stack) for a
 conceptual map of the composed-stack API (exact signatures are in the crate

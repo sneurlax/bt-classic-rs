@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
@@ -112,22 +113,23 @@ fn host_config(wideband: bool, local_audio_gateway: bool) -> HostConfig {
 /// `HfpEvent`, and the core event type, so the harness can drive either
 /// direction.
 enum HfpEndpoint {
-    Agent(DefaultHfpAudioGateway<'static>),
-    HandsFree(DefaultHfpHandsFree<'static>),
+    Agent(Box<DefaultHfpAudioGateway<'static>>),
+    HandsFree(Box<DefaultHfpHandsFree<'static>>),
 }
 
 impl HfpEndpoint {
+    #[inline(never)]
     fn new(config: HfpConfig, audio_gateway: bool) -> Result<Self, HfpError> {
         if audio_gateway {
-            Ok(Self::Agent(DefaultHfpAudioGateway::new(
+            Ok(Self::Agent(Box::new(DefaultHfpAudioGateway::new(
                 config,
                 shared_pcm::pcm_i16(),
-            )?))
+            )?)))
         } else {
-            Ok(Self::HandsFree(DefaultHfpHandsFree::new(
+            Ok(Self::HandsFree(Box::new(DefaultHfpHandsFree::new(
                 config,
                 shared_pcm::pcm_i16(),
-            )?))
+            )?)))
         }
     }
 
@@ -290,12 +292,31 @@ impl HfpEndpoint {
     }
 }
 
+#[inline(never)]
+fn connect_link(path: &Path, config: HostConfig) -> Result<Box<HciLink>, String> {
+    let stream = UnixStream::connect(path)
+        .map_err(|error| format!("connect to peer HCI socket: {error}"))?;
+    HciLink::new(stream, DefaultHost::new(config))
+        .map(Box::new)
+        .map_err(|error| format!("wrap HCI socket: {error}"))
+}
+
+#[inline(never)]
+fn new_source() -> Result<Box<A2dpSource<'static>>, String> {
+    A2dpSource::new(
+        SourceConfig::default(),
+        shared_pcm::pcm_ring_i16(bt_classic_a2dp::source::DEFAULT_PCM_SAMPLES),
+    )
+    .map(Box::new)
+    .map_err(|error| format!("create source: {error:?}"))
+}
+
 /// A live peer headset plus our A2DP source and HFP facade.
 pub struct A2dpHfpHarness {
     peer: Peer,
-    link: HciLink,
+    link: Box<HciLink>,
     clock: Clock,
-    source: A2dpSource<'static>,
+    source: Box<A2dpSource<'static>>,
     hfp: HfpEndpoint,
     local_audio_gateway: bool,
     source_events: Vec<A2dpEvent>,
@@ -313,7 +334,7 @@ impl A2dpHfpHarness {
         capabilities: HfpCapabilities,
         secure: bool,
         local_audio_gateway: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let wideband = matches!(codec, HfpCodec::Msbc);
         let clock = Clock::new();
         let options = PeerOptions {
@@ -337,21 +358,14 @@ impl A2dpHfpHarness {
         .map_err(|error| format!("spawn peer: {error}"))?;
         peer.wait_ready(StdDuration::from_secs(20))?;
 
-        let stream = UnixStream::connect(peer.socket_path())
-            .map_err(|error| format!("connect to peer HCI socket: {error}"))?;
-        let mut link = HciLink::new(
-            stream,
-            DefaultHost::new(host_config(wideband, local_audio_gateway)),
-        )
-        .map_err(|error| format!("wrap HCI socket: {error}"))?;
+        let mut link = connect_link(
+            peer.socket_path(),
+            host_config(wideband, local_audio_gateway),
+        )?;
         link.stack.init(clock.now());
         a2dp::wait_initialized(&mut link, &clock, StdDuration::from_secs(10))?;
 
-        let mut source = A2dpSource::new(
-            SourceConfig::default(),
-            shared_pcm::pcm_ring_i16(bt_classic_a2dp::source::DEFAULT_PCM_SAMPLES),
-        )
-        .map_err(|error| format!("create source: {error:?}"))?;
+        let mut source = new_source()?;
         let config = if local_audio_gateway {
             HfpConfig::audio_gateway(ServerChannel::new(SERVER_CHANNEL).unwrap())
         } else {
@@ -405,7 +419,7 @@ impl A2dpHfpHarness {
                 .map_err(|error| format!("start the HFP Audio Gateway: {error:?}"))?;
         }
 
-        let mut harness = Self {
+        let mut harness = Box::new(Self {
             peer,
             link,
             clock,
@@ -418,7 +432,7 @@ impl A2dpHfpHarness {
             phase: 0,
             codec,
             capabilities,
-        };
+        });
         harness.wait_source_state(SourceState::Streaming, StdDuration::from_secs(15))?;
         Ok(harness)
     }
@@ -727,7 +741,7 @@ impl A2dpHfpHarness {
     }
 
     /// Waits for the peer to exit and validates its combined result.
-    pub fn finish(mut self) -> Result<(), String> {
+    pub fn finish(&mut self) -> Result<(), String> {
         let deadline = StdInstant::now() + FINISH_TIMEOUT;
         loop {
             if let Err(error) = self.pump() {

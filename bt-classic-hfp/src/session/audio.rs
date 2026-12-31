@@ -157,6 +157,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
 
     pub(super) fn stop_audio(&mut self) -> Result<(), Error> {
         self.ag_await = AgAwait::None;
+        self.sco_cmd_sent = false;
         if let Some(handle) = self.sco_handle.take() {
             self.next_audio = None;
             self.sco_pending = false;
@@ -168,6 +169,62 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.sco_pending = false;
         }
         Ok(())
+    }
+
+    /// Tears down or abandons any active, pending, or unpolled audio link for
+    /// the current peer.
+    pub(super) fn abandon_audio(&mut self) {
+        let count = self.control.len();
+        for _ in 0..count {
+            let Some(action) = self.control.pop_front() else {
+                break;
+            };
+            match action {
+                ControlAction::Disconnect { .. } | ControlAction::Reject { .. } => {
+                    let _ = self.control.push_back(action);
+                }
+                ControlAction::Accept { handle, .. } => {
+                    let _ = self.control.push_back(ControlAction::Reject {
+                        handle,
+                        reason: HostRejectReason::REJECTED_DUE_TO_LIMITED_RESOURCES,
+                    });
+                }
+                ControlAction::Setup { .. } => {}
+            }
+        }
+        if self.sco_cmd_sent
+            && self.sco_handle.is_none()
+            && let Some(old_handle) = self.handle
+            && !self.abandoned_sco.iter().any(|(h, _)| *h == old_handle)
+        {
+            if self.abandoned_sco.is_full() {
+                let _ = self.abandoned_sco.remove(0);
+            }
+            let _ = self.abandoned_sco.push((old_handle, self.addr));
+        }
+        let _ = self.stop_audio();
+    }
+
+    /// Returns whether `event` is a synchronous-link event owned by this core's
+    /// active, in-flight, or abandoned voice link.
+    pub(crate) fn tracks_sco_event(&self, event: &Event<'_>) -> bool {
+        match event {
+            Event::ScoConnected {
+                handle, acl_handle, ..
+            } => {
+                self.sco_handle == Some(*handle)
+                    || self.abandoned_sco.iter().any(|(h, _)| h == acl_handle)
+                    || (self.sco_cmd_sent && self.handle == Some(*acl_handle))
+            }
+            Event::ScoConnectionFailed { addr, .. } => {
+                self.abandoned_sco.iter().any(|(_, a)| *a == Some(*addr))
+                    || (self.sco_cmd_sent && self.addr == Some(*addr))
+            }
+            Event::ScoDisconnected { handle, .. } | Event::ScoData { handle, .. } => {
+                self.sco_handle == Some(*handle)
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn on_sco_request(
@@ -230,6 +287,16 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         addr: BdAddr,
         link_type: ScoLinkType,
     ) {
+        if let Some(pos) = self
+            .abandoned_sco
+            .iter()
+            .position(|(h, _)| *h == acl_handle)
+            && (self.handle != Some(acl_handle) || !self.sco_cmd_sent)
+        {
+            let _ = self.abandoned_sco.remove(pos);
+            let _ = self.push_control(ControlAction::Disconnect { handle });
+            return;
+        }
         if self.sco_handle.is_some() || self.handle != Some(acl_handle) {
             return;
         }
@@ -243,6 +310,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         }
         self.sco_handle = Some(handle);
         self.sco_pending = false;
+        self.sco_cmd_sent = false;
         self.sco_setup_fallback = false;
         self.ag_await = AgAwait::None;
         self.next_audio = Some(self.now);
@@ -263,9 +331,21 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     }
 
     pub(super) fn on_sco_failed(&mut self, addr: BdAddr, status: Status) {
-        if self.addr.is_some() && self.addr != Some(addr) {
+        if let Some(pos) = self
+            .abandoned_sco
+            .iter()
+            .position(|(_, a)| *a == Some(addr))
+            && (self.addr != Some(addr) || !self.sco_cmd_sent)
+        {
+            let _ = self.abandoned_sco.remove(pos);
             return;
         }
+        if (self.addr != Some(addr) && !self.sco_pending)
+            || self.addr.or(self.target).is_some_and(|peer| peer != addr)
+        {
+            return;
+        }
+        self.sco_cmd_sent = false;
         if self.try_basic_setup_after_enhanced(status) {
             return;
         }
@@ -324,7 +404,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             self.state = if self.slc_established {
                 HfpState::Connected
             } else {
-                HfpState::Idle
+                self.resting_state()
             };
         }
         if let Some(acl) = self.handle {

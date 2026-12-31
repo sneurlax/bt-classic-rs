@@ -404,13 +404,15 @@ impl<
                     self.handle = Some(handle);
                 }
             }
-            Some(LinkEvent::Disconnected { .. }) => {
-                self.discovery.reset();
+            Some(LinkEvent::Disconnected { handle, .. }) if self.handle == Some(handle) => {
                 self.handle = None;
                 self.active = false;
                 self.bearer = None;
             }
             _ => {}
+        }
+        if let Some(LinkEvent::Disconnected { handle, .. }) = event.link() {
+            self.discovery.link_down(handle);
         }
         if let Some(l2cap) = event.l2cap() {
             match l2cap {
@@ -430,12 +432,10 @@ impl<
                     psm,
                     direction,
                     ..
-                } if self
-                    .discovery
-                    .on_channel_closed(handle, cid, psm, direction)
-                    .is_err() =>
-                {
-                    self.discovery.reset();
+                } => {
+                    let _ = self
+                        .discovery
+                        .on_channel_closed(handle, cid, psm, direction);
                 }
                 _ => {}
             }
@@ -988,6 +988,10 @@ impl<B: ObexBearer> MapNotificationBearerServer<B> {
 impl<B: ObexBearer> bt_classic_obex::ObexActionSource for MapNotificationBearerServer<B> {
     fn poll_obex_action(&mut self) -> Option<ObexAction<'_>> {
         MapNotificationBearerServer::poll_action(self)
+    }
+
+    fn poll_rfcomm_listen(&mut self) -> Option<(ConnHandle, ServerChannel)> {
+        self.bearer.poll_rfcomm_listen()
     }
 
     fn obex_send_complete(&mut self, result: Result<(), bt_classic_rfcomm::Error>) {

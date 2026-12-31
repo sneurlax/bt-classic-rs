@@ -487,7 +487,8 @@ impl<
 
     /// Consumes an RFCOMM event from the application's shared session.
     ///
-    /// Events for other DLCs owned by SPP or HFP are ignored.
+    /// Events for other DLCs owned by SPP or HFP are ignored. If a packet in the
+    /// event fails, those behind it are handled before the error is returned.
     pub fn handle_rfcomm_event(
         &mut self,
         core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>,
@@ -744,15 +745,15 @@ impl<
         now: Instant,
         data: &[u8],
     ) -> Result<(), Error> {
-        if self.rx_len + data.len() > PACKET {
-            self.rx_len = 0;
-            core.report_error(Error::Malformed);
-            return Ok(());
-        }
-        self.rx[self.rx_len..self.rx_len + data.len()].copy_from_slice(data);
-        self.rx_len += data.len();
-
+        let mut rest = data;
+        let mut outcome = Ok(());
         loop {
+            // The peer may send packets back to back. Each complete one leaves
+            // the buffer before the octets behind it need the room.
+            let (fits, later) = rest.split_at(rest.len().min(PACKET - self.rx_len));
+            self.rx[self.rx_len..self.rx_len + fits.len()].copy_from_slice(fits);
+            self.rx_len += fits.len();
+            rest = later;
             if self.rx_len < 3 {
                 break;
             }
@@ -774,9 +775,9 @@ impl<
             self.rx.copy_within(declared..self.rx_len, 0);
             self.rx_len -= declared;
             self.sync_state(core);
-            result?;
+            outcome = outcome.and(result);
         }
-        Ok(())
+        outcome
     }
 
     fn on_connected(
@@ -1125,6 +1126,71 @@ mod tests {
                 },
                 ..
             })
+        ));
+    }
+
+    /// Each packet fills the buffer, so there is no room for the beginning of the
+    /// next one in the same event.
+    #[test]
+    fn packets_sent_back_to_back_all_arrive() {
+        let mut stream = std::vec::Vec::new();
+        let mut buffer = [0u8; 512];
+        let connect_len = connect_packet(&mut buffer);
+        stream.extend_from_slice(&buffer[..connect_len]);
+        for number in 1..=3 {
+            let mut writer = PacketWriter::request(&mut buffer, packet::opcode::PUT).unwrap();
+            writer.add_body(&[number; 506], false).unwrap();
+            stream.extend_from_slice(writer.finish().unwrap());
+        }
+
+        for size in [1, bt_classic_rfcomm::MAX_DATA_EVENT, 1000] {
+            let mut adapter = server();
+            open_server(&mut adapter);
+            let mut received = std::vec::Vec::new();
+            let mut events = 0;
+            for part in stream.chunks(size) {
+                feed(&mut adapter, part);
+                while let Some(event) = adapter.poll_event() {
+                    events += 1;
+                    assert!(events < 100);
+                    match event {
+                        ObexEvent::Data { data, .. } => received.extend_from_slice(data),
+                        ObexEvent::Error(error) => panic!("{error} with {size} octets per event"),
+                        _ => {}
+                    }
+                }
+            }
+            assert!(received == [[1; 506], [2; 506], [3; 506]].concat());
+        }
+    }
+
+    /// The answers fill the queue, so the last `SESSION` request fails.
+    #[test]
+    fn packets_behind_a_failing_one_are_handled() {
+        let mut adapter = server();
+        open_server(&mut adapter);
+        let mut buffer = [0u8; 64];
+        let connect_len = connect_packet(&mut buffer);
+        feed(&mut adapter, &buffer[..connect_len]);
+        assert!(matches!(
+            adapter.poll_event(),
+            Some(ObexEvent::Connected { .. })
+        ));
+
+        let mut stream = [packet::opcode::SESSION, 0, 3].repeat(8);
+        stream.extend_from_slice(&[packet::opcode::ABORT, 0, 3]);
+        let result = adapter.handle_rfcomm_event(
+            Instant::ZERO,
+            &RfcommEvent::Data {
+                handle: handle(),
+                dlci: dlci(),
+                data: &stream,
+            },
+        );
+        assert_eq!(result, Err(Error::NoResources));
+        assert!(matches!(
+            adapter.poll_event(),
+            Some(ObexEvent::Request { .. })
         ));
     }
 

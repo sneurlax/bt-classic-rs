@@ -99,7 +99,8 @@ one packet, or several coalesced packets. The adapter:
 - appends bytes to a reassembly buffer bounded by the configured OBEX packet
   limit;
 - reads the three-octet big-endian packet length;
-- consumes only complete packets, looping when one event contains several;
+- consumes only complete packets, looping when one event contains several, also
+  behind one that fails;
 - holds partial headers and bodies until more bytes arrive;
 - clears the stream and reports `Error::Malformed` for a length below three,
   above the configured maximum, or beyond the buffer.

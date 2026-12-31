@@ -84,6 +84,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return Err(Error::UnexpectedState);
         }
         self.set_indicators(CallState::Incoming.apply(self.indicators))?;
+        self.call_incoming = true;
+        self.call_number = number.filter(|number| !number.is_empty());
         if self.peer_cli
             && let Some(number) = number
         {
@@ -100,7 +102,13 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         if !self.peer_cli {
             return Err(Error::UnexpectedState);
         }
-        self.send_clip(&number)
+        self.send_clip(&number)?;
+        if self.indicators.call_setup == 1
+            || (self.call_incoming && indicators::calls(self.indicators) == 1)
+        {
+            self.call_number = (!number.is_empty()).then_some(number);
+        }
+        Ok(())
     }
 
     pub(crate) fn set_call_state(&mut self, now: Instant, state: CallState) -> Result<(), Error> {

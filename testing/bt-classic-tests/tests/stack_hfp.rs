@@ -498,6 +498,16 @@ impl Harness {
             .map(|(_, line)| line.as_slice())
     }
 
+    /// Sends a command as the Hands-Free unit and returns the gateway's reply.
+    fn ask_agent(&mut self, command: &str) -> Vec<String> {
+        self.at_trace.clear();
+        self.inject_at_from_hands_free(format!("{command}\r").as_bytes());
+        self.drive();
+        self.at_lines(AtOrigin::AudioGateway)
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect()
+    }
+
     fn collect_events(&mut self) {
         while let Some(event) = self.agent.poll_event() {
             self.agent_events.push(event);
@@ -1798,4 +1808,239 @@ fn an_unsupported_codec_offer_makes_the_hands_free_re_advertise() {
         "the Hands-Free unit must re-advertise its codecs: {:?}",
         harness.at_trace
     );
+}
+
+#[test]
+fn gateway_answers_the_mandatory_queries() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+
+    assert_eq!(harness.ask_agent("AT+COPS=3,0"), ["OK"]);
+    assert_eq!(harness.ask_agent("AT+COPS= 3, 0"), ["OK"]);
+    assert_eq!(harness.ask_agent("AT+COPS=0,0"), ["ERROR"]);
+    assert_eq!(harness.ask_agent("AT+COPS?"), ["+COPS: 0", "OK"]);
+    assert_eq!(harness.ask_agent("AT+CNUM"), ["OK"]);
+
+    // HFP 1.6 section 4.27 requires an active call for AT+VTS.
+    assert_eq!(harness.ask_agent("AT+VTS=#"), ["ERROR"]);
+    assert!(
+        !harness
+            .agent_events
+            .iter()
+            .any(|event| matches!(event, HfpEvent::Dtmf { .. }))
+    );
+    assert_eq!(harness.agent.protocol_errors(), 0);
+
+    harness.agent.set_call_state(now, CallState::Held).unwrap();
+    harness.drive();
+    assert_eq!(harness.ask_agent("AT+VTS=#"), ["ERROR"]);
+    assert!(
+        !harness
+            .agent_events
+            .iter()
+            .any(|event| matches!(event, HfpEvent::Dtmf { .. }))
+    );
+
+    harness
+        .agent
+        .set_call_state(now, CallState::Active)
+        .unwrap();
+    harness.drive();
+    assert_eq!(harness.ask_agent("AT+VTS=#"), ["OK"]);
+    assert_eq!(harness.ask_agent("AT+VTS=a"), ["OK"]);
+    assert!(
+        harness
+            .agent_events
+            .iter()
+            .any(|event| matches!(event, HfpEvent::Dtmf { code: b'#', .. }))
+    );
+    assert!(
+        harness
+            .agent_events
+            .iter()
+            .any(|event| matches!(event, HfpEvent::Dtmf { code: b'A', .. }))
+    );
+    assert_eq!(harness.agent.protocol_errors(), 0);
+
+    // Malformed AT+VTS syntax is rejected as invalid.
+    assert_eq!(harness.ask_agent("AT+VTS=12"), ["ERROR"]);
+    assert_eq!(harness.agent.protocol_errors(), 1);
+
+    // Role gating: the Hands-Free unit ignores AG-only queries without
+    // answering or emitting DTMF events.
+    harness.at_trace.clear();
+    harness.hands_free_events.clear();
+    harness.inject_at_from_agent(b"AT+COPS?\rAT+CLCC\rAT+CNUM\rAT+VTS=#\r");
+    harness.drive();
+    assert_eq!(harness.at_lines(AtOrigin::HandsFree).count(), 0);
+    assert!(
+        !harness
+            .hands_free_events
+            .iter()
+            .any(|event| matches!(event, HfpEvent::Dtmf { .. }))
+    );
+}
+
+#[test]
+fn current_calls_follow_the_indicators() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["OK"]);
+
+    let number = PhoneNumber::from_bytes(b"+331234").unwrap();
+    harness.agent.incoming_call(now, Some(number)).unwrap();
+    harness.drive();
+    let incoming = ["+CLCC: 1,1,4,0,0,\"+331234\",145", "OK"];
+    assert_eq!(harness.ask_agent("AT+CLCC"), incoming);
+    harness.agent.answer(now).unwrap();
+    harness.drive();
+    let active = ["+CLCC: 1,1,0,0,0,\"+331234\",145", "OK"];
+    assert_eq!(harness.ask_agent("AT+CLCC"), active);
+    // Hold and resume of a single call preserves its caller ID.
+    harness.ask_agent("AT+CHLD=2");
+    assert_eq!(
+        harness.ask_agent("AT+CLCC"),
+        ["+CLCC: 1,1,1,0,0,\"+331234\",145", "OK"]
+    );
+    harness.ask_agent("AT+CHLD=2");
+    assert_eq!(harness.ask_agent("AT+CLCC"), active);
+    harness.ask_agent("AT+CHUP");
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["OK"]);
+
+    // Empty PhoneNumber does not emit empty quotes in `+CLCC`.
+    harness
+        .agent
+        .incoming_call(now, Some(PhoneNumber::new()))
+        .unwrap();
+    harness.drive();
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["+CLCC: 1,1,4,0,0", "OK"]);
+
+    // Sending `+CLIP` on an incoming call without a number updates `+CLCC`.
+    let clip_number = PhoneNumber::from_bytes(b"5550199").unwrap();
+    harness.agent.clip(now, clip_number).unwrap();
+    harness.drive();
+    assert_eq!(
+        harness.ask_agent("AT+CLCC"),
+        ["+CLCC: 1,1,4,0,0,\"5550199\",129", "OK"]
+    );
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+
+    // Later calls do not have the number of the caller from before. The second
+    // line of each pair is a call that goes on after the setup.
+    let dialled = ["+CLCC: 1,0,2,0,0", "+CLCC: 1,0,0,0,0"];
+    let answered = ["+CLCC: 1,1,4,0,0", "+CLCC: 1,1,0,0,0"];
+    for (setup, lines) in [
+        (CallState::Dialing, dialled),
+        (CallState::Incoming, answered),
+    ] {
+        for (state, line) in [setup, CallState::Active].into_iter().zip(lines) {
+            harness.agent.set_call_state(now, state).unwrap();
+            harness.drive();
+            assert_eq!(harness.ask_agent("AT+CLCC"), [line, "OK"]);
+        }
+        harness.agent.hang_up(now).unwrap();
+        harness.drive();
+    }
+
+    for (state, lines) in [
+        (CallState::Held, ["+CLCC: 1,0,1,0,0", "OK"].as_slice()),
+        (
+            CallState::ActiveAndHeld,
+            &["+CLCC: 1,0,0,0,0", "+CLCC: 2,0,1,0,0", "OK"],
+        ),
+    ] {
+        harness.agent.set_call_state(now, state).unwrap();
+        harness.drive();
+        assert_eq!(harness.ask_agent("AT+CLCC"), lines);
+    }
+    // Releasing a held-only call via AT+CHLD=0 clears `+CLCC`.
+    harness.agent.set_call_state(now, CallState::Held).unwrap();
+    harness.drive();
+    harness.ask_agent("AT+CHLD=0");
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["OK"]);
+}
+
+#[test]
+fn the_call_left_of_two_has_no_number() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let number = PhoneNumber::from_bytes(b"5551234").unwrap();
+    harness.agent.incoming_call(now, Some(number)).unwrap();
+    harness
+        .agent
+        .set_call_state(now, CallState::Active)
+        .unwrap();
+    harness.drive();
+    harness
+        .agent
+        .set_call_state(now, CallState::ActiveAndHeld)
+        .unwrap();
+    harness.drive();
+    assert_eq!(
+        harness.ask_agent("AT+CLCC"),
+        ["+CLCC: 1,0,0,0,0", "+CLCC: 2,0,1,0,0", "OK"]
+    );
+    // The gateway cannot tell which of the two calls ended.
+    harness
+        .agent
+        .set_call_state(now, CallState::Active)
+        .unwrap();
+    harness.drive();
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["+CLCC: 1,0,0,0,0", "OK"]);
+}
+
+#[test]
+fn a_new_call_does_not_have_the_number_of_the_held_one() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    let number = PhoneNumber::from_bytes(b"5551234").unwrap();
+    harness.agent.incoming_call(now, Some(number)).unwrap();
+    for state in [CallState::Active, CallState::Held] {
+        harness.agent.set_call_state(now, state).unwrap();
+        harness.drive();
+    }
+    harness.ask_agent("AT+BLDN");
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["+CLCC: 1,0,2,0,0", "OK"]);
+
+    // A dialled number belongs to the new call and survives Dialing -> Alerting -> Active.
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+    harness.ask_agent("ATD5559876;");
+    let dialled = ["+CLCC: 1,0,2,0,0,\"5559876\",129", "OK"];
+    assert_eq!(harness.ask_agent("AT+CLCC"), dialled);
+    harness
+        .agent
+        .set_call_state(now, CallState::Alerting)
+        .unwrap();
+    harness.drive();
+    assert_eq!(
+        harness.ask_agent("AT+CLCC"),
+        ["+CLCC: 1,0,3,0,0,\"5559876\",129", "OK"]
+    );
+    harness
+        .agent
+        .set_call_state(now, CallState::Active)
+        .unwrap();
+    harness.drive();
+    assert_eq!(
+        harness.ask_agent("AT+CLCC"),
+        ["+CLCC: 1,0,0,0,0,\"5559876\",129", "OK"]
+    );
+
+    // Switching straight from Incoming to Dialing drops the incoming caller's number.
+    harness.agent.incoming_call(now, Some(number)).unwrap();
+    harness.drive();
+    harness.ask_agent("AT+BLDN");
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["+CLCC: 1,0,2,0,0", "OK"]);
+
+    // Redialling while already Dialing clears the previous dialled number.
+    harness.ask_agent("ATD5559876;");
+    assert_eq!(harness.ask_agent("AT+CLCC"), dialled);
+    harness.ask_agent("AT+BLDN");
+    assert_eq!(harness.ask_agent("AT+CLCC"), ["+CLCC: 1,0,2,0,0", "OK"]);
 }

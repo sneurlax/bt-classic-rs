@@ -176,6 +176,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.peer_cli = false;
         self.indicators = Indicators::DEFAULT;
         self.call_state = CallState::Idle;
+        self.call_incoming = false;
+        self.call_number = None;
         self.hf_pending = HfPending::None;
         self.hf_optional_clip = false;
         self.hf_optional_ccwa = false;

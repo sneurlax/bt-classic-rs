@@ -9,9 +9,9 @@
 use bt_core::{debug, info, warn};
 
 use bt_classic_core::{
-    ChannelId, ConnectionResult, ErtmParams, Event as CoreEvent, L2capAction, L2capChannelParams,
-    L2capEvent, L2capMode, LinkEvent, PsmPolicy, SecurityRequirements, SecurityState,
-    SegmentedParams,
+    ChannelDirection, ChannelId, ConnectionResult, ErtmParams, Event as CoreEvent, L2capAction,
+    L2capChannelParams, L2capEvent, L2capMode, LinkEvent, PsmPolicy, SecurityRequirements,
+    SecurityState, SegmentedParams,
 };
 use bt_core::collections::{Deque, Vec};
 use bt_core::{ConnHandle, Duration, Instant, Status};
@@ -37,6 +37,10 @@ const MAX_PENDING_SIGNALS: usize = 2;
 
 /// Maximum number of pending outbound channel associations.
 const MAX_PENDING_CHANNELS: usize = 4;
+
+/// Maximum number of closing or abandoned channel associations kept until
+/// L2CAP finishes tearing them down.
+const MAX_CLOSING: usize = MAX_ACTIONS;
 
 /// Scratch capacity for queued action payloads.
 const ACTION_DATA_LEN: usize = MAX_SIGNAL_PACKET;
@@ -514,6 +518,12 @@ fn fragmented_packet_count(body_len: usize, max: usize) -> Result<u8, Error> {
 }
 
 #[derive(Clone, Copy)]
+struct ClosingChannel {
+    handle: ConnHandle,
+    cid: ChannelId,
+}
+
+#[derive(Clone, Copy)]
 enum ActionMeta {
     Connect {
         handle: ConnHandle,
@@ -566,6 +576,13 @@ pub struct Session {
     stream: Option<ActiveStream>,
     pending_outbound: Deque<PendingChannel, MAX_PENDING_CHANNELS>,
     pending_inbound: Vec<PendingInbound, MAX_PENDING_CHANNELS>,
+    /// Channels this session asked core to disconnect. A new connection may
+    /// start before they are gone, and their end is no failure of its channels.
+    closing: Vec<ClosingChannel, MAX_CLOSING>,
+    /// Outbound connect requests already polled to core and later discarded.
+    /// Their late open or close events are absorbed instead of attaching to or
+    /// failing a subsequent outbound connect on the same link.
+    abandoned_outbound: Vec<ConnHandle, MAX_CLOSING>,
     pending_transaction: Option<PendingTransaction>,
     rx_fragment: RxFragment,
     tx_queue: Deque<PendingSignal, MAX_PENDING_SIGNALS>,
@@ -892,5 +909,292 @@ mod tests {
             session.poll_event(),
             Some(Event::SignalingClosed { handle: closed, .. }) if closed == handle
         ));
+    }
+
+    fn connected_session() -> (Session, ConnHandle, ChannelId) {
+        let mut session = Session::new(SessionConfig::default()).unwrap();
+        let handle = ConnHandle::new(1).unwrap();
+        let cid = ChannelId::new(0x40).unwrap();
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelOpened {
+                    handle,
+                    cid,
+                    psm: AVDTP_PSM,
+                    mtu: 672,
+                    direction: bt_classic_core::ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+        (session, handle, cid)
+    }
+
+    #[test]
+    fn a_second_disconnect_still_closes_the_channel() {
+        let (mut session, _, cid) = connected_session();
+        session.disconnect().unwrap();
+        session.disconnect().unwrap();
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Disconnect { cid: closed }) if closed == cid
+        ));
+        assert!(session.poll_action().is_none());
+    }
+
+    #[test]
+    fn the_end_of_an_old_channel_does_not_fail_a_new_connection() {
+        let (mut session, handle, cid) = connected_session();
+        let closed = CoreEvent::L2capChannelClosed {
+            handle,
+            cid,
+            psm: AVDTP_PSM,
+            direction: bt_classic_core::ChannelDirection::Outbound,
+            reason: Status::SUCCESS,
+        };
+        session.disconnect().unwrap();
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        while session.poll_event().is_some() {}
+
+        session.handle_core_event(Instant::ZERO, &closed).unwrap();
+        assert!(session.poll_event().is_none());
+
+        // The core may give out the channel ID again.
+        session.handle_core_event(Instant::ZERO, &closed).unwrap();
+        assert!(matches!(
+            session.poll_event(),
+            Some(Event::SignalingClosed { .. })
+        ));
+    }
+
+    #[test]
+    fn stale_inbound_channel_after_disconnect_does_not_steal_outbound_connect() {
+        let mut session = Session::new(SessionConfig::default()).unwrap();
+        let handle = ConnHandle::new(1).unwrap();
+        let old_inbound = ChannelId::new(0x40).unwrap();
+        let new_outbound = ChannelId::new(0x41).unwrap();
+
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelRequest {
+                    handle,
+                    cid: old_inbound,
+                    psm: AVDTP_PSM,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Accept { cid, .. }) if cid == old_inbound
+        ));
+
+        session.disconnect().unwrap();
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Connect { .. })
+        ));
+
+        // The old accepted inbound channel finishes configuring: it must be
+        // disconnected rather than stealing the pending outbound connect.
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelOpened {
+                    handle,
+                    cid: old_inbound,
+                    psm: AVDTP_PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Inbound,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == old_inbound
+        ));
+        assert!(session.poll_event().is_none());
+
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelOpened {
+                    handle,
+                    cid: new_outbound,
+                    psm: AVDTP_PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.signaling_cid(), Some(new_outbound));
+        assert!(matches!(
+            session.poll_event(),
+            Some(Event::SignalingConnected { .. })
+        ));
+    }
+
+    #[test]
+    fn signaling_close_media_teardown_does_not_fail_immediate_reconnect() {
+        let (mut session, handle, sig1) = connected_session();
+        while session.poll_action().is_some() {}
+        while session.poll_event().is_some() {}
+        let media1 = ChannelId::new(0x41).unwrap();
+        session.media = Some(media1);
+
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelClosed {
+                    handle,
+                    cid: sig1,
+                    psm: AVDTP_PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::SUCCESS,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == media1
+        ));
+        assert!(matches!(
+            session.poll_event(),
+            Some(Event::SignalingClosed { .. })
+        ));
+
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        while session.poll_action().is_some() {}
+
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelClosed {
+                    handle,
+                    cid: media1,
+                    psm: AVDTP_PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::SUCCESS,
+                },
+            )
+            .unwrap();
+        assert!(session.poll_event().is_none());
+    }
+
+    #[test]
+    fn rapid_disconnects_and_abandoned_outbound_do_not_fail_latest_connect() {
+        let (mut session, handle, sig1) = connected_session();
+        let media1 = ChannelId::new(0x41).unwrap();
+        let sig2 = ChannelId::new(0x42).unwrap();
+        let sig3 = ChannelId::new(0x43).unwrap();
+        let sig4 = ChannelId::new(0x44).unwrap();
+        session.media = Some(media1);
+
+        session.disconnect().unwrap();
+        while session.poll_action().is_some() {}
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        while session.poll_action().is_some() {}
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelOpened {
+                    handle,
+                    cid: sig2,
+                    psm: AVDTP_PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+        while session.poll_event().is_some() {}
+
+        // Second disconnect before sig1/media1 finish closing, followed by an
+        // in-flight outbound connect that is also abandoned via disconnect().
+        session.disconnect().unwrap();
+        while session.poll_action().is_some() {}
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Connect { .. })
+        ));
+        session.disconnect().unwrap();
+        assert_eq!(session.connect_signaling(Instant::ZERO, handle), Ok(true));
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Connect { .. })
+        ));
+
+        for cid in [sig1, media1, sig2, sig3] {
+            session
+                .handle_core_event(
+                    Instant::ZERO,
+                    &CoreEvent::L2capChannelClosed {
+                        handle,
+                        cid,
+                        psm: AVDTP_PSM,
+                        direction: ChannelDirection::Outbound,
+                        reason: Status::SUCCESS,
+                    },
+                )
+                .unwrap();
+            assert!(session.poll_event().is_none());
+        }
+
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelOpened {
+                    handle,
+                    cid: sig4,
+                    psm: AVDTP_PSM,
+                    mtu: 672,
+                    direction: ChannelDirection::Outbound,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.signaling_cid(), Some(sig4));
+    }
+
+    #[test]
+    fn unrelated_acl_disconnect_after_disconnect_preserves_closing_channels() {
+        let (mut session, h1, sig1) = connected_session();
+        while session.poll_action().is_some() {}
+        while session.poll_event().is_some() {}
+        let h2 = ConnHandle::new(2).unwrap();
+        session.disconnect().unwrap();
+
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::Disconnected {
+                    handle: h2,
+                    addr: bt_core::BdAddr::NULL,
+                    reason: Status::SUCCESS,
+                },
+            )
+            .unwrap();
+        assert!(session.poll_event().is_none());
+        assert!(matches!(
+            session.poll_action(),
+            Some(L2capAction::Disconnect { cid }) if cid == sig1
+        ));
+
+        assert_eq!(session.connect_signaling(Instant::ZERO, h1), Ok(true));
+        while session.poll_action().is_some() {}
+        session
+            .handle_core_event(
+                Instant::ZERO,
+                &CoreEvent::L2capChannelClosed {
+                    handle: h1,
+                    cid: sig1,
+                    psm: AVDTP_PSM,
+                    direction: ChannelDirection::Outbound,
+                    reason: Status::SUCCESS,
+                },
+            )
+            .unwrap();
+        assert!(session.poll_event().is_none());
     }
 }

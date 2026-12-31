@@ -1673,6 +1673,52 @@ fn source_connect_direct_skips_sdp_discovery() {
 }
 
 #[test]
+fn connect_direct_right_after_disconnect_starts_a_new_stream() {
+    for by_sink in [false, true] {
+        let mut harness = Harness::new();
+        harness.setup_with(by_sink);
+        let (now, handle) = (harness.pair.now, harness.pair.handle);
+
+        // The old channels are still closing when the new connection starts.
+        if by_sink {
+            harness.sink.disconnect(now).unwrap();
+            harness
+                .sink
+                .connect_direct(now, handle, support::stack::PEER_A)
+                .unwrap();
+        } else {
+            harness.source.disconnect(now).unwrap();
+            harness
+                .source
+                .connect_direct(now, handle, support::stack::PEER_B)
+                .unwrap();
+        }
+        harness.wait_for_streaming();
+    }
+}
+
+#[test]
+fn a_second_call_before_the_actions_are_applied_still_closes_the_channels() {
+    for close in [false, true] {
+        let mut harness = Harness::new();
+        harness.setup();
+        let now = harness.pair.now;
+
+        harness.source.disconnect(now).unwrap();
+        if close {
+            harness.source.close(now).unwrap();
+        } else {
+            harness.source.disconnect(now).unwrap();
+        }
+        harness.drive();
+
+        let mut channels = harness.pair.a.l2cap_channels();
+        assert!(!channels.any(|channel| channel.psm == PSM));
+        assert_eq!(harness.sink.state(), bt_classic_a2dp::SinkState::Listening);
+    }
+}
+
+#[test]
 fn sink_connect_direct_skips_sdp_discovery() {
     let mut harness = Harness::new();
     let handle = harness.pair.handle;

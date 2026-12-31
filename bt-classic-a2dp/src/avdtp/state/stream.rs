@@ -69,7 +69,11 @@ impl Session {
             }
             if close_media && let Some(cid) = stream.media_cid.or(self.media) {
                 self.media = None;
-                self.queue_disconnect(cid)?;
+                if let Some(handle) = self.handle {
+                    self.close_channel(handle, cid)?;
+                } else {
+                    self.queue_disconnect(cid)?;
+                }
             }
         }
         self.media = None;
@@ -84,48 +88,71 @@ impl Session {
         handle: ConnHandle,
         cid: ChannelId,
         psm: u16,
-        direction: bt_classic_core::ChannelDirection,
+        direction: ChannelDirection,
         reason: Status,
     ) -> Result<(), Error> {
-        if psm != AVDTP_PSM || self.handle != Some(handle) {
+        if let Some(index) = self
+            .closing
+            .iter()
+            .position(|closing| closing.handle == handle && closing.cid == cid)
+        {
+            let _ = self.closing.swap_remove(index);
             return Ok(());
         }
-        if Some(cid) == self.signaling {
-            let media_cid = self.media.take();
-            info!(
-                "avdtp",
-                "signaling closed",
-                u16("handle", handle.raw()),
-                u8("reason", reason.raw())
-            );
-            self.signaling = None;
-            self.signaling_connecting = false;
-            self.pending_transaction = None;
-            self.pending_outbound.clear();
-            self.pending_inbound.clear();
-            self.rx_fragment.reset();
-            self.tx_queue.clear();
-            self.tx_in_flight = false;
-            self.discard_pending_signaling_sends();
-            self.stream = None;
-            self.media_peer_mtu = None;
-            self.media_validated = false;
-            self.last_delay = 0;
-            // Detach the ACL link so a new signaling channel (on this or a
-            // different handle) can attach cleanly. Security state stays keyed
-            // by the ACL handle and is discarded when a different link binds.
-            self.handle = None;
-            for sep in &mut self.local_seps {
-                sep.state = StreamState::Idle;
+        if psm != AVDTP_PSM {
+            return Ok(());
+        }
+        if self.handle == Some(handle) {
+            if Some(cid) == self.signaling {
+                let media_cid = self.media.take();
+                info!(
+                    "avdtp",
+                    "signaling closed",
+                    u16("handle", handle.raw()),
+                    u8("reason", reason.raw())
+                );
+                self.signaling = None;
+                self.signaling_connecting = false;
+                self.pending_transaction = None;
+                self.abandon_pending_outbound();
+                self.pending_inbound.clear();
+                self.rx_fragment.reset();
+                self.tx_queue.clear();
+                self.tx_in_flight = false;
+                self.discard_pending_signaling_sends();
+                self.stream = None;
+                self.media_peer_mtu = None;
+                self.media_validated = false;
+                self.last_delay = 0;
+                // Detach the ACL link so a new signaling channel (on this or a
+                // different handle) can attach cleanly. Security state stays
+                // keyed by the ACL handle and is discarded when a different
+                // link binds.
+                self.handle = None;
+                for sep in &mut self.local_seps {
+                    sep.state = StreamState::Idle;
+                }
+                if let Some(media_cid) = media_cid {
+                    self.close_channel(handle, media_cid)?;
+                }
+                self.emit(Event::SignalingClosed { handle, reason });
+                return Ok(());
+            } else if Some(cid) == self.media {
+                return self.handle_media_loss(cid, reason);
             }
-            if let Some(media_cid) = media_cid {
-                self.queue_disconnect(media_cid)?;
+        }
+        if direction == ChannelDirection::Outbound {
+            if let Some(index) = self
+                .abandoned_outbound
+                .iter()
+                .position(|pending| *pending == handle)
+            {
+                let _ = self.abandoned_outbound.swap_remove(index);
+                return Ok(());
             }
-            self.emit(Event::SignalingClosed { handle, reason });
-            Ok(())
-        } else if Some(cid) == self.media {
-            self.handle_media_loss(cid, reason)
-        } else if direction == bt_classic_core::ChannelDirection::Outbound {
+            if self.handle != Some(handle) {
+                return Ok(());
+            }
             // An outbound channel may fail before it opens (the peer refuses the
             // connection or the connection times out), in which case the local
             // cid was never learned. Match the pending outbound role so the
@@ -146,10 +173,11 @@ impl Session {
                 }
                 ChannelRole::Media => self.handle_media_loss(cid, reason),
             }
-        } else if let Some(index) = self
-            .pending_inbound
-            .iter()
-            .position(|pending| pending.cid == cid)
+        } else if self.handle == Some(handle)
+            && let Some(index) = self
+                .pending_inbound
+                .iter()
+                .position(|pending| pending.cid == cid)
         {
             // The peer gave up a channel this side had accepted before it was
             // configured. Free its role, or no later attempt gets one.
@@ -224,7 +252,13 @@ impl Session {
         self.rx_fragment.reset();
         self.tx_queue.clear();
         self.tx_in_flight = false;
-        self.actions.clear();
+        self.actions.retain(|action| {
+            matches!(
+                action,
+                ActionMeta::Disconnect { cid }
+                    if self.closing.iter().any(|closing| closing.cid == *cid)
+            )
+        });
         self.action_data_len = 0;
         self.pending_sends = 0;
         self.media_validated = false;

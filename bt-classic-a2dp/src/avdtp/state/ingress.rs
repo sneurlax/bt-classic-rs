@@ -86,39 +86,46 @@ impl Session {
         cid: ChannelId,
         psm: u16,
         mtu: u16,
+        direction: ChannelDirection,
     ) -> Result<(), Error> {
         if psm != AVDTP_PSM {
             // Another profile owns this PSM; do not tear it down.
             return Ok(());
         }
+        if direction == ChannelDirection::Outbound
+            && let Some(index) = self
+                .abandoned_outbound
+                .iter()
+                .position(|pending| *pending == handle)
+        {
+            let _ = self.abandoned_outbound.swap_remove(index);
+            return self.close_channel(handle, cid);
+        }
         if self.handle.is_some_and(|current| current != handle) {
-            return self.queue_disconnect(cid);
+            return self.close_channel(handle, cid);
         }
 
-        let role = if let Some(index) = self
-            .pending_inbound
-            .iter()
-            .position(|pending| pending.cid == cid)
-        {
-            Some(self.pending_inbound.swap_remove(index).role)
-        } else if let Some(index) = self
-            .pending_outbound
-            .iter()
-            .position(|pending| pending.handle == handle)
-        {
-            Some(
-                self.pending_outbound
-                    .swap_remove_back(index)
-                    .expect("pending outbound index is valid")
-                    .role,
-            )
-        } else {
-            None
+        let role = match direction {
+            ChannelDirection::Inbound => self
+                .pending_inbound
+                .iter()
+                .position(|pending| pending.cid == cid)
+                .map(|index| self.pending_inbound.swap_remove(index).role),
+            ChannelDirection::Outbound => self
+                .pending_outbound
+                .iter()
+                .position(|pending| pending.handle == handle)
+                .map(|index| {
+                    self.pending_outbound
+                        .swap_remove_back(index)
+                        .expect("pending outbound index is valid")
+                        .role
+                }),
         };
 
         let Some(role) = role else {
             // An unsolicited or stale channel must not bind the ACL link.
-            return self.queue_disconnect(cid);
+            return self.close_channel(handle, cid);
         };
         if self.handle.is_none() {
             self.handle = Some(handle);
@@ -127,7 +134,7 @@ impl Session {
         match role {
             ChannelRole::Signaling => {
                 if self.signaling.is_some() {
-                    return self.queue_disconnect(cid);
+                    return self.close_channel(handle, cid);
                 }
                 self.signaling_connecting = false;
                 self.signaling = Some(cid);
@@ -136,7 +143,7 @@ impl Session {
             }
             ChannelRole::Media => {
                 if self.stream.is_none() || self.media.is_some() {
-                    return self.queue_disconnect(cid);
+                    return self.close_channel(handle, cid);
                 }
                 self.media = Some(cid);
                 self.media_peer_mtu = Some(mtu);

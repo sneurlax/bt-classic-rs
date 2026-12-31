@@ -18,6 +18,8 @@ impl Session {
             media_peer_mtu: None,
             stream: None,
             pending_outbound: Deque::new(),
+            closing: Vec::new(),
+            abandoned_outbound: Vec::new(),
             pending_inbound: Vec::new(),
             pending_transaction: None,
             rx_fragment: RxFragment::new(),
@@ -295,26 +297,33 @@ impl Session {
 
     /// Closes the signaling and media channels, if any.
     pub fn disconnect(&mut self) -> Result<(), Error> {
+        let handle = self.handle;
         let media = self.media.take();
         let signaling = self.signaling.take();
+        // Record in-flight outbound connects before retaining only disconnects
+        // so unpolled `Connect` actions are dropped without leaving stale
+        // expectations behind.
+        self.abandon_pending_outbound();
         // Drop queued protocol output before queueing the channel disconnects so
         // stale commands or responses from the previous session cannot leak
-        // onto the wire after an explicit disconnect.
-        self.actions.clear();
+        // onto the wire after an explicit disconnect. A channel that an earlier
+        // call closes still has to be closed.
+        self.actions
+            .retain(|action| matches!(action, ActionMeta::Disconnect { .. }));
         self.action_data_len = 0;
         self.pending_sends = 0;
-        if let Some(cid) = media {
-            self.queue_disconnect(cid)?;
-        }
-        if let Some(cid) = signaling {
-            self.queue_disconnect(cid)?;
+        for cid in [media, signaling].into_iter().flatten() {
+            if let Some(handle) = handle {
+                self.close_channel(handle, cid)?;
+            } else {
+                self.queue_disconnect(cid)?;
+            }
         }
         self.signaling_connecting = false;
         self.media_peer_mtu = None;
         self.stream = None;
         self.remote_seps.clear();
         self.pending_transaction = None;
-        self.pending_outbound.clear();
         self.pending_inbound.clear();
         self.rx_fragment.reset();
         self.tx_queue.clear();
@@ -593,7 +602,13 @@ impl Session {
                     Ok(())
                 }
                 LinkEvent::Disconnected { handle, reason } => {
-                    if self.handle == Some(handle) || self.handle.is_none() {
+                    self.closing.retain(|closing| closing.handle != handle);
+                    self.abandoned_outbound.retain(|pending| *pending != handle);
+                    if self.security_handle == Some(handle) {
+                        self.security = SecurityState::NONE;
+                        self.security_handle = None;
+                    }
+                    if self.handle == Some(handle) {
                         self.reset_link();
                         self.emit(Event::Disconnected { handle, reason });
                     }
@@ -614,8 +629,8 @@ impl Session {
                 cid,
                 psm,
                 mtu,
-                ..
-            } => self.handle_channel_opened(handle, cid, psm, mtu),
+                direction,
+            } => self.handle_channel_opened(handle, cid, psm, mtu, direction),
             L2capEvent::Data { handle, cid, data } => self.handle_data(handle, cid, data),
             L2capEvent::Closed {
                 handle,

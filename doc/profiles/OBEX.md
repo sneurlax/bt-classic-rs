@@ -61,6 +61,26 @@ impl ObexSession<...> {
   outbound queue has drained, so a final response reaches the peer first. The
   exception is a DISCONNECT that finds the queue full: its answer takes the
   place of the last response in the queue.
+- A client request that gets no response within `ObexConfig::response_timeout`
+  ends with `Error::Timeout`. An operation leaves the session connected, `CONNECT`
+  and `DISCONNECT` close the channel. OBEX packets carry no request identifier, so
+  a response that arrives after its request was given up counts for the next one.
+  Disconnect after a timeout if the peer may only have been slow.
+- A client facade reports one `Disconnected` event for each connection it was
+  asked for, whatever ends it: a refused channel, a channel that closes before
+  `CONNECT` is answered, or a lost link. A search for the service that fails
+  reports `Error` instead, also when it fails because the link is lost. The next
+  connection can be started before the event is read.
+- `disconnect` also ends a connection that is still being set up before the
+  channel or DLC is open (discovering, waiting for security, or opening the
+  channel). The client is idle at once and reports nothing. A channel that the
+  peer still accepts afterwards is closed again without a `CONNECT`. Call it as
+  well when the driver returns an error for the request, because the client then
+  still waits for an answer. Once the channel is open (`Negotiating` or
+  `Connected`), `disconnect` sends OBEX `DISCONNECT`.
+- `abort` ends the active `GET` or `PUT` of a client. Requests and responses take
+  turns outside single-response mode, so the `ABORT` may have to wait for the
+  response that is still due. The operation ends with `ObexEvent::Complete`.
 - Time comes only from the caller. `Instant::reached` makes deadline checks
   wrap-safe.
 
@@ -73,6 +93,14 @@ feeds each SDU to `ObexSession::received` and maps `poll_packet` to
 `L2capAction::Send`; every protocol operation takes `&mut ObexSession`. A
 client that needs SDP discovery owns a core `SdpProbe` and calls
 `connect_direct` with the PSM it selects.
+
+Both transports remember the security of every ACL link. A client may connect
+on any link, and the configured requirement applies to that one. An application
+may also make a client or a server while the link is up. The transport then
+learns the security with the next event that reports it, so answer
+`SecurityRequired` with `authenticate` even when the link is secure already.
+A server that is made late queues no `Listen` action for that link. Register its
+RFCOMM server channel with `RfcommSession::listen`.
 
 ## RFCOMM transport and sharing
 

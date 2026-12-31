@@ -200,7 +200,7 @@ client.disconnect(now)?;
 PSM; `connect_channel` does the same for a known RFCOMM server channel.
 Borrowed body chunks arrive as `ClientEvent::Data`; the final response arrives
 as `ClientEvent::Complete`. `push_message` can be followed by `put_body` for
-large bodies.
+large bodies, one chunk for each `Continue` response of the server.
 
 `poll_action` returns `MapAction` (`ObexAction`):
 
@@ -239,13 +239,14 @@ Use the alias that matches the bearer the peer will use:
 Every alias owns exactly one `ObexSession`; the dual server shares it across
 the two transports, so enabling both bearers does not duplicate the protocol
 core. The single-bearer aliases omit the unused transport. On a 32-bit MCU the
-L2CAP transport is about 288 B and the RFCOMM transport about 640 B; see
+L2CAP transport is about 440 B and the RFCOMM transport about 784 B; see
 `doc/MEMORY.md`. All aliases share the same request and response API, and
 `register_psms` is a no-op for an RFCOMM-only server.
 
-For `PUT` requests, collect the body chunks from `ServerEvent::Data` and answer
-after the final chunk. The server does not enforce folder existence,
-authorization, message ownership, or notification policy.
+For `PUT` requests, answer non-final body chunks from `ServerEvent::Data`
+(`end == false`) with `ResponseCode::Continue` and answer after the final chunk
+(`end == true`). The server does not enforce folder existence, authorization,
+message ownership, or notification policy.
 
 ### Shared RFCOMM and coexistence
 

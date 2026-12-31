@@ -430,6 +430,48 @@ fn pbap_pulls_over_rfcomm_with_a_shared_session() {
     assert!(harness.disconnected);
 }
 
+/// Like the test in `stack_pbap.rs`, for a client. Only the client is made late,
+/// the shared RFCOMM session has seen the link come up.
+#[test]
+fn a_client_made_on_an_open_link_connects_once_it_is_secure() {
+    let mut harness = Harness::new();
+    let config = PbapConfig {
+        rfcomm_server_channel: channel(SERVER_CHANNEL),
+        preference: bt_classic_obex::sdp::BearerPreference::RfcommOnly,
+        ..PbapConfig::DEFAULT
+    };
+    harness.client = TestClient::new(config).unwrap();
+    harness.server = TestServer::new(config).unwrap();
+    let (now, handle) = (harness.now, harness.pair.handle);
+    let connected = |addr| CoreEvent::Connected {
+        handle,
+        addr,
+        role: Role::Central,
+        encryption: Default::default(),
+    };
+    harness
+        .client_rfcomm
+        .handle_core_event(now, &connected(PEER_A))
+        .unwrap();
+    harness
+        .server_rfcomm
+        .handle_core_event(now, &connected(PEER_B))
+        .unwrap();
+    harness
+        .server
+        .handle_core_event(now, &connected(PEER_B))
+        .unwrap();
+    harness.server.listen(now).unwrap();
+    harness.client.connect(now, handle).unwrap();
+    harness.settle();
+    assert!(!harness.connected);
+
+    harness.pair.secure();
+    harness.settle();
+    assert!(harness.client.is_connected());
+    assert!(harness.server.is_connected());
+}
+
 /// In single-response mode the parts follow each other without a request in
 /// between, so an RFCOMM event may hold the end of one packet and the beginning
 /// of the next.
@@ -476,14 +518,14 @@ fn a_long_phone_book_arrives_in_single_response_mode() {
 }
 
 #[test]
-fn rfcomm_server_rejects_a_foreign_server_channel() {
+fn rfcomm_server_leaves_a_foreign_server_channel_alone() {
     let mut harness = Harness::new();
     harness.start();
     assert!(harness.server.is_connected());
 
-    // A second DLC on a different server channel must not become the PBAP
-    // session. The shared RFCOMM session reports it as Incoming; the PBAP
-    // adapter rejects it because it only owns SERVER_CHANNEL.
+    // A second DLC on a different server channel belongs to the profile that
+    // listens on it. The PBAP adapter neither takes it as its session nor
+    // refuses it.
     let handle = harness.pair.handle;
     let foreign = bt_classic_rfcomm::frame::dlci_for(4, false);
     harness
@@ -497,9 +539,6 @@ fn rfcomm_server_rejects_a_foreign_server_channel() {
             },
         )
         .unwrap();
-    let action = harness.server.poll_action().expect("reject action");
-    assert!(matches!(
-        action,
-        ObexAction::Rfcomm(RfcommObexAction::Reject { dlci }) if dlci == foreign
-    ));
+    assert!(harness.server.poll_action().is_none());
+    assert!(harness.server.is_connected());
 }

@@ -69,6 +69,8 @@ Where the implementation lives. Paths are relative to the repository root.
   and drives authentication/encryption.
 - `bt-classic-core/src/action.rs` — `L2capAction`, the shared SDP/L2CAP action
   type and its `apply` helper, used by every profile facade.
+- `bt-classic-core/src/links.rs` — `Links`, the table of ACL links in which a
+  profile finds the device it was asked to connect to, or the security of a link.
 - `bt-classic-core/src/pending.rs` — `PendingActions` and its `PendingL2cap`,
   `PendingSco`, and `PendingSdp` queues: bounded retries for L2CAP
   connects/sends/disconnects, SCO sends, and SDP connects/disconnects.
@@ -306,7 +308,8 @@ Where the implementation lives. Paths are relative to the repository root.
 - `testing/bt-classic-tests/tests/stack_pbap_rfcomm.rs` — two-stack PBAP over
   RFCOMM with one shared `RfcommSession` per side, bearer selection from an
   RFCOMM PSE record, size and phonebook pulls, a long phonebook in
-  single-response mode, teardown, and foreign-channel rejection.
+  single-response mode, teardown, and leaving foreign RFCOMM server channels
+  alone.
 - `testing/bt-classic-tests/tests/stack_map.rs` — two-stack MAP MAS SDP
   discovery, OBEX setup, folder navigation, folder/message listings, downloads,
   uploads, status updates, notification registration, and teardown.

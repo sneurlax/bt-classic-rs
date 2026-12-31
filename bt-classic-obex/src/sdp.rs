@@ -408,6 +408,12 @@ impl<T: Copy> ObexDiscovery<T> {
         self.inner.is_active()
     }
 
+    /// Returns the SDP channel, once open.
+    #[must_use]
+    pub const fn cid(&self) -> Option<ChannelId> {
+        self.inner.cid()
+    }
+
     /// Returns whether this discovery owns the active SDP transaction on
     /// `handle`.
     #[must_use]

@@ -71,6 +71,8 @@ struct Harness {
     client_phonebook: Vec<u8>,
     client_listing: Vec<u8>,
     client_vcard: Vec<u8>,
+    /// The server sends the first half of a phone book and leaves it at that.
+    half_phonebook: bool,
     now: Instant,
 }
 
@@ -116,6 +118,7 @@ impl Harness {
             client_phonebook: Vec::new(),
             client_listing: Vec::new(),
             client_vcard: Vec::new(),
+            half_phonebook: false,
             now,
         }
     }
@@ -322,6 +325,13 @@ impl Harness {
         }
 
         match request.object_type {
+            Some(ObjectType::Phonebook) if self.half_phonebook => {
+                let half = &PHONEBOOK[..PHONEBOOK.len() / 2];
+                let size = PHONEBOOK.len() as u32;
+                self.server
+                    .respond_phonebook(self.now, ResponseCode::Continue, size, half, false)
+                    .unwrap();
+            }
             Some(ObjectType::Phonebook) => {
                 self.server
                     .respond_phonebook(
@@ -503,6 +513,65 @@ fn client_navigates_and_pulls_phonebook_listing_and_vcard() {
     );
 }
 
+/// The application may make a facade while the device is connected already. Such
+/// a facade never gets the `Connected` event.
+#[test]
+fn a_facade_made_on_an_open_link_connects_once_it_is_secure() {
+    for late_client in [true, false] {
+        let mut harness = Harness::new();
+        harness.client = TestClient::new(PbapConfig::DEFAULT).unwrap();
+        harness.server = TestServer::new(PbapConfig::DEFAULT).unwrap();
+        let (now, handle) = (harness.now, harness.pair.handle);
+        let connected = |addr| CoreEvent::Connected {
+            handle,
+            addr,
+            role: Role::Central,
+            encryption: Default::default(),
+        };
+        if late_client {
+            harness.server.handle_core_event(now, &connected(PEER_B))
+        } else {
+            harness.client.handle_core_event(now, &connected(PEER_A))
+        }
+        .unwrap();
+        harness.server.listen(now).unwrap();
+        harness.client.connect(now, handle).unwrap();
+        harness.settle();
+        assert!(harness.client_has(ClientApp::SecurityRequired));
+        assert!(!harness.client_has(ClientApp::Connected));
+
+        harness.pair.secure();
+        harness.settle();
+        assert!(harness.client.is_connected(), "late client: {late_client}");
+        assert!(harness.server.is_connected(), "late client: {late_client}");
+    }
+}
+
+#[test]
+fn an_unanswered_pull_times_out_and_leaves_the_session_usable() {
+    let mut harness = Harness::new();
+    harness.start();
+    assert_eq!(harness.client.next_deadline(), None);
+    harness
+        .client
+        .pull_phonebook(
+            harness.now,
+            b"/telecom/pb.vcf",
+            &ApplicationParameters::new(),
+        )
+        .unwrap();
+
+    let deadline = harness.client.next_deadline().expect("a response deadline");
+    harness.client.handle_timeout(deadline);
+    assert!(matches!(
+        harness.client.poll_event(),
+        Some(ClientEvent::Error(Error::Obex(
+            bt_classic_obex::Error::Timeout
+        )))
+    ));
+    assert_eq!(harness.client.state(), ClientState::Connected);
+}
+
 #[test]
 fn phonebook_helpers_build_the_standard_paths() {
     let mut path = [0u8; bt_classic_pbap::MAX_PATH];
@@ -536,4 +605,32 @@ fn phonebook_helpers_build_the_standard_paths() {
 fn sdp_record_is_advertised_by_the_server() {
     assert_eq!(bt_classic_pbap::sdp::PSE_HANDLE, 0x0008_0000);
     assert_eq!(bt_classic_pbap::sdp::PSM, PSM);
+}
+
+#[test]
+fn a_cancelled_pull_leaves_the_session_usable() {
+    let mut harness = Harness::new();
+    harness.start();
+    let parameters = ApplicationParameters::new();
+    assert!(harness.client.abort(harness.now).is_err());
+
+    harness.half_phonebook = true;
+    harness
+        .client
+        .pull_phonebook(harness.now, b"/telecom/pb.vcf", &parameters)
+        .unwrap();
+    harness.settle();
+    assert_eq!(harness.client.state(), ClientState::Transferring);
+    harness.client.abort(harness.now).unwrap();
+    harness.settle();
+    assert_eq!(harness.client.state(), ClientState::Connected);
+
+    harness.half_phonebook = false;
+    harness.client_phonebook.clear();
+    harness
+        .client
+        .pull_phonebook(harness.now, b"/telecom/pb.vcf", &parameters)
+        .unwrap();
+    harness.settle();
+    assert_eq!(harness.client_phonebook, PHONEBOOK);
 }

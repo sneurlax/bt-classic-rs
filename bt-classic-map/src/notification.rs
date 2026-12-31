@@ -10,8 +10,8 @@
 //! or connects to the peer MNS and sends event reports.
 
 use bt_classic_core::{
-    CoreEventHandler, Event, HostOps, L2capEvent, LinkEvent, Listening, OwnerId, Registrar,
-    Timeline, sdp::SDP_PSM, sdp::SdpProbeOutcome,
+    CoreEventHandler, Event, HostOps, L2capAction, L2capEvent, LinkEvent, Listening, OwnerId,
+    Registrar, Timeline, sdp::SDP_PSM, sdp::SdpProbeOutcome,
 };
 use bt_classic_obex::sdp::Bearer;
 use bt_classic_obex::{
@@ -143,6 +143,7 @@ pub struct MapNotificationClient<
     l2cap: ObexL2capTransport<PACKET, BODY, ACTIONS, EVENTS, OUT>,
     rfcomm: ObexRfcommTransport<PACKET, BODY, ACTIONS, EVENTS, OUT>,
     discovery: Discovery,
+    sdp_disconnect: Option<ConnHandle>,
     bearer: Option<Bearer>,
     handle: Option<ConnHandle>,
     active: bool,
@@ -202,6 +203,7 @@ impl<
             l2cap,
             rfcomm,
             discovery: sdp::mns_discovery(config.sdp_max_bytes, config.preference),
+            sdp_disconnect: None,
             bearer: None,
             handle: None,
             active: false,
@@ -275,11 +277,14 @@ impl<
     /// Discovers the peer MNS and connects.
     pub fn connect(&mut self, now: Instant, handle: ConnHandle) -> Result<(), Error> {
         self.now = now;
-        if self.discovery.is_active() {
+        if self.discovery.is_active() || !self.l2cap.is_unused() || !self.rfcomm.is_unused() {
             return Err(Error::UnexpectedState);
         }
-        self.handle = Some(handle);
+        if let Some(L2capAction::SdpDisconnect { handle: prev }) = self.discovery.pop_action() {
+            self.sdp_disconnect = Some(prev);
+        }
         self.discovery.start(handle)?;
+        self.handle = Some(handle);
         Ok(())
     }
 
@@ -291,10 +296,13 @@ impl<
         psm: u16,
     ) -> Result<(), Error> {
         self.now = now;
-        self.handle = Some(handle);
-        self.bearer = Some(Bearer::L2cap { psm });
+        if self.discovery.is_active() || !self.rfcomm.is_unused() {
+            return Err(Error::UnexpectedState);
+        }
         self.l2cap
             .connect_direct(&mut self.core, now, handle, psm)?;
+        self.handle = Some(handle);
+        self.bearer = Some(Bearer::L2cap { psm });
         Ok(())
     }
 
@@ -306,20 +314,35 @@ impl<
         server_channel: ServerChannel,
     ) -> Result<(), Error> {
         self.now = now;
-        self.handle = Some(handle);
-        self.bearer = Some(Bearer::Rfcomm { server_channel });
+        if self.discovery.is_active() || !self.l2cap.is_unused() {
+            return Err(Error::UnexpectedState);
+        }
         self.rfcomm
             .connect_channel(&mut self.core, now, handle, server_channel)?;
+        self.handle = Some(handle);
+        self.bearer = Some(Bearer::Rfcomm { server_channel });
         Ok(())
     }
 
     /// Closes the MNS connection.
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
+        if self.discovery.is_active() {
+            if self.discovery.cid().is_none() && self.discovery.has_action() {
+                self.discovery.reset();
+            } else if let Some(handle) = self.handle {
+                self.discovery.abort(handle);
+            } else {
+                self.discovery.reset();
+            }
+        }
         match self.bearer {
             Some(Bearer::L2cap { .. }) => self.l2cap.disconnect(&mut self.core, now)?,
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.disconnect(&mut self.core, now)?,
             None => {}
+        }
+        if !self.discovery.is_active() && self.l2cap.is_unused() && self.rfcomm.is_unused() {
+            self.bearer = None;
         }
         Ok(())
     }
@@ -365,7 +388,7 @@ impl<
     /// Continues the active event report with another body chunk.
     pub fn put_body(&mut self, now: Instant, body: &[u8], end_of_body: bool) -> Result<(), Error> {
         self.now = now;
-        if !self.active {
+        if !self.active || !self.core.is_putting() {
             return Err(Error::UnexpectedState);
         }
         match self.bearer {
@@ -404,11 +427,16 @@ impl<
                     self.handle = Some(handle);
                 }
             }
-            Some(LinkEvent::Disconnected { .. }) => {
-                self.discovery.reset();
-                self.handle = None;
-                self.active = false;
-                self.bearer = None;
+            Some(LinkEvent::Disconnected { handle, .. }) => {
+                self.sdp_disconnect.take_if(|h| *h == handle);
+                if self.handle == Some(handle) {
+                    if self.discovery.is_active() {
+                        self.set_error(Error::NotFound);
+                    }
+                    self.discovery.reset();
+                    self.handle = None;
+                    self.active = false;
+                }
             }
             _ => {}
         }
@@ -436,6 +464,7 @@ impl<
                     .is_err() =>
                 {
                     self.discovery.reset();
+                    self.set_error(Error::NotFound);
                 }
                 _ => {}
             }
@@ -453,7 +482,13 @@ impl<
         event: &RfcommEvent<'_>,
     ) -> Result<(), Error> {
         self.now = now;
-        if matches!(self.bearer, Some(Bearer::L2cap { .. })) {
+        if matches!(self.bearer, Some(Bearer::L2cap { .. }))
+            && !matches!(
+                event,
+                RfcommEvent::ChannelOpened { .. } | RfcommEvent::Closed { .. }
+            )
+        {
+            // Only a DLC that the client gave up on concerns it now.
             return Ok(());
         }
         self.rfcomm
@@ -475,8 +510,18 @@ impl<
 
     /// Returns the next action to apply.
     pub fn poll_action(&mut self) -> Option<ObexAction<'_>> {
+        if let Some(handle) = self.sdp_disconnect.take() {
+            return Some(ObexAction::L2cap(L2capAction::SdpDisconnect { handle }));
+        }
         if let Some(action) = self.discovery.pop_action() {
             return Some(ObexAction::L2cap(action));
+        }
+        // The bearer that is not in use may have to close a late channel.
+        if let Some(action) = self.l2cap.poll_channel_action() {
+            return Some(ObexAction::L2cap(action));
+        }
+        if let Some(action) = self.rfcomm.poll_channel_action() {
+            return Some(action);
         }
         match self.bearer {
             Some(Bearer::L2cap { .. }) => self
@@ -499,20 +544,23 @@ impl<
         if let Some(error) = self.error.take() {
             return Some(NotificationClientEvent::Error(error));
         }
+        let idle = !self.discovery.is_active() && self.l2cap.is_unused() && self.rfcomm.is_unused();
         let event = match self.bearer {
-            Some(Bearer::L2cap { .. }) => self.l2cap.poll_event(&mut self.core)?,
             Some(Bearer::Rfcomm { .. }) => self.rfcomm.poll_event(&mut self.core)?,
-            None => return None,
+            Some(Bearer::L2cap { .. }) | None => self.l2cap.poll_event(&mut self.core)?,
         };
         Some(match event {
             ObexEvent::Connected {
                 handle,
                 connection_id,
                 ..
-            } => NotificationClientEvent::Connected {
-                handle,
-                connection_id,
-            },
+            } => {
+                self.active = false;
+                NotificationClientEvent::Connected {
+                    handle,
+                    connection_id,
+                }
+            }
             ObexEvent::Response { handle, response } => NotificationClientEvent::Response {
                 handle,
                 code: response.code,
@@ -527,7 +575,11 @@ impl<
             ObexEvent::Request { .. } => NotificationClientEvent::Error(Error::UnexpectedState),
             ObexEvent::Disconnected { handle, reason } => {
                 self.active = false;
-                self.bearer = None;
+                // The application may have started the next connection before
+                // it read this.
+                if idle {
+                    self.bearer = None;
+                }
                 NotificationClientEvent::Disconnected { handle, reason }
             }
             ObexEvent::SecurityRequired {

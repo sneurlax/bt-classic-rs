@@ -8,7 +8,8 @@
 
 use bt_classic_core::{
     ChannelDirection, ChannelId, ConnectionResult, Event, HostOps, L2capAction, L2capChannelParams,
-    L2capEvent, LinkEvent, OwnerId, Psm, PsmPolicy, SecurityRequirements, SecurityState,
+    L2capEvent, Link, LinkEvent, Links, OwnerId, Psm, PsmPolicy, SecurityRequirements,
+    SecurityState,
 };
 use bt_core::collections::Deque;
 use bt_core::{BdAddr, ConnHandle, Instant, Status};
@@ -74,6 +75,9 @@ enum QueuedAction {
         cid: ChannelId,
         result: ConnectionResult,
     },
+    Disconnect {
+        cid: ChannelId,
+    },
 }
 
 /// The L2CAP transport state for one OBEX connection.
@@ -92,13 +96,17 @@ pub struct ObexL2capTransport<
     local_psm: Psm,
     state: ObexState,
     handle: Option<ConnHandle>,
-    addr: Option<BdAddr>,
     cid: Option<ChannelId>,
     mtu: u16,
-    security: SecurityState,
+    links: Links,
     awaiting_security: bool,
     connect_requested: bool,
     connect_psm: Option<u16>,
+    /// The link and PSM of a request that `disconnect` gave up on. The peer may
+    /// still accept it.
+    given_up: Option<(ConnHandle, u16)>,
+    /// The channel that opened too late and is being closed.
+    closing: Option<(ConnHandle, ChannelId)>,
     listening: bool,
     actions: Deque<QueuedAction, ACTIONS>,
     now: Instant,
@@ -135,13 +143,14 @@ impl<
             local_psm,
             state: ObexState::Idle,
             handle: None,
-            addr: None,
             cid: None,
             mtu: 0,
-            security: SecurityState::NONE,
+            links: Links::new(),
             awaiting_security: false,
             connect_requested: false,
             connect_psm: None,
+            given_up: None,
+            closing: None,
             listening: false,
             actions: Deque::new(),
             now: Instant::ZERO,
@@ -189,8 +198,10 @@ impl<
 
     /// Returns the peer address reported with the ACL link.
     #[must_use]
-    pub const fn addr(&self) -> Option<BdAddr> {
-        self.addr
+    pub fn addr(&self) -> Option<BdAddr> {
+        self.link()
+            .map(|link| link.addr)
+            .filter(|addr| !addr.is_null())
     }
 
     /// Returns the local L2CAP channel used by the OBEX connection.
@@ -263,7 +274,7 @@ impl<
         ) {
             return Err(Error::UnexpectedState);
         }
-        self.handle = Some(handle);
+        self.use_link(handle);
         self.connect_requested = true;
         self.connect_psm = Some(psm);
         if !self.security_satisfied() {
@@ -318,7 +329,17 @@ impl<
         now: Instant,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
+        if self.role == ObexRole::Client {
+            self.awaiting_security = false;
+        }
         if self.cid.is_none() {
+            if self.role == ObexRole::Client {
+                core.clear_security_required();
+            }
+            if self.is_opening() && !self.withdraw_connect() {
+                self.given_up = self.handle.zip(self.connect_psm);
+            }
             self.state = if self.role == ObexRole::Server && self.listening {
                 ObexState::Listening
             } else {
@@ -466,18 +487,39 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.links.update(link);
             return match link {
-                LinkEvent::Connected { handle, addr } => self.on_connected(core, handle, addr),
+                LinkEvent::Connected { handle, .. } => self.on_connected(core, handle),
                 LinkEvent::Disconnected { handle, reason } => {
                     self.on_disconnected(core, handle, reason)
                 }
-                LinkEvent::SecurityState { handle, state } => self.on_security(handle, state),
+                LinkEvent::SecurityState { handle, .. } => self.on_security(handle),
                 LinkEvent::SecurityRequired {
                     handle,
                     requirements,
                 } => {
-                    self.awaiting_security = true;
-                    core.raise_security_required(u32::from(handle.raw()), requirements);
+                    let Event::SecurityRequired { psm, .. } = event else {
+                        return Ok(());
+                    };
+                    let owned = match self.role {
+                        ObexRole::Server => {
+                            self.listening
+                                && *psm == self.local_psm.get()
+                                && (self.handle.is_none() || self.handle == Some(handle))
+                        }
+                        ObexRole::Client => {
+                            self.connect_requested
+                                && self.handle == Some(handle)
+                                && self.connect_psm == Some(*psm)
+                        }
+                    };
+                    if owned {
+                        if self.handle == Some(handle) {
+                            self.awaiting_security = true;
+                            self.state = ObexState::WaitingForSecurity;
+                        }
+                        core.raise_security_required(u32::from(handle.raw()), requirements);
+                    }
                     Ok(())
                 }
             };
@@ -495,7 +537,13 @@ impl<
                     direction,
                 } => self.on_channel_opened(core, handle, cid, psm, mtu, direction),
                 L2capEvent::Data { cid, data, .. } => self.on_data(core, cid, data),
-                L2capEvent::Closed { cid, reason, .. } => self.on_channel_closed(core, cid, reason),
+                L2capEvent::Closed {
+                    handle,
+                    cid,
+                    psm,
+                    direction,
+                    reason,
+                } => self.on_channel_closed(core, handle, cid, psm, direction, reason),
                 L2capEvent::TxReady { .. } => Ok(()),
             };
         }
@@ -518,27 +566,38 @@ impl<
         core.next_deadline()
     }
 
+    /// Returns the next action that opens, answers, or closes a channel.
+    ///
+    /// These need no session. A facade that carries its session on another bearer
+    /// polls them here, because a channel that it gave up on can still open.
+    pub fn poll_channel_action(&mut self) -> Option<L2capAction<'static>> {
+        Some(match self.actions.pop_front()? {
+            QueuedAction::Connect {
+                handle,
+                psm,
+                params,
+            } => L2capAction::Connect {
+                handle,
+                psm,
+                params,
+            },
+            QueuedAction::Accept { cid, params } => L2capAction::Accept { cid, params },
+            QueuedAction::Reject { cid, result } => L2capAction::Reject { cid, result },
+            QueuedAction::Disconnect { cid } => L2capAction::Disconnect { cid },
+        })
+    }
+
     /// Returns the next action to apply to the core.
     pub fn poll_action<'a>(
         &'a mut self,
         core: &'a mut ObexSession<PACKET, BODY, EVENTS, OUT>,
     ) -> Option<L2capAction<'a>> {
-        if let Some(action) = self.actions.pop_front() {
-            return Some(match action {
-                QueuedAction::Connect {
-                    handle,
-                    psm,
-                    params,
-                } => L2capAction::Connect {
-                    handle,
-                    psm,
-                    params,
-                },
-                QueuedAction::Accept { cid, params } => L2capAction::Accept { cid, params },
-                QueuedAction::Reject { cid, result } => L2capAction::Reject { cid, result },
-            });
+        if let Some(action) = self.poll_channel_action() {
+            return Some(action);
         }
 
+        // Yield `None` once after the final `Send` so the driver flushes the
+        // SDU before `l2cap_disconnect` moves the channel to `WaitDisconnect`.
         if core.current_packet().is_none()
             && core.take_disconnect()
             && let Some(cid) = self.cid
@@ -556,6 +615,36 @@ impl<
     #[must_use]
     pub fn has_action(&self, core: &ObexSession<PACKET, BODY, EVENTS, OUT>) -> bool {
         !self.actions.is_empty() || core.current_packet().is_some()
+    }
+
+    /// Refuses a channel on this server's PSM while another bearer has one on
+    /// `link`. Another link may have a server of its own.
+    pub(crate) fn refuse_while_busy(
+        &mut self,
+        link: Option<ConnHandle>,
+        event: &Event<'_>,
+    ) -> Result<(), Error> {
+        match event.l2cap() {
+            Some(L2capEvent::Request { handle, cid, psm })
+                if link == Some(handle) && psm == self.local_psm.get() =>
+            {
+                self.push_action(QueuedAction::Reject {
+                    cid,
+                    result: ConnectionResult::NoResourcesAvailable,
+                })
+            }
+            // The other bearer opened its channel after this one was accepted.
+            Some(L2capEvent::Opened {
+                handle,
+                cid,
+                psm,
+                direction: ChannelDirection::Inbound,
+                ..
+            }) if link == Some(handle) && psm == self.local_psm.get() => {
+                self.push_action(QueuedAction::Disconnect { cid })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Returns whether an application event is queued.
@@ -619,14 +708,12 @@ impl<
         &mut self,
         core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>,
         handle: ConnHandle,
-        addr: BdAddr,
     ) -> Result<(), Error> {
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
         self.handle = Some(handle);
-        self.addr = Some(addr);
-        if !self.security_satisfied() {
+        if self.wants_link() && !self.security_satisfied() {
             self.require_security(core);
             return Ok(());
         }
@@ -639,19 +726,24 @@ impl<
         handle: ConnHandle,
         reason: Status,
     ) -> Result<(), Error> {
+        self.given_up.take_if(|(link, _)| *link == handle);
+        self.closing.take_if(|(link, _)| *link == handle);
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
-        core.disconnected(self.now, DisconnectReason::from(reason));
-        self.reset_link(core);
+        // The other bearer may carry the shared session over another link.
+        if self.cid.is_some() || self.is_opening() || self.connect_requested {
+            core.disconnected_with_link(self.now, u32::from(handle.raw()), reason.into());
+            core.set_bearer_max_packet(0);
+        }
+        self.reset_link();
         Ok(())
     }
 
-    fn on_security(&mut self, handle: ConnHandle, state: SecurityState) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+    fn on_security(&mut self, handle: ConnHandle) -> Result<(), Error> {
+        if self.handle != Some(handle) {
             return Ok(());
         }
-        self.security = state;
         if self.awaiting_security && self.security_satisfied() {
             self.awaiting_security = false;
             self.link_ready()?;
@@ -664,10 +756,10 @@ impl<
             return Ok(());
         };
         if self.role == ObexRole::Client && self.connect_requested {
-            self.connect_requested = false;
             if let Some(psm) = self.connect_psm {
                 self.begin_connect(handle, psm)
             } else {
+                self.connect_requested = false;
                 Ok(())
             }
         } else if self.role == ObexRole::Server && self.listening {
@@ -731,6 +823,32 @@ impl<
         if psm == bt_classic_core::sdp::SDP_PSM {
             return Ok(());
         }
+        if self.role == ObexRole::Client {
+            if direction != ChannelDirection::Outbound {
+                return Ok(());
+            }
+            let wanted =
+                self.is_opening() && self.handle == Some(handle) && self.connect_psm == Some(psm);
+            if !wanted {
+                if self.given_up == Some((handle, psm)) && self.cid != Some(cid) {
+                    self.given_up = None;
+                    self.closing = Some((handle, cid));
+                    return self.push_action(QueuedAction::Disconnect { cid });
+                }
+                if self.cid.is_some()
+                    && self.cid != Some(cid)
+                    && self.handle == Some(handle)
+                    && self.connect_psm == Some(psm)
+                {
+                    self.closing = Some((handle, cid));
+                    return self.push_action(QueuedAction::Disconnect { cid });
+                }
+                return Ok(());
+            }
+            // An earlier request may have opened it.
+            self.given_up.take_if(|g| *g == (handle, psm));
+            self.withdraw_connect();
+        }
 
         let expected = self.connect_psm.unwrap_or(self.local_psm.get());
         if psm != expected {
@@ -743,6 +861,9 @@ impl<
             return Ok(());
         }
         if self.role == ObexRole::Server && direction != ChannelDirection::Inbound {
+            return Ok(());
+        }
+        if self.role == ObexRole::Client && direction != ChannelDirection::Outbound {
             return Ok(());
         }
         self.handle = Some(handle);
@@ -771,13 +892,28 @@ impl<
     fn on_channel_closed(
         &mut self,
         core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>,
+        handle: ConnHandle,
         cid: ChannelId,
+        psm: u16,
+        direction: ChannelDirection,
         reason: Status,
     ) -> Result<(), Error> {
-        if self.cid != Some(cid) {
+        if self.closing == Some((handle, cid)) {
+            self.closing = None;
             return Ok(());
         }
-        core.disconnected(self.now, DisconnectReason::from(reason));
+        if direction == ChannelDirection::Outbound {
+            self.given_up.take_if(|g| *g == (handle, psm));
+        }
+        let refused = self.is_opening()
+            && !self.connect_is_queued()
+            && direction == ChannelDirection::Outbound
+            && self.handle == Some(handle)
+            && self.connect_psm == Some(psm);
+        if self.cid != Some(cid) && !refused {
+            return Ok(());
+        }
+        core.disconnected_with_link(self.now, u32::from(handle.raw()), reason.into());
         self.cid = None;
         self.mtu = 0;
         core.set_bearer_max_packet(0);
@@ -789,14 +925,50 @@ impl<
         Ok(())
     }
 
+    /// Returns whether a client neither has a channel nor waits for one.
+    ///
+    /// This checks the channel and pending connect state directly instead of
+    /// relying on [`Self::state`].
+    #[must_use]
+    pub fn is_unused(&self) -> bool {
+        self.cid.is_none() && !self.is_opening() && !self.connect_requested
+    }
+
+    /// Returns whether a client waits for its channel.
+    fn is_opening(&self) -> bool {
+        self.role == ObexRole::Client && self.cid.is_none() && self.state == ObexState::Connecting
+    }
+
+    /// Returns whether the request for the channel has not left yet.
+    fn connect_is_queued(&self) -> bool {
+        (&self.actions)
+            .into_iter()
+            .any(|action| matches!(action, QueuedAction::Connect { .. }))
+    }
+
+    /// Takes back the request for the channel. Returns whether it was in time.
+    fn withdraw_connect(&mut self) -> bool {
+        let queued = self.actions.len();
+        for _ in 0..queued {
+            if let Some(action) = self.actions.pop_front()
+                && !matches!(action, QueuedAction::Connect { .. })
+            {
+                let _ = self.actions.push_back(action);
+            }
+        }
+        self.actions.len() < queued
+    }
+
     fn begin_connect(&mut self, handle: ConnHandle, psm: u16) -> Result<(), Error> {
-        self.connect_psm = Some(psm);
-        self.state = ObexState::Connecting;
         self.push_action(QueuedAction::Connect {
             handle,
             psm,
             params: self.config.params,
-        })
+        })?;
+        self.connect_requested = false;
+        self.connect_psm = Some(psm);
+        self.state = ObexState::Connecting;
+        Ok(())
     }
 
     fn sync_state(&mut self, core: &ObexSession<PACKET, BODY, EVENTS, OUT>) {
@@ -821,9 +993,35 @@ impl<
             .map_err(|_| Error::NoResources)
     }
 
+    /// Returns whether this transport currently wants to open or accept a
+    /// channel on its ACL link.
+    fn wants_link(&self) -> bool {
+        match self.role {
+            ObexRole::Server => self.listening,
+            ObexRole::Client => self.connect_requested,
+        }
+    }
+
+    /// Returns the ACL link that the transport follows.
+    fn link(&self) -> Option<Link> {
+        self.links.by_handle(self.handle?)
+    }
+
+    /// Follows the link that the caller connects on. A wait for the security of
+    /// another link ends.
+    fn use_link(&mut self, handle: ConnHandle) {
+        if self.handle != Some(handle) {
+            self.handle = Some(handle);
+            self.awaiting_security = false;
+        }
+    }
+
     fn security_satisfied(&self) -> bool {
         match self.config.security {
-            Some(requirements) => requirements.is_satisfied_by(self.security),
+            Some(requirements) => requirements.is_satisfied_by(
+                self.link()
+                    .map_or(SecurityState::NONE, |link| link.security),
+            ),
             None => true,
         }
     }
@@ -839,17 +1037,14 @@ impl<
         }
     }
 
-    fn reset_link(&mut self, core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>) {
+    fn reset_link(&mut self) {
         self.handle = None;
-        self.addr = None;
         self.cid = None;
         self.mtu = 0;
-        self.security = SecurityState::NONE;
         self.awaiting_security = false;
         self.connect_requested = false;
         self.connect_psm = None;
         self.actions.clear();
-        core.set_bearer_max_packet(0);
         self.state = if self.listening {
             ObexState::WaitingForLink
         } else {

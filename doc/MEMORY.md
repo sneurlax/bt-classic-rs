@@ -58,26 +58,26 @@ Per-unit costs:
 | `HfpCore` / `HspCore` | engine only | The composed stack holds one core per configured profile plus one shared `RfcommSession`; PCM pairs are caller-provided |
 | `AvrcpController` / `AvrcpTarget` | 9,072 | metadata 2 × 512 + two AVCTP channels; no cover-art state |
 | `AvrcpTarget` with `SmallBufferProfile` | 5,072 | 256-B messages, 336-B packets, 256-B metadata |
-| `AvrcpCoverArt` | 7,904 | 8 × 512-B event bodies + 4 × 512-B out packets |
-| `AvrcpCoverArt` with `SmallCoverArtProfile` | 2,624 | 4 × 256-B event bodies + 2 × 256-B out packets |
-| `ObexSession` | 7,552 | 8 × 512-B event bodies + 4 × 512-B out packets |
-| `ObexL2capTransport` | 304 | L2CAP policy/lifecycle only; no session |
-| `ObexRfcommTransport` | 656 | Reassembly buffer and RFCOMM policy only; no session |
-| `DualBearer` | 968 | Two transports plus active-bearer state; no session |
-| `BipClient` | 6,944 | `ObexSession` + `SdpProbe` |
-| `BipServer` | 6,832 | `ObexSession` |
-| `PbapClient` | 8,784 | One `ObexSession` + two transports + `SdpProbe` |
-| `PbapServer` (dual) | 8,528 | One `ObexSession` + `DualBearer` + profile state |
-| `PbapL2capServer` | 7,864 | One `ObexSession` + L2CAP transport |
-| `PbapRfcommServer` | 8,216 | One `ObexSession` + RFCOMM transport |
-| `MapClient` | 8,784 | One `ObexSession` + two transports + `SdpProbe` |
-| `MapServer` (dual) | 8,528 | One `ObexSession` + `DualBearer` + profile state |
-| `MapL2capServer` | 7,864 | One `ObexSession` + L2CAP transport |
-| `MapRfcommServer` | 8,216 | One `ObexSession` + RFCOMM transport |
-| `MapNotificationClient` | 8,648 | One `ObexSession` + two transports + `SdpProbe` |
-| `MapNotificationServer` (dual) | 8,528 | One `ObexSession` + `DualBearer` + profile state |
-| `MapNotificationL2capServer` | 7,864 | One `ObexSession` + L2CAP transport |
-| `MapNotificationRfcommServer` | 8,216 | One `ObexSession` + RFCOMM transport |
+| `AvrcpCoverArt` | 8,448 | 8 × 512-B event bodies + 4 × 512-B out packets |
+| `AvrcpCoverArt` with `SmallCoverArtProfile` | 4,376 | 4 × 256-B event bodies + 2 × 256-B out packets |
+| `ObexSession` | 7,536 | 8 × 512-B event bodies + 4 × 512-B out packets |
+| `ObexL2capTransport` | 456 | L2CAP policy/lifecycle and 8 remembered links × 16; no session |
+| `ObexRfcommTransport` | 800 | Reassembly buffer, RFCOMM policy, and 8 remembered links × 16; no session |
+| `DualBearer` | 1,264 | Two transports plus active-bearer state; no session |
+| `BipClient` | 8,400 | `ObexSession` + `SdpProbe` |
+| `BipServer` | 8,000 | `ObexSession` |
+| `PbapClient` | 9,312 | One `ObexSession` + two transports + `SdpProbe` |
+| `PbapServer` (dual) | 8,808 | One `ObexSession` + `DualBearer` + profile state |
+| `PbapL2capServer` | 8,000 | One `ObexSession` + L2CAP transport |
+| `PbapRfcommServer` | 8,344 | One `ObexSession` + RFCOMM transport |
+| `MapClient` | 9,320 | One `ObexSession` + two transports + `SdpProbe` |
+| `MapServer` (dual) | 8,808 | One `ObexSession` + `DualBearer` + profile state |
+| `MapL2capServer` | 8,000 | One `ObexSession` + L2CAP transport |
+| `MapRfcommServer` | 8,344 | One `ObexSession` + RFCOMM transport |
+| `MapNotificationClient` | 9,192 | One `ObexSession` + two transports + `SdpProbe` |
+| `MapNotificationServer` (dual) | 8,808 | One `ObexSession` + `DualBearer` + profile state |
+| `MapNotificationL2capServer` | 8,000 | One `ObexSession` + L2CAP transport |
+| `MapNotificationRfcommServer` | 8,344 | One `ObexSession` + RFCOMM transport |
 | `HidHost` | 5,976 | 4 devices × (256-B descriptor + 256-B report) |
 | `HidDevice` | 4,120 | descriptor + report + out queue |
 | SBC `Encoder` / `Decoder` | 2,432 / 1,632 | codec state |
@@ -144,7 +144,7 @@ are the lengths of the slices passed to the facade:
 | `Host<1, 4, 256, 256, 8, 64>` | 16,080 (vs 37,320) |
 | `HfpHandsFree<60, 8>` | 12,016 (vs 12,336) |
 | `HidHost<2, 128, 128, 8, 8, 2>` | 2,720 (vs 5,976) |
-| `ObexSession<256, 256, 8, 2>` | 2,648 (vs 7,552) |
+| `ObexSession<256, 256, 8, 2>` | 5,664 (vs 7,536) |
 
 With `alloc`, the `Host` row is 1,136 B for every capacity combination: the
 capacities act as caps on demand-grown heap tables, so they cost nothing until

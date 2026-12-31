@@ -381,9 +381,9 @@ impl<
 
 /// An OBEX server that accepts L2CAP and RFCOMM connections on one facade.
 ///
-/// The first bearer to connect wins. An RFCOMM DLC that arrives on the OBEX
-/// server channel while L2CAP is active is rejected cleanly. Both transports
-/// share the single `ObexSession` supplied by the profile facade.
+/// The first bearer to open a channel wins. A channel on the other one is refused
+/// until the first is closed. Both transports share the single `ObexSession`
+/// supplied by the profile facade.
 pub struct DualBearer<
     const PACKET: usize = 512,
     const BODY: usize = 512,
@@ -394,6 +394,13 @@ pub struct DualBearer<
     l2cap: ObexL2capTransport<PACKET, BODY, ACTIONS, EVENTS, OUT>,
     rfcomm: ObexRfcommTransport<PACKET, BODY, ACTIONS, EVENTS, OUT>,
     active: Option<Bearer>,
+}
+
+/// One of the two transports of a [`DualBearer`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    L2cap,
+    Rfcomm,
 }
 
 /// A [`DualBearer`] with the default capacities.
@@ -417,6 +424,17 @@ impl<
             l2cap,
             rfcomm,
             active: None,
+        }
+    }
+
+    /// Returns the transport that currently holds an open channel or DLC.
+    fn transport(&self) -> Option<Transport> {
+        if ObexL2capTransport::channel(&self.l2cap).is_some() {
+            Some(Transport::L2cap)
+        } else if ObexRfcommTransport::dlci(&self.rfcomm).is_some() {
+            Some(Transport::Rfcomm)
+        } else {
+            None
         }
     }
 }
@@ -534,15 +552,24 @@ impl<
         event: &Event<'_>,
     ) -> Result<(), Error> {
         // Link events go to both transports so whichever bearer arrives first
-        // sees the correct link state. Once a bearer is active, L2CAP events
+        // sees the correct link state. Once a bearer has a channel, L2CAP events
         // are hidden from RFCOMM and vice versa.
-        if !matches!(self.active, Some(Bearer::Rfcomm { .. })) || event.link().is_some() {
-            ObexL2capTransport::handle_core_event(&mut self.l2cap, core, now, event)?;
+        let transport = self.transport();
+        let result = (|| {
+            if transport != Some(Transport::Rfcomm) || event.link().is_some() {
+                ObexL2capTransport::handle_core_event(&mut self.l2cap, core, now, event)?;
+            } else {
+                self.l2cap.refuse_while_busy(self.rfcomm.handle(), event)?;
+            }
+            if transport != Some(Transport::L2cap) || event.link().is_some() {
+                ObexRfcommTransport::handle_core_event(&mut self.rfcomm, core, now, event)?;
+            }
+            Ok(())
+        })();
+        if self.transport().is_none() || !core.is_connected() {
+            self.active = None;
         }
-        if !matches!(self.active, Some(Bearer::L2cap { .. })) || event.link().is_some() {
-            ObexRfcommTransport::handle_core_event(&mut self.rfcomm, core, now, event)?;
-        }
-        Ok(())
+        result
     }
 
     fn handle_rfcomm_event(
@@ -551,18 +578,22 @@ impl<
         now: Instant,
         event: &RfcommEvent<'_>,
     ) -> Result<(), Error> {
-        if matches!(self.active, Some(Bearer::L2cap { .. })) {
-            if let RfcommEvent::Incoming { dlci, .. } = event {
-                ObexRfcommTransport::reject_dlci(&mut self.rfcomm, *dlci)?;
-            }
-            return Ok(());
+        if self.transport() == Some(Transport::L2cap) {
+            return self.rfcomm.refuse_while_busy(self.l2cap.handle(), event);
         }
-        ObexRfcommTransport::handle_rfcomm_event(&mut self.rfcomm, core, now, event)
+        let result = ObexRfcommTransport::handle_rfcomm_event(&mut self.rfcomm, core, now, event);
+        if self.transport().is_none() || !core.is_connected() {
+            self.active = None;
+        }
+        result
     }
 
     fn handle_timeout(&mut self, core: &mut Self::Core, now: Instant) {
         ObexL2capTransport::handle_timeout(&mut self.l2cap, core, now);
         ObexRfcommTransport::handle_timeout(&mut self.rfcomm, core, now);
+        if self.transport().is_none() || !core.is_connected() {
+            self.active = None;
+        }
     }
 
     fn next_deadline(&self, core: &Self::Core) -> Option<Instant> {
@@ -570,20 +601,20 @@ impl<
     }
 
     fn poll_action<'a>(&'a mut self, core: &'a mut Self::Core) -> Option<ObexAction<'a>> {
-        match self.active {
-            Some(Bearer::L2cap { .. }) => {
-                return ObexL2capTransport::poll_action(&mut self.l2cap, core)
-                    .map(ObexAction::L2cap);
-            }
-            Some(Bearer::Rfcomm { .. }) => {
-                return ObexRfcommTransport::poll_action(&mut self.rfcomm, core);
-            }
-            None => {}
+        // Channel actions belong to a transport and not to the session: a refusal
+        // for the second bearer goes out while the first one has the channel.
+        if let Some(action) = self.l2cap.poll_channel_action() {
+            return Some(ObexAction::L2cap(action));
         }
-        if ObexL2capTransport::has_action(&self.l2cap, core) {
-            return ObexL2capTransport::poll_action(&mut self.l2cap, core).map(ObexAction::L2cap);
+        if let Some(action) = self.rfcomm.poll_channel_action() {
+            return Some(action);
         }
-        ObexRfcommTransport::poll_action(&mut self.rfcomm, core)
+        match self.transport()? {
+            Transport::L2cap => {
+                ObexL2capTransport::poll_action(&mut self.l2cap, core).map(ObexAction::L2cap)
+            }
+            Transport::Rfcomm => ObexRfcommTransport::poll_action(&mut self.rfcomm, core),
+        }
     }
 
     fn send_complete(
@@ -599,41 +630,30 @@ impl<
     }
 
     fn poll_event<'a>(&'a mut self, core: &'a mut Self::Core) -> Option<ObexEvent<'a>> {
-        #[derive(Clone, Copy)]
-        enum Source {
-            L2cap,
-            Rfcomm,
-        }
-
         let server_channel = ObexRfcommTransport::config(&self.rfcomm).server_channel;
         let l2cap_psm = ObexL2capTransport::psm(&self.l2cap);
-        let source = match self.active {
-            Some(Bearer::L2cap { .. }) => Source::L2cap,
-            Some(Bearer::Rfcomm { .. }) => Source::Rfcomm,
-            // The transports share one session, so `core.is_connected()` cannot
-            // tell them apart. Use the transport-local channel/DLC state.
-            None if ObexL2capTransport::channel(&self.l2cap).is_some() => Source::L2cap,
-            None if ObexRfcommTransport::dlci(&self.rfcomm).is_some() => Source::Rfcomm,
-            None if core.has_event() => {
-                if ObexL2capTransport::handle(&self.l2cap).is_some() {
-                    Source::L2cap
-                } else {
-                    Source::Rfcomm
-                }
+        let live = self.transport();
+        let still_connected = core.is_connected();
+        let transport = match live {
+            Some(transport) => transport,
+            None if ObexL2capTransport::handle(&self.l2cap).is_some() => Transport::L2cap,
+            None => Transport::Rfcomm,
+        };
+        let event = match transport {
+            Transport::L2cap => ObexL2capTransport::poll_event(&mut self.l2cap, core)?,
+            Transport::Rfcomm => ObexRfcommTransport::poll_event(&mut self.rfcomm, core)?,
+        };
+        match (&event, live) {
+            (ObexEvent::Connected { .. }, Some(Transport::L2cap)) if still_connected => {
+                self.active = Some(Bearer::L2cap { psm: l2cap_psm });
             }
-            None => return None,
-        };
-        let event = match source {
-            Source::L2cap => ObexL2capTransport::poll_event(&mut self.l2cap, core)?,
-            Source::Rfcomm => ObexRfcommTransport::poll_event(&mut self.rfcomm, core)?,
-        };
-        if matches!(event, ObexEvent::Connected { .. }) {
-            self.active = Some(match source {
-                Source::L2cap => Bearer::L2cap { psm: l2cap_psm },
-                Source::Rfcomm => Bearer::Rfcomm { server_channel },
-            });
-        } else if matches!(event, ObexEvent::Disconnected { .. }) {
-            self.active = None;
+            (ObexEvent::Connected { .. }, Some(Transport::Rfcomm)) if still_connected => {
+                self.active = Some(Bearer::Rfcomm { server_channel });
+            }
+            (ObexEvent::Connected { .. }, _) | (ObexEvent::Disconnected { .. }, _) => {
+                self.active = None;
+            }
+            _ => {}
         }
         Some(event)
     }
@@ -669,5 +689,252 @@ impl<
 
     fn dlci(&self) -> Option<u8> {
         ObexRfcommTransport::dlci(&self.rfcomm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::RfcommObexAction;
+    use crate::header::PacketWriter;
+    use crate::packet::{self, Message, ResponseCode};
+    use crate::{ObexConfig, ObexL2capConfig, ObexRfcommConfig, ObexRole};
+    use bt_classic_core::{ChannelDirection, L2capAction};
+    use bt_classic_rfcomm::frame;
+    use bt_core::{BdAddr, Role};
+
+    const TARGET: [u8; 16] = [0x11; 16];
+    const LINK: ConnHandle = ConnHandle::new(1).unwrap();
+    const OTHER_LINK: ConnHandle = ConnHandle::new(2).unwrap();
+    const CID: ChannelId = ChannelId::new(0x40).unwrap();
+
+    struct Server {
+        core: ObexSession<512, 512, 8, 4>,
+        bearer: DefaultDualBearer,
+    }
+
+    impl Server {
+        /// A listening server on a link that has no channel yet.
+        fn new() -> Self {
+            let obex = ObexConfig {
+                target: Some(TARGET),
+                ..ObexConfig::DEFAULT
+            };
+            let l2cap = ObexL2capConfig {
+                security: None,
+                ..ObexL2capConfig::DEFAULT
+            };
+            let rfcomm = ObexRfcommConfig {
+                security: None,
+                ..ObexRfcommConfig::DEFAULT
+            };
+            let mut server = Self {
+                core: ObexSession::new(ObexRole::Server, obex).unwrap(),
+                bearer: DualBearer::new(
+                    ObexL2capTransport::new(ObexRole::Server, l2cap).unwrap(),
+                    ObexRfcommTransport::new(ObexRole::Server, rfcomm).unwrap(),
+                ),
+            };
+            server.core_event(&Event::Connected {
+                handle: LINK,
+                addr: BdAddr::new([1; 6]),
+                role: Role::Peripheral,
+                encryption: Default::default(),
+            });
+            let now = Instant::ZERO;
+            server.bearer.listen(&mut server.core, now).unwrap();
+            while server.action().is_some() {}
+            server
+        }
+
+        fn core_event(&mut self, event: &Event<'_>) {
+            self.bearer
+                .handle_core_event(&mut self.core, Instant::ZERO, event)
+                .unwrap();
+        }
+
+        fn rfcomm_event(&mut self, event: &RfcommEvent<'_>) {
+            self.bearer
+                .handle_rfcomm_event(&mut self.core, Instant::ZERO, event)
+                .unwrap();
+        }
+
+        fn action(&mut self) -> Option<ObexAction<'_>> {
+            self.bearer.poll_action(&mut self.core)
+        }
+
+        fn dlci(&self) -> u8 {
+            let channel = self.bearer.rfcomm_server_channel().unwrap();
+            frame::dlci_for(channel.get(), false)
+        }
+
+        fn l2cap_opened(&mut self, cid: ChannelId) {
+            let psm = self.bearer.l2cap_psm().unwrap();
+            self.core_event(&Event::L2capChannelOpened {
+                handle: LINK,
+                cid,
+                psm,
+                mtu: 512,
+                direction: ChannelDirection::Inbound,
+            });
+        }
+
+        fn rfcomm_opened(&mut self) {
+            let dlci = self.dlci();
+            self.rfcomm_event(&RfcommEvent::ChannelOpened { handle: LINK, dlci });
+        }
+
+        /// Sends `CONNECT` for `target` over the L2CAP channel or the DLC.
+        fn connect(&mut self, over_l2cap: bool, target: &[u8]) {
+            let mut buffer = [0u8; 64];
+            let mut writer = PacketWriter::request(&mut buffer, packet::opcode::CONNECT).unwrap();
+            writer.push(&[packet::VERSION, 0, 0x02, 0x00]).unwrap();
+            writer.add_target(target).unwrap();
+            let data = writer.finish().unwrap();
+            if over_l2cap {
+                self.core_event(&Event::L2capData {
+                    handle: LINK,
+                    cid: CID,
+                    data,
+                });
+            } else {
+                let dlci = self.dlci();
+                self.rfcomm_event(&RfcommEvent::Data {
+                    handle: LINK,
+                    dlci,
+                    data,
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_connect_is_answered_before_a_bearer_is_active() {
+        let mut server = Server::new();
+        server.l2cap_opened(CID);
+        server.connect(true, &[0x22; 16]);
+        assert_eq!(server.bearer.bearer(), None);
+        match server.action() {
+            Some(ObexAction::L2cap(L2capAction::Send { data, .. })) => assert_eq!(
+                Message::parse(data).unwrap().response_code(),
+                ResponseCode::NotAcceptable
+            ),
+            other => panic!("no refusal: {other:?}"),
+        }
+        assert!(server.action().is_none());
+        assert!(matches!(
+            server.action(),
+            Some(ObexAction::L2cap(L2capAction::Disconnect { cid: CID }))
+        ));
+        assert!(server.action().is_none());
+    }
+
+    #[test]
+    fn a_silent_channel_is_closed_after_the_response_timeout() {
+        let mut server = Server::new();
+        server.l2cap_opened(CID);
+        let deadline = server.bearer.next_deadline(&server.core).unwrap();
+        server.bearer.handle_timeout(&mut server.core, deadline);
+        assert!(matches!(
+            server.action(),
+            Some(ObexAction::L2cap(L2capAction::Disconnect { cid: CID }))
+        ));
+    }
+
+    /// With and without a session, because `CONNECT` may still be on its way.
+    #[test]
+    fn the_other_bearer_is_refused_while_one_has_a_channel() {
+        for connected in [false, true] {
+            let mut server = Server::new();
+            let dlci = server.dlci();
+            server.l2cap_opened(CID);
+            if connected {
+                server.connect(true, &TARGET);
+                while server.bearer.poll_event(&mut server.core).is_some() {}
+                while server.action().is_some() {}
+            }
+            let incoming = |handle| RfcommEvent::Incoming {
+                handle,
+                dlci,
+                server_channel: ObexRfcommConfig::DEFAULT.server_channel,
+            };
+            server.rfcomm_event(&incoming(LINK));
+            assert!(matches!(
+                server.action(),
+                Some(ObexAction::Rfcomm(RfcommObexAction::Reject { dlci: refused })) if refused == dlci
+            ));
+            // The RFCOMM session may have accepted the DLC by itself.
+            server.rfcomm_opened();
+            assert!(matches!(
+                server.action(),
+                Some(ObexAction::Rfcomm(RfcommObexAction::Disconnect { dlci: closed })) if closed == dlci
+            ));
+            // The application may have another server for another link.
+            server.rfcomm_event(&incoming(OTHER_LINK));
+            assert!(server.action().is_none());
+
+            let mut server = Server::new();
+            server.rfcomm_opened();
+            if connected {
+                server.connect(false, &TARGET);
+                while server.bearer.poll_event(&mut server.core).is_some() {}
+                while server.action().is_some() {
+                    server.bearer.send_complete(&mut server.core, Ok(()));
+                }
+            }
+            let psm = server.bearer.l2cap_psm().unwrap();
+            let request = |handle| Event::L2capChannelRequest {
+                handle,
+                cid: CID,
+                psm,
+            };
+            server.core_event(&request(LINK));
+            assert!(matches!(
+                server.action(),
+                Some(ObexAction::L2cap(L2capAction::Reject { cid: CID, .. }))
+            ));
+            // This one was accepted before the DLC opened.
+            server.l2cap_opened(CID);
+            assert!(matches!(
+                server.action(),
+                Some(ObexAction::L2cap(L2capAction::Disconnect { cid: CID }))
+            ));
+            server.core_event(&request(OTHER_LINK));
+            assert!(server.action().is_none());
+        }
+    }
+
+    #[test]
+    fn the_other_bearer_can_connect_after_a_session_closes_before_poll_event() {
+        let mut server = Server::new();
+        let dlci = server.dlci();
+        server.l2cap_opened(CID);
+        server.connect(true, &TARGET);
+        while server.bearer.poll_event(&mut server.core).is_some() {}
+        while server.action().is_some() {}
+        assert!(matches!(server.bearer.bearer(), Some(Bearer::L2cap { .. })));
+
+        // Close L2CAP without polling `Disconnected` first (also models a full
+        // queue dropping `Disconnected`).
+        let psm = server.bearer.l2cap_psm().unwrap();
+        server.core_event(&Event::L2capChannelClosed {
+            handle: LINK,
+            cid: CID,
+            psm,
+            direction: ChannelDirection::Inbound,
+            reason: bt_core::Status::SUCCESS,
+        });
+        assert_eq!(server.bearer.bearer(), None);
+
+        // RFCOMM must be accepted right away instead of rejected as busy.
+        server.rfcomm_event(&RfcommEvent::Incoming {
+            handle: LINK,
+            dlci,
+            server_channel: ObexRfcommConfig::DEFAULT.server_channel,
+        });
+        assert!(matches!(
+            server.action(),
+            Some(ObexAction::Rfcomm(RfcommObexAction::Accept { dlci: accepted })) if accepted == dlci
+        ));
     }
 }

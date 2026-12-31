@@ -27,7 +27,7 @@
 //! that result; the packet stays queued and is returned again. Call it with
 //! `Ok(())` after a successful send.
 
-use bt_classic_core::{Event, LinkEvent, SecurityRequirements, SecurityState};
+use bt_classic_core::{Event, Link, LinkEvent, Links, SecurityRequirements, SecurityState};
 use bt_classic_rfcomm::{RfcommEvent, ServerChannel};
 use bt_core::collections::Deque;
 use bt_core::{BdAddr, ConnHandle, Instant, Status};
@@ -106,12 +106,16 @@ pub struct ObexRfcommTransport<
     config: ObexRfcommConfig,
     state: ObexState,
     handle: Option<ConnHandle>,
-    addr: Option<BdAddr>,
     dlci: Option<u8>,
-    security: SecurityState,
+    links: Links,
     awaiting_security: bool,
     connect_requested: bool,
     connect_channel: Option<ServerChannel>,
+    /// The link and channel of a request that `disconnect` gave up on. The peer
+    /// may still accept it.
+    given_up: Option<(ConnHandle, ServerChannel)>,
+    /// The DLC that opened too late and is being closed.
+    closing: Option<(ConnHandle, u8)>,
     listening: bool,
     actions: Deque<QueuedAction, ACTIONS>,
     rx: [u8; PACKET],
@@ -147,12 +151,13 @@ impl<
             config,
             state: ObexState::Idle,
             handle: None,
-            addr: None,
             dlci: None,
-            security: SecurityState::NONE,
+            links: Links::new(),
             awaiting_security: false,
             connect_requested: false,
             connect_channel: None,
+            given_up: None,
+            closing: None,
             listening: false,
             actions: Deque::new(),
             rx: [0; PACKET],
@@ -188,8 +193,10 @@ impl<
 
     /// Returns the peer address, once known.
     #[must_use]
-    pub const fn addr(&self) -> Option<BdAddr> {
-        self.addr
+    pub fn addr(&self) -> Option<BdAddr> {
+        self.link()
+            .map(|link| link.addr)
+            .filter(|addr| !addr.is_null())
     }
 
     /// Returns the local DLCI, once open.
@@ -251,7 +258,7 @@ impl<
         ) {
             return Err(Error::UnexpectedState);
         }
-        self.handle = Some(handle);
+        self.use_link(handle);
         self.connect_requested = true;
         self.connect_channel = Some(server_channel);
         if !self.security_satisfied() {
@@ -310,7 +317,17 @@ impl<
         now: Instant,
     ) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
+        if self.role == ObexRole::Client {
+            self.awaiting_security = false;
+        }
         if self.dlci.is_none() {
+            if self.role == ObexRole::Client {
+                core.clear_security_required();
+            }
+            if self.is_opening() && !self.withdraw_connect() {
+                self.given_up = self.handle.zip(self.connect_channel);
+            }
             self.state = if self.role == ObexRole::Server && self.listening {
                 ObexState::Listening
             } else {
@@ -458,26 +475,49 @@ impl<
     ) -> Result<(), Error> {
         self.now = now;
         if let Some(link) = event.link() {
+            self.links.update(link);
             return match link {
-                LinkEvent::Connected { handle, addr } => self.on_connected(core, handle, addr),
+                LinkEvent::Connected { handle, .. } => self.on_connected(core, handle),
                 LinkEvent::Disconnected { handle, reason } => {
+                    self.given_up.take_if(|(link, _)| *link == handle);
+                    self.closing.take_if(|(link, _)| *link == handle);
                     if self.handle.is_some() && self.handle != Some(handle) {
                         return Ok(());
                     }
-                    core.disconnected(now, DisconnectReason::from(reason));
-                    self.reset_link(core);
+                    // The other bearer may carry the shared session over
+                    // another link.
+                    if self.dlci.is_some() || self.is_opening() || self.connect_requested {
+                        core.disconnected_with_link(now, u32::from(handle.raw()), reason.into());
+                        core.set_bearer_max_packet(0);
+                    }
+                    self.reset_link();
                     Ok(())
                 }
-                LinkEvent::SecurityState { handle, state } => self.on_security(handle, state),
+                LinkEvent::SecurityState { handle, .. } => self.on_security(handle),
                 LinkEvent::SecurityRequired {
                     handle,
                     requirements,
                 } => {
-                    if self.handle.is_some() && self.handle != Some(handle) {
+                    let Event::SecurityRequired { psm, .. } = event else {
                         return Ok(());
+                    };
+                    let owned = *psm == bt_classic_rfcomm::PSM
+                        && match self.role {
+                            ObexRole::Server => {
+                                self.listening
+                                    && (self.handle.is_none() || self.handle == Some(handle))
+                            }
+                            ObexRole::Client => {
+                                self.connect_requested && self.handle == Some(handle)
+                            }
+                        };
+                    if owned {
+                        if self.handle == Some(handle) {
+                            self.awaiting_security = true;
+                            self.state = ObexState::WaitingForSecurity;
+                        }
+                        core.raise_security_required(u32::from(handle.raw()), requirements);
                     }
-                    self.awaiting_security = true;
-                    core.raise_security_required(u32::from(handle.raw()), requirements);
                     Ok(())
                 }
             };
@@ -487,8 +527,10 @@ impl<
 
     /// Consumes an RFCOMM event from the application's shared session.
     ///
-    /// Events for other DLCs owned by SPP or HFP are ignored. If a packet in the
-    /// event fails, those behind it are handled before the error is returned.
+    /// The session is shared, so events for the DLCs and server channels of
+    /// other profiles arrive here too. They are ignored: a server owns its
+    /// configured server channel, a client the one it asked for. If a packet in
+    /// the event fails, those behind it are handled before the error is returned.
     pub fn handle_rfcomm_event(
         &mut self,
         core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>,
@@ -508,15 +550,15 @@ impl<
                 dlci,
                 server_channel,
             } => {
-                if self.role != ObexRole::Server
-                    || !self.listening
-                    || self.dlci.is_some()
-                    || *server_channel != self.config.server_channel
-                {
-                    self.push_action(QueuedAction::Reject { dlci: *dlci })?;
+                // The session refuses channels that nobody listens on, so any
+                // other channel has an owner that answers for it.
+                if self.role != ObexRole::Server || *server_channel != self.config.server_channel {
                     return Ok(());
                 }
                 if self.handle.is_some() && self.handle != Some(*handle) {
+                    return Ok(());
+                }
+                if !self.listening || self.dlci.is_some() {
                     self.push_action(QueuedAction::Reject { dlci: *dlci })?;
                     return Ok(());
                 }
@@ -530,7 +572,29 @@ impl<
                 self.push_action(QueuedAction::Accept { dlci: *dlci })
             }
             RfcommEvent::ChannelOpened { handle, dlci } => {
-                if self.handle.is_some() && self.handle != Some(*handle) {
+                if self.role == ObexRole::Client {
+                    let wanted =
+                        self.is_opening() && self.handle == Some(*handle) && self.owns_dlci(*dlci);
+                    if !wanted {
+                        let channel = bt_classic_rfcomm::frame::server_channel(*dlci);
+                        if self
+                            .given_up
+                            .is_some_and(|(link, ch)| link == *handle && ch.get() == channel)
+                            && self.dlci != Some(*dlci)
+                        {
+                            self.given_up = None;
+                            self.closing = Some((*handle, *dlci));
+                            return self.push_action(QueuedAction::Disconnect { dlci: *dlci });
+                        }
+                        return Ok(());
+                    }
+                    let channel = bt_classic_rfcomm::frame::server_channel(*dlci);
+                    self.given_up
+                        .take_if(|(link, ch)| *link == *handle && ch.get() == channel);
+                } else if (self.handle.is_some() && self.handle != Some(*handle))
+                    || !self.listening
+                    || !self.owns_dlci(*dlci)
+                {
                     return Ok(());
                 }
                 if let Some(current) = self.dlci {
@@ -539,6 +603,8 @@ impl<
                     }
                     return Ok(());
                 }
+                // An earlier request may have opened it.
+                self.withdraw_connect();
                 self.handle = Some(*handle);
                 self.dlci = Some(*dlci);
                 self.rx_len = 0;
@@ -562,14 +628,40 @@ impl<
                 dlci,
                 reason,
             } => {
-                if *dlci != 0 && self.dlci != Some(*dlci) {
+                if *dlci == 0 {
+                    self.given_up.take_if(|(link, _)| *link == *handle);
+                    self.closing.take_if(|(link, _)| *link == *handle);
+                } else {
+                    if self.closing == Some((*handle, *dlci)) {
+                        self.closing = None;
+                        return Ok(());
+                    }
+                    if self.dlci != Some(*dlci) {
+                        let channel = bt_classic_rfcomm::frame::server_channel(*dlci);
+                        self.given_up
+                            .take_if(|(link, ch)| *link == *handle && ch.get() == channel);
+                    }
+                }
+                if self.connect_is_queued() {
+                    // This is the end of an earlier connection.
+                    return Ok(());
+                }
+                let refused = self.is_opening() && self.owns_dlci(*dlci);
+                if *dlci != 0 && self.dlci != Some(*dlci) && !refused {
                     return Ok(());
                 }
                 if self.handle.is_some() && self.handle != Some(*handle) {
                     return Ok(());
                 }
-                core.disconnected(now, DisconnectReason::from(*reason));
-                self.reset_session(core);
+                if self.dlci.is_some() || self.is_opening() {
+                    core.disconnected_with_link(
+                        now,
+                        u32::from(handle.raw()),
+                        DisconnectReason::from(*reason),
+                    );
+                    core.set_bearer_max_packet(0);
+                    self.reset_session();
+                }
                 Ok(())
             }
             RfcommEvent::Credit { .. } => Ok(()),
@@ -597,37 +689,39 @@ impl<
         core.next_deadline()
     }
 
+    /// Returns the next action that opens, answers, or closes a DLC.
+    ///
+    /// These need no session. A facade that carries its session on another bearer
+    /// polls them here, because a DLC that it gave up on can still open.
+    pub fn poll_channel_action(&mut self) -> Option<ObexAction<'static>> {
+        Some(ObexAction::Rfcomm(match self.actions.pop_front()? {
+            QueuedAction::Listen {
+                handle,
+                server_channel,
+            } => RfcommObexAction::Listen {
+                handle,
+                server_channel,
+            },
+            QueuedAction::Connect {
+                handle,
+                server_channel,
+            } => RfcommObexAction::Connect {
+                handle,
+                server_channel,
+            },
+            QueuedAction::Accept { dlci } => RfcommObexAction::Accept { dlci },
+            QueuedAction::Reject { dlci } => RfcommObexAction::Reject { dlci },
+            QueuedAction::Disconnect { dlci } => RfcommObexAction::Disconnect { dlci },
+        }))
+    }
+
     /// Returns the next RFCOMM action.
     pub fn poll_action<'a>(
         &'a mut self,
         core: &'a mut ObexSession<PACKET, BODY, EVENTS, OUT>,
     ) -> Option<ObexAction<'a>> {
-        if let Some(action) = self.actions.pop_front() {
-            return Some(match action {
-                QueuedAction::Listen {
-                    handle,
-                    server_channel,
-                } => ObexAction::Rfcomm(RfcommObexAction::Listen {
-                    handle,
-                    server_channel,
-                }),
-                QueuedAction::Connect {
-                    handle,
-                    server_channel,
-                } => ObexAction::Rfcomm(RfcommObexAction::Connect {
-                    handle,
-                    server_channel,
-                }),
-                QueuedAction::Accept { dlci } => {
-                    ObexAction::Rfcomm(RfcommObexAction::Accept { dlci })
-                }
-                QueuedAction::Reject { dlci } => {
-                    ObexAction::Rfcomm(RfcommObexAction::Reject { dlci })
-                }
-                QueuedAction::Disconnect { dlci } => {
-                    ObexAction::Rfcomm(RfcommObexAction::Disconnect { dlci })
-                }
-            });
+        if let Some(action) = self.poll_channel_action() {
+            return Some(action);
         }
 
         let dlci = self.dlci?;
@@ -645,12 +739,71 @@ impl<
         None
     }
 
-    /// Queues a rejection for an inbound DLC owned by another profile.
+    /// Returns whether a client neither has a DLC nor waits for one.
     ///
-    /// Composed servers use this when a DLC arrives on the PBAP/RFCOMM server
-    /// channel while the facade already has an active L2CAP session.
-    pub fn reject_dlci(&mut self, dlci: u8) -> Result<(), Error> {
-        self.push_action(QueuedAction::Reject { dlci })
+    /// This checks the DLC and pending connect state directly instead of
+    /// relying on [`Self::state`].
+    #[must_use]
+    pub fn is_unused(&self) -> bool {
+        self.dlci.is_none() && !self.is_opening() && !self.connect_requested
+    }
+
+    /// Returns whether a client waits for its DLC.
+    fn is_opening(&self) -> bool {
+        self.role == ObexRole::Client && self.dlci.is_none() && self.state == ObexState::Connecting
+    }
+
+    /// Returns whether the request for the DLC has not left yet.
+    fn connect_is_queued(&self) -> bool {
+        (&self.actions)
+            .into_iter()
+            .any(|action| matches!(action, QueuedAction::Connect { .. }))
+    }
+
+    /// Takes back the request for the DLC. Returns whether it was in time.
+    fn withdraw_connect(&mut self) -> bool {
+        let queued = self.actions.len();
+        for _ in 0..queued {
+            if let Some(action) = self.actions.pop_front()
+                && !matches!(action, QueuedAction::Connect { .. })
+            {
+                let _ = self.actions.push_back(action);
+            }
+        }
+        self.actions.len() < queued
+    }
+
+    /// Returns whether `dlci` carries the server channel this transport uses.
+    fn owns_dlci(&self, dlci: u8) -> bool {
+        let channel = match self.role {
+            ObexRole::Server => Some(self.config.server_channel),
+            ObexRole::Client => self.connect_channel,
+        };
+        channel
+            .is_some_and(|channel| channel.get() == bt_classic_rfcomm::frame::server_channel(dlci))
+    }
+
+    /// Refuses a DLC on this server's channel while another bearer carries the
+    /// session on `link`. Another link may have a server of its own.
+    pub(crate) fn refuse_while_busy(
+        &mut self,
+        link: Option<ConnHandle>,
+        event: &RfcommEvent<'_>,
+    ) -> Result<(), Error> {
+        match event {
+            RfcommEvent::Incoming { handle, dlci, .. }
+                if link == Some(*handle) && self.owns_dlci(*dlci) =>
+            {
+                self.push_action(QueuedAction::Reject { dlci: *dlci })
+            }
+            // The session accepted the DLC by itself.
+            RfcommEvent::ChannelOpened { handle, dlci }
+                if link == Some(*handle) && self.owns_dlci(*dlci) =>
+            {
+                self.push_action(QueuedAction::Disconnect { dlci: *dlci })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Commits or retries the send most recently yielded by
@@ -784,25 +937,22 @@ impl<
         &mut self,
         core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>,
         handle: ConnHandle,
-        addr: BdAddr,
     ) -> Result<(), Error> {
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
         self.handle = Some(handle);
-        self.addr = Some(addr);
-        if !self.security_satisfied() {
+        if self.wants_link() && !self.security_satisfied() {
             self.require_security(core);
             return Ok(());
         }
         self.link_ready()
     }
 
-    fn on_security(&mut self, handle: ConnHandle, state: SecurityState) -> Result<(), Error> {
-        if self.handle.is_some() && self.handle != Some(handle) {
+    fn on_security(&mut self, handle: ConnHandle) -> Result<(), Error> {
+        if self.handle != Some(handle) {
             return Ok(());
         }
-        self.security = state;
         if self.awaiting_security && self.security_satisfied() {
             self.awaiting_security = false;
             self.link_ready()?;
@@ -819,9 +969,10 @@ impl<
             self.state = ObexState::Listening;
         }
         if self.role == ObexRole::Client && self.connect_requested {
-            self.connect_requested = false;
             if let Some(channel) = self.connect_channel {
                 self.begin_connect(handle, channel)?;
+            } else {
+                self.connect_requested = false;
             }
         }
         Ok(())
@@ -832,11 +983,13 @@ impl<
         handle: ConnHandle,
         server_channel: ServerChannel,
     ) -> Result<(), Error> {
-        self.state = ObexState::Connecting;
         self.push_action(QueuedAction::Connect {
             handle,
             server_channel,
-        })
+        })?;
+        self.connect_requested = false;
+        self.state = ObexState::Connecting;
+        Ok(())
     }
 
     fn queue_listen(&mut self, handle: ConnHandle) -> Result<(), Error> {
@@ -881,9 +1034,35 @@ impl<
             .map_err(|_| Error::NoResources)
     }
 
+    /// Returns whether this transport currently wants to open or accept a DLC
+    /// on its ACL link.
+    fn wants_link(&self) -> bool {
+        match self.role {
+            ObexRole::Server => self.listening,
+            ObexRole::Client => self.connect_requested,
+        }
+    }
+
+    /// Returns the ACL link that the transport follows.
+    fn link(&self) -> Option<Link> {
+        self.links.by_handle(self.handle?)
+    }
+
+    /// Follows the link that the caller connects on. A wait for the security of
+    /// another link ends.
+    fn use_link(&mut self, handle: ConnHandle) {
+        if self.handle != Some(handle) {
+            self.handle = Some(handle);
+            self.awaiting_security = false;
+        }
+    }
+
     fn security_satisfied(&self) -> bool {
         match self.config.security {
-            Some(requirements) => requirements.is_satisfied_by(self.security),
+            Some(requirements) => requirements.is_satisfied_by(
+                self.link()
+                    .map_or(SecurityState::NONE, |link| link.security),
+            ),
             None => true,
         }
     }
@@ -899,11 +1078,10 @@ impl<
         }
     }
 
-    fn reset_session(&mut self, core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>) {
+    fn reset_session(&mut self) {
         self.dlci = None;
         self.rx_len = 0;
         self.send_pending = false;
-        core.set_bearer_max_packet(0);
         self.actions.clear();
         self.state = if self.role == ObexRole::Server && self.listening {
             ObexState::Listening
@@ -912,14 +1090,12 @@ impl<
         };
     }
 
-    fn reset_link(&mut self, core: &mut ObexSession<PACKET, BODY, EVENTS, OUT>) {
+    fn reset_link(&mut self) {
         self.handle = None;
-        self.addr = None;
-        self.security = SecurityState::NONE;
         self.awaiting_security = false;
         self.connect_requested = false;
         self.connect_channel = None;
-        self.reset_session(core);
+        self.reset_session();
         self.state = if self.listening {
             ObexState::WaitingForLink
         } else {
@@ -1030,6 +1206,14 @@ mod tests {
     }
 
     fn open_server(adapter: &mut TestAdapter) {
+        if !adapter.transport.is_listening()
+            && adapter
+                .transport
+                .listen(&mut adapter.core, Instant::ZERO)
+                .is_ok()
+        {
+            while adapter.poll_action().is_some() {}
+        }
         adapter
             .handle_rfcomm_event(
                 Instant::ZERO,
@@ -1244,7 +1428,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(adapter.state(), ObexState::Idle);
+        assert_eq!(adapter.state(), ObexState::Listening);
         assert!(adapter.dlci().is_none());
     }
 
@@ -1287,9 +1471,81 @@ mod tests {
         ));
     }
 
+    /// Everything another profile's DLC reports on a shared session.
+    fn foreign_dlc_events(server_channel: u8) -> [RfcommEvent<'static>; 4] {
+        let dlci = frame::dlci_for(server_channel, false);
+        [
+            RfcommEvent::Incoming {
+                handle: handle(),
+                dlci,
+                server_channel: ServerChannel::new(server_channel).unwrap(),
+            },
+            RfcommEvent::ChannelOpened {
+                handle: handle(),
+                dlci,
+            },
+            RfcommEvent::Data {
+                handle: handle(),
+                dlci,
+                data: b"AT\r",
+            },
+            RfcommEvent::Closed {
+                handle: handle(),
+                dlci,
+                reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+            },
+        ]
+    }
+
+    #[test]
+    fn dlcs_of_other_profiles_are_left_alone() {
+        for connected in [false, true] {
+            for mut adapter in [server(), client()] {
+                if adapter.transport.role == ObexRole::Client {
+                    adapter
+                        .transport
+                        .connect_channel(
+                            &mut adapter.core,
+                            Instant::ZERO,
+                            handle(),
+                            ServerChannel::new(3).unwrap(),
+                        )
+                        .unwrap();
+                }
+                while adapter.poll_action().is_some() {}
+                if connected {
+                    open_server(&mut adapter);
+                    while adapter.poll_action().is_some() {
+                        adapter.send_complete(Ok(()));
+                    }
+                }
+                let own = adapter.dlci();
+                for event in foreign_dlc_events(4) {
+                    adapter.handle_rfcomm_event(Instant::ZERO, &event).unwrap();
+                    assert!(adapter.poll_action().is_none(), "{event:?}");
+                    assert!(adapter.poll_event().is_none(), "{event:?}");
+                    assert_eq!(adapter.dlci(), own, "{event:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn would_block_retries_the_same_packet() {
         let mut adapter = client();
+        adapter
+            .transport
+            .connect_channel(
+                &mut adapter.core,
+                Instant::ZERO,
+                handle(),
+                ServerChannel::new(3).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            adapter.poll_action(),
+            Some(ObexAction::Rfcomm(RfcommObexAction::Connect { .. }))
+        ));
         adapter
             .handle_rfcomm_event(
                 Instant::ZERO,
@@ -1314,6 +1570,44 @@ mod tests {
         };
         assert_eq!(retry, first);
         adapter.send_complete(Ok(()));
+        assert!(adapter.poll_action().is_none());
+    }
+
+    #[test]
+    fn server_ignores_incoming_on_other_links_and_channel_opened_while_not_listening() {
+        let mut adapter = server();
+        // While not listening, an outbound client DLC on the same channel number
+        // must not be adopted or disconnected.
+        adapter
+            .handle_rfcomm_event(
+                Instant::ZERO,
+                &RfcommEvent::ChannelOpened {
+                    handle: handle(),
+                    dlci: dlci(),
+                },
+            )
+            .unwrap();
+        assert_eq!(adapter.dlci(), None);
+        assert!(adapter.poll_action().is_none());
+
+        // Once bound to link 1, an incoming request on link 2 is ignored rather
+        // than rejected on link 1's RFCOMM session.
+        adapter
+            .transport
+            .listen(&mut adapter.core, Instant::ZERO)
+            .unwrap();
+        open_server(&mut adapter);
+        let other = ConnHandle::new(2).unwrap();
+        adapter
+            .handle_rfcomm_event(
+                Instant::ZERO,
+                &RfcommEvent::Incoming {
+                    handle: other,
+                    dlci: dlci(),
+                    server_channel: ServerChannel::new(3).unwrap(),
+                },
+            )
+            .unwrap();
         assert!(adapter.poll_action().is_none());
     }
 }

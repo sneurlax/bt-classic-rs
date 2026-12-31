@@ -2,7 +2,9 @@
 //! simulated ACL link.
 #![allow(dead_code)]
 
-use bt_classic_core::{DefaultHost, HostConfig, ScanEnable, ScoLinkType, ScoParams, VoiceSetting};
+use bt_classic_core::{
+    DefaultHost, EncryptionEnabled, HostConfig, ScanEnable, ScoLinkType, ScoParams, VoiceSetting,
+};
 use bt_core::{BdAddr, ClassOfDevice, ConnHandle, Instant, PbFlag, Role, Status, hci::codes::op};
 
 use super::fake_controller::FakeController;
@@ -467,6 +469,21 @@ impl Pair {
             now,
             max_outgoing_a: 0,
             max_outgoing_b: 0,
+        }
+    }
+
+    /// Authenticates and encrypts the link on both sides.
+    pub fn secure(&mut self) {
+        for (stack, controller) in [(&mut self.a, &self.ca), (&mut self.b, &self.cb)] {
+            controller.authentication_complete(stack, self.now, Status::SUCCESS, self.handle);
+            controller.encryption_change_v2(
+                stack,
+                self.now,
+                Status::SUCCESS,
+                self.handle,
+                EncryptionEnabled::OnAesCcm,
+                16,
+            );
         }
     }
 

@@ -1,11 +1,12 @@
 //! The security requirement of a standalone RFCOMM server applies to every
-//! ACL link, whatever handle the controller assigns to it.
+//! ACL link, whatever handle the controller assigns to it, and to the audio link
+//! of a call as well.
 
 mod support;
 
 use bt_classic_core::{
-    ActionSource, CoreEventHandler, DefaultHost, EncryptionEnabled, Event, HostOps, L2capAction,
-    Listening, ListeningProfile, OwnerId, PendingActions, Psm, PsmPolicy, Registrar,
+    ActionSource, CoreEventHandler, DefaultHost, EncryptionEnabled, Event, HostConfig, HostOps,
+    L2capAction, Listening, ListeningProfile, OwnerId, PendingActions, Psm, PsmPolicy, Registrar,
     SecurityRequirements, Timeline, drive,
 };
 use bt_classic_hfp::{
@@ -19,10 +20,10 @@ use bt_classic_pbap::{PbapConfig, PbapRfcommServer, ServerEvent};
 use bt_classic_rfcomm::{DefaultRfcommSession, RfcommConfig, ServerChannel};
 use bt_classic_spp::{DefaultSpp, SppConfig, SppEvent};
 use bt_classic_tests::support::pcm::{pcm_i16, pcm_u8};
-use bt_core::{BdAddr, ConnHandle, Instant, PbFlag, Role, Status};
+use bt_core::{BdAddr, ClassOfDevice, ConnHandle, Instant, PbFlag, Role, Status, hci::codes::op};
 use support::{
     fake_controller::FakeController,
-    stack::{PEER_A, establish_link, initialized, l2cap_pdu, signal_command},
+    stack::{PEER_A, establish_link, initialized_with, l2cap_pdu, signal_command},
 };
 
 const RFCOMM_PSM: u16 = 0x0003;
@@ -56,7 +57,11 @@ struct Server<F> {
 impl<F: ListeningProfile + ActionSource> Server<F> {
     fn new(mut facade: F) -> Self {
         let controller = FakeController::default();
-        let mut host = initialized(&controller, NOW);
+        let config = HostConfig {
+            accept_incoming_sco: true,
+            ..HostConfig::default()
+        };
+        let mut host = initialized_with(&controller, config, NOW);
         let other = PsmPolicy::manual(1024).with_security(required().unwrap());
         host.register_psm(Psm::new(OTHER_PSM).unwrap(), other)
             .unwrap();
@@ -71,11 +76,15 @@ impl<F: ListeningProfile + ActionSource> Server<F> {
         }
     }
 
-    fn link_up(&mut self, handle: ConnHandle) {
-        // Each device has its own address.
+    /// Each device has its own address.
+    fn addr(handle: ConnHandle) -> BdAddr {
         let mut raw = PEER_A.octets();
         raw[0] ^= handle.raw() as u8;
-        let addr = BdAddr::new(raw);
+        BdAddr::new(raw)
+    }
+
+    fn link_up(&mut self, handle: ConnHandle) {
+        let addr = Self::addr(handle);
         establish_link(&mut self.host, &self.controller, NOW, handle, addr);
         // `establish_link` consumes the events of the host.
         let connected = Event::Connected {
@@ -152,6 +161,30 @@ impl<F: ListeningProfile + ActionSource> Server<F> {
                 .completed_packets(&mut self.host, NOW, sent_on, 1);
         }
         result.expect("the request was not answered")
+    }
+
+    /// Requests an eSCO link and returns whether the server accepts it.
+    fn accepts_audio(&mut self, handle: ConnHandle) -> bool {
+        const ESCO: u8 = 2;
+        let (addr, class) = (Self::addr(handle), ClassOfDevice::UNSPECIFIED);
+        self.controller
+            .connection_request(&mut self.host, NOW, addr, class, ESCO);
+        self.service();
+        let commands = self.controller.poll_commands(&mut self.host);
+        let [answer] = &commands[..] else {
+            panic!("the request needs one answer: {commands:?}");
+        };
+        self.controller
+            .command_status(&mut self.host, NOW, answer.opcode, Status::SUCCESS);
+        match answer.opcode {
+            op::ENHANCED_ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST => true,
+            op::REJECT_SYNCHRONOUS_CONNECTION_REQUEST => {
+                let reason = Status::REJECTED_DUE_TO_SECURITY_REASONS;
+                assert_eq!(answer.packet[9], reason.raw());
+                false
+            }
+            other => panic!("unexpected command {other:#06x}"),
+        }
     }
 }
 
@@ -441,4 +474,22 @@ fn a_security_request_for_another_link_does_not_count() {
     asks_for_the_security_of_its_own_link("HSP gateway", hsp_gateway(required()));
     asks_for_the_security_of_its_own_link("HSP headset", hsp_headset(required()));
     asks_for_the_security_of_its_own_link("PBAP", phone_book(required()));
+}
+
+/// A device can ask for the audio link without opening RFCOMM first.
+fn secures_audio<F: ListeningProfile + ActionSource>(name: &str, facade: F) {
+    let handle = ConnHandle::new(1).unwrap();
+    let mut server = Server::new(facade);
+    server.link_up(handle);
+    assert!(!server.accepts_audio(handle), "{name}: without security");
+    server.secure(handle);
+    assert!(server.accepts_audio(handle), "{name}: with security");
+}
+
+#[test]
+fn incoming_audio_needs_the_security_of_the_profile() {
+    secures_audio("HFP gateway", hfp_gateway(required()));
+    secures_audio("HFP hands-free", hfp_hands_free(required()));
+    secures_audio("HSP gateway", hsp_gateway(required()));
+    secures_audio("HSP headset", hsp_headset(required()));
 }

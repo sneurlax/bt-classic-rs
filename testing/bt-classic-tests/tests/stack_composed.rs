@@ -63,6 +63,7 @@ struct FakeStack {
     sdp_disconnect_owners: Vec<OwnerId>,
     sdp_search_owners: Vec<OwnerId>,
     sdp_continue_owners: Vec<OwnerId>,
+    sco_rejects: Vec<HostRejectReason>,
 }
 
 impl FakeStack {
@@ -82,6 +83,7 @@ impl FakeStack {
             sdp_disconnect_owners: Vec::new(),
             sdp_search_owners: Vec::new(),
             sdp_continue_owners: Vec::new(),
+            sco_rejects: Vec::new(),
         }
     }
 
@@ -249,7 +251,8 @@ impl HostOps for FakeStack {
         Ok(())
     }
 
-    fn reject_sco(&mut self, _handle: ConnHandle, _reason: HostRejectReason) -> Result<(), Error> {
+    fn reject_sco(&mut self, _handle: ConnHandle, reason: HostRejectReason) -> Result<(), Error> {
+        self.sco_rejects.push(reason);
         Ok(())
     }
 
@@ -966,6 +969,66 @@ fn deadlines_aggregate_the_session_and_profiles() {
     // profiles has one yet, so the aggregate is the session deadline.
     let aggregate = fixture.stack.next_deadline();
     assert_eq!(aggregate, session_deadline);
+}
+
+/// The encryption can end while the service level connection is open.
+#[test]
+fn incoming_audio_needs_a_link_that_is_still_secured() {
+    use bt_classic_core::{Event, ScoLinkType};
+
+    let required = SecurityRequirements {
+        authentication: true,
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let encryption_changed = |encryption| Event::EncryptionChanged {
+        handle: handle(),
+        status: Status::SUCCESS,
+        encryption,
+        key_size: Some(16),
+        security: SecurityState {
+            authenticated: true,
+            encryption,
+            key_size: 16,
+            ..SecurityState::NONE
+        },
+    };
+    let now = bt_core::Instant::ZERO;
+    for server_channel in [HFP_CHANNEL, HSP_CHANNEL] {
+        let mut fixture = fixture_unlistened_with(|config| {
+            let mut hfp = HfpConfig::audio_gateway(channel(HFP_CHANNEL));
+            hfp.security = Some(required);
+            config.hfp = Some(HfpRoleConfig::AudioGateway(hfp));
+            let mut hsp = HspConfig::audio_gateway(channel(HSP_CHANNEL));
+            hsp.security = Some(required);
+            config.hsp = Some(HspRoleConfig::AudioGateway(hsp));
+        });
+        fixture.stack.listen(now).unwrap();
+        let on = EncryptionEnabled::OnAesCcm;
+        for event in [connected_event(), encryption_changed(on)] {
+            let event = RoutedEvent::new(event, None);
+            fixture.stack.handle_event(now, event).unwrap();
+        }
+        open_inbound_mux(&mut fixture);
+        open_dlc(&mut fixture, server_channel << 1);
+
+        for (encryption, accepts) in [(EncryptionEnabled::Off, 0), (on, 1)] {
+            let request = Event::ScoConnectionRequest {
+                addr: bt_core::BdAddr::NULL,
+                link_type: ScoLinkType::Esco,
+            };
+            for event in [encryption_changed(encryption), request] {
+                let event = RoutedEvent::new(event, None);
+                fixture.stack.handle_event(now, event).unwrap();
+            }
+            fixture.stack.service(now, &mut fixture.fake).unwrap();
+            assert_eq!(fixture.fake.sco_accepts, accepts);
+            assert_eq!(
+                fixture.fake.sco_rejects,
+                [HostRejectReason::REJECTED_DUE_TO_SECURITY_REASONS]
+            );
+        }
+    }
 }
 
 #[test]

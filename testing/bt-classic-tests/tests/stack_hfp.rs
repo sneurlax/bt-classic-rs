@@ -1676,3 +1676,88 @@ fn an_unsupported_codec_offer_makes_the_hands_free_re_advertise() {
         harness.at_trace
     );
 }
+
+#[test]
+fn rejected_incoming_audio_does_not_wedge_hands_free() {
+    let required = SecurityRequirements {
+        authentication: true,
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let mut hf_config = HfpConfig::hands_free().with_wideband(true);
+    hf_config.security = Some(required);
+    let mut harness = Harness::with_configs(
+        HfpConfig::audio_gateway(channel(SERVER_CHANNEL)).with_wideband(true),
+        hf_config,
+        WIDEBAND_AG_DATABASE,
+    );
+    let handle = harness.pair.handle;
+    let set_encryption = |harness: &mut Harness, encryption: EncryptionEnabled| {
+        let now = harness.pair.now;
+        harness
+            .hands_free
+            .handle_core_event(
+                now,
+                &Event::EncryptionChanged {
+                    handle,
+                    status: Status::SUCCESS,
+                    encryption,
+                    key_size: Some(16),
+                    security: SecurityState {
+                        authenticated: true,
+                        encryption,
+                        key_size: 16,
+                        ..SecurityState::NONE
+                    },
+                },
+            )
+            .unwrap();
+    };
+    set_encryption(&mut harness, EncryptionEnabled::OnAesCcm);
+    harness.wait_for_slc();
+
+    // Encryption ends, then the gateway offers a codec and asks for SCO.
+    set_encryption(&mut harness, EncryptionEnabled::Off);
+    harness.inject_at_from_agent(b"\r\n+BCS: 2\r\n");
+    harness.drive();
+    let now = harness.pair.now;
+    harness
+        .hands_free
+        .handle_core_event(
+            now,
+            &Event::ScoConnectionRequest {
+                addr: PEER_B,
+                link_type: ScoLinkType::Esco,
+            },
+        )
+        .unwrap();
+    let mut rejected = false;
+    for _ in 0..16 {
+        let Some(action) = harness.hands_free.poll_action() else {
+            break;
+        };
+        if matches!(
+            action,
+            HfpAction::RejectSco {
+                reason: bt_core::HostRejectReason::REJECTED_DUE_TO_SECURITY_REASONS,
+                ..
+            }
+        ) {
+            rejected = true;
+        }
+    }
+    assert!(rejected, "unsecured incoming audio must be rejected");
+
+    // Once encryption is back, the Hands-Free unit can ask for audio again.
+    set_encryption(&mut harness, EncryptionEnabled::OnAesCcm);
+    let now = harness.pair.now;
+    harness.hands_free.start_audio(now).unwrap();
+    harness.drive();
+    assert!(
+        harness
+            .at_lines(AtOrigin::HandsFree)
+            .any(|line| line == &b"AT+BCC"[..]),
+        "hands-free unit stayed wedged after rejecting incoming audio: {:?}",
+        harness.at_trace
+    );
+}

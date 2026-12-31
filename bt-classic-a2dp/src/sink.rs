@@ -60,6 +60,22 @@ const MAX_REORDER_PAYLOAD: usize = 672;
 /// malformed instead of moving the receive timeline far into the future.
 const MAX_GAP_FRAMES: u32 = 4096;
 
+/// Consecutive packets outside the receive window after which the sink follows
+/// the sender to its new position.
+///
+/// One stray packet must not move the timeline. A sender that did move, because
+/// it skipped audio after a radio stall or numbers its packets afresh, goes on
+/// counting from there (compare RFC 3550 Appendix A.1).
+const RESYNC_PACKETS: u8 = 3;
+
+/// Candidate run of consecutive valid packets outside the current RTP window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutsideRun {
+    next_sequence: u16,
+    next_timestamp: u32,
+    count: u8,
+}
+
 /// One out-of-order packet held until its sequence turn or the jitter deadline.
 struct ReorderSlot {
     sequence: u16,
@@ -155,8 +171,6 @@ pub struct SinkConfig {
     pub local_capabilities: bt_classic_sbc::Capabilities,
     /// Codec preferences used when the sink initiates setup.
     pub preferences: Preferences,
-    /// Expected RTP payload type.
-    pub payload_type: u8,
     /// Reordering window in RTP timestamp units.
     ///
     /// Packets with a timestamp behind the expected one by more than this
@@ -172,7 +186,6 @@ impl Default for SinkConfig {
             avdtp: SessionConfig::default(),
             local_capabilities: bt_classic_sbc::Capabilities::a2dp_mandatory(),
             preferences: Preferences::default(),
-            payload_type: rtp::DEFAULT_PAYLOAD_TYPE,
             jitter_target: DEFAULT_JITTER_TARGET,
         }
     }
@@ -182,7 +195,7 @@ impl SinkConfig {
     /// Validates the configuration.
     pub fn validate(&self) -> Result<(), Error> {
         self.avdtp.validate()?;
-        if self.payload_type > 0x7f || self.local_capabilities.validate().is_err() {
+        if self.local_capabilities.validate().is_err() {
             return Err(Error::InvalidParameter);
         }
         Ok(())
@@ -260,6 +273,9 @@ pub struct A2dpSink<'a> {
     seen: u32,
     /// Whether the first media packet established the receive timeline.
     have_sequence: bool,
+    /// Candidate run of consecutive valid packets from a sender outside the
+    /// current receive window.
+    outside: Option<OutsideRun>,
     /// Bounded out-of-order hold buffer.
     reorder: [Option<ReorderSlot>; MAX_REORDER_PACKETS],
     /// When the oldest held gap must be declared lost and released.
@@ -353,6 +369,7 @@ impl<'a> A2dpSink<'a> {
             highest_sequence: 0,
             seen: 0,
             have_sequence: false,
+            outside: None,
             reorder: core::array::from_fn(|_| None),
             jitter_deadline: None,
             ssrc: None,
@@ -1753,36 +1770,37 @@ impl<'a> A2dpSink<'a> {
             Ok(packet) => packet,
             Err(_) => {
                 warn!("rtp", "header rejected", text("packet dropped"));
+                self.outside = None;
                 self.stats.malformed = self.stats.malformed.saturating_add(1);
                 return;
             }
         };
-        if packet.header.payload_type != self.config.payload_type {
-            warn!("rtp", "unexpected payload type", text("packet dropped"));
-            self.stats.malformed = self.stats.malformed.saturating_add(1);
-            return;
-        }
         let payload = match rtp::MediaPayload::parse(packet.payload) {
             Ok(payload) => payload,
             Err(_) => {
                 warn!("rtp", "payload rejected", text("packet dropped"));
+                self.outside = None;
                 self.stats.malformed = self.stats.malformed.saturating_add(1);
                 return;
             }
         };
 
-        if let Some(ssrc) = self.ssrc {
-            if ssrc != packet.header.ssrc {
-                self.reset_reception();
-                self.ssrc = Some(packet.header.ssrc);
-            }
-        } else {
-            self.ssrc = Some(packet.header.ssrc);
-        }
-
         let Some(codec) = self.codec else {
             return;
         };
+        if self.ssrc != Some(packet.header.ssrc) {
+            if !self.validate_payload(payload.frame_count, payload.data) {
+                warn!("rtp", "payload rejected", text("packet dropped"));
+                self.outside = None;
+                self.stats.malformed = self.stats.malformed.saturating_add(1);
+                return;
+            }
+            if self.ssrc.is_some() {
+                self.reset_reception();
+            }
+            self.ssrc = Some(packet.header.ssrc);
+        }
+
         let samples_per_frame = (codec.sbc.pcm_frames() as u32).max(1);
         self.accept_packet(
             &packet.header,
@@ -1792,19 +1810,19 @@ impl<'a> A2dpSink<'a> {
         );
     }
 
-    /// Returns whether `data` is exactly `frame_count` structurally valid SBC
-    /// frames matching the negotiated stream configuration.
+    /// Returns whether `data` is exactly `frame_count` valid SBC frames
+    /// (including header CRC-8) matching the negotiated stream configuration.
     fn validate_payload(&self, frame_count: u8, data: &[u8]) -> bool {
         let Some(codec) = self.codec else {
             return false;
         };
         let mut remaining = data;
         for _ in 0..frame_count {
-            let Ok(config) = Decoder::parse_config(remaining) else {
+            let Ok(config) = Decoder::verify_frame(remaining) else {
                 return false;
             };
             let len = config.frame_len();
-            if len > remaining.len() || !same_stream_config(config, codec.sbc) {
+            if !same_stream_config(config, codec.sbc) {
                 return false;
             }
             remaining = &remaining[len..];
@@ -1823,12 +1841,23 @@ impl<'a> A2dpSink<'a> {
     ) {
         loop {
             if self.is_duplicate(header.sequence) {
+                let buffered_same_ts = self.reorder.iter().any(|slot| {
+                    slot.as_ref().is_some_and(|packet| {
+                        packet.sequence == header.sequence && packet.timestamp == header.timestamp
+                    })
+                });
+                if buffered_same_ts {
+                    self.outside = None;
+                } else if self.follow_sender(header, frame_count, data, samples_per_frame) {
+                    continue;
+                }
                 self.stats.duplicate = self.stats.duplicate.saturating_add(1);
                 return;
             }
 
             if !self.have_sequence {
                 if !self.validate_payload(frame_count, data) {
+                    self.outside = None;
                     self.stats.malformed = self.stats.malformed.saturating_add(1);
                     return;
                 }
@@ -1847,6 +1876,9 @@ impl<'a> A2dpSink<'a> {
             if diff >= 0x8000 {
                 // Behind the next sequence number and not a known duplicate:
                 // it arrived after its reorder slot had already been skipped.
+                if self.follow_sender(header, frame_count, data, samples_per_frame) {
+                    continue;
+                }
                 self.stats.late = self.stats.late.saturating_add(1);
                 return;
             }
@@ -1854,17 +1886,24 @@ impl<'a> A2dpSink<'a> {
             let delta = header.timestamp.wrapping_sub(self.next_timestamp) as i32;
             if diff == 0 {
                 if delta < 0 && delta.unsigned_abs() > self.config.jitter_target {
+                    if self.follow_sender(header, frame_count, data, samples_per_frame) {
+                        continue;
+                    }
                     self.stats.late = self.stats.late.saturating_add(1);
                     return;
                 }
                 if delta > 0 {
                     let frames = (delta as u32) / samples_per_frame;
                     if frames > u32::from(rtp::MAX_FRAMES as u8) {
+                        if self.follow_sender(header, frame_count, data, samples_per_frame) {
+                            continue;
+                        }
                         self.stats.malformed = self.stats.malformed.saturating_add(1);
                         return;
                     }
                 }
                 if !self.validate_payload(frame_count, data) {
+                    self.outside = None;
                     self.stats.malformed = self.stats.malformed.saturating_add(1);
                     return;
                 }
@@ -1885,6 +1924,9 @@ impl<'a> A2dpSink<'a> {
             // packet, which bounds both forward timestamp jumps and sequence
             // jumps that the timestamp does not support.
             if delta < 0 {
+                if self.follow_sender(header, frame_count, data, samples_per_frame) {
+                    continue;
+                }
                 self.stats.late = self.stats.late.saturating_add(1);
                 return;
             }
@@ -1895,16 +1937,23 @@ impl<'a> A2dpSink<'a> {
                 || delta_frames > max_frames
                 || delta_frames > MAX_GAP_FRAMES
             {
+                if self.follow_sender(header, frame_count, data, samples_per_frame) {
+                    continue;
+                }
                 self.stats.malformed = self.stats.malformed.saturating_add(1);
                 return;
             }
             if data.len() > MAX_REORDER_PAYLOAD {
+                if self.follow_sender(header, frame_count, data, samples_per_frame) {
+                    continue;
+                }
                 self.stats.malformed = self.stats.malformed.saturating_add(1);
                 return;
             }
             // Validate the SBC frames before holding the packet so a malformed
             // future packet does not occupy a reorder slot.
             if !self.validate_payload(frame_count, data) {
+                self.outside = None;
                 self.stats.malformed = self.stats.malformed.saturating_add(1);
                 return;
             }
@@ -1926,10 +1975,54 @@ impl<'a> A2dpSink<'a> {
             };
             slot.data[..data.len()].copy_from_slice(data);
             self.reorder[slot_index] = Some(slot);
+            self.outside = None;
             self.stats.reordered = self.stats.reordered.saturating_add(1);
             self.schedule_jitter();
             return;
         }
+    }
+
+    /// Notes a packet outside the receive window.
+    ///
+    /// Returns `true` when [`RESYNC_PACKETS`] consecutive valid packets with
+    /// coherent sequence and timestamp steps followed each other. The old
+    /// position is gone then and the packet is the first of a new one; decoded
+    /// PCM stays.
+    fn follow_sender(
+        &mut self,
+        header: &rtp::Header,
+        frame_count: u8,
+        data: &[u8],
+        samples_per_frame: u32,
+    ) -> bool {
+        if !self.validate_payload(frame_count, data) {
+            self.outside = None;
+            return false;
+        }
+        let continues = self.outside.is_some_and(|run| {
+            if run.next_sequence != header.sequence {
+                return false;
+            }
+            let step = header.timestamp.wrapping_sub(run.next_timestamp) as i32;
+            step >= 0 && (step as u32) / samples_per_frame <= u32::from(rtp::MAX_FRAMES as u8)
+        });
+        let count = if continues {
+            self.outside.map_or(1, |run| run.count + 1)
+        } else {
+            1
+        };
+        if count < RESYNC_PACKETS {
+            let span = u32::from(frame_count).saturating_mul(samples_per_frame);
+            self.outside = Some(OutsideRun {
+                next_sequence: header.sequence.wrapping_add(1),
+                next_timestamp: header.timestamp.wrapping_add(span),
+                count,
+            });
+            return false;
+        }
+        info!("rtp", "following the sender to a new position");
+        self.reset_timeline();
+        true
     }
 
     /// Decodes and commits the packet that is next in sequence order.
@@ -1946,6 +2039,7 @@ impl<'a> A2dpSink<'a> {
         first: bool,
     ) {
         let Some(dropped) = self.try_decode(frame_count, data) else {
+            self.outside = None;
             self.stats.malformed = self.stats.malformed.saturating_add(1);
             return;
         };
@@ -1962,6 +2056,7 @@ impl<'a> A2dpSink<'a> {
             }
         };
 
+        self.outside = None;
         self.stats.received = self.stats.received.saturating_add(1);
         self.stats.lost = self.stats.lost.saturating_add(lost_frames);
         let dropped_u32 = u32::try_from(dropped).unwrap_or(u32::MAX);
@@ -2194,17 +2289,23 @@ impl<'a> A2dpSink<'a> {
     }
 
     fn reset_reception(&mut self) {
+        self.reset_timeline();
+        self.ssrc = None;
+        self.pcm.clear();
+    }
+
+    /// Forgets the RTP position, so the next valid packet sets a new one.
+    fn reset_timeline(&mut self) {
         self.next_sequence = 0;
         self.next_timestamp = 0;
         self.highest_sequence = 0;
         self.seen = 0;
         self.have_sequence = false;
+        self.outside = None;
         self.jitter_deadline = None;
         for slot in &mut self.reorder {
             *slot = None;
         }
-        self.ssrc = None;
-        self.pcm.clear();
     }
 
     fn stop_stream(&mut self) {
@@ -2499,14 +2600,6 @@ mod tests {
                 "A2DP MTUs below 335 bytes must be rejected"
             );
         }
-        assert!(
-            SinkConfig {
-                payload_type: 0x80,
-                ..SinkConfig::default()
-            }
-            .validate()
-            .is_err()
-        );
     }
 
     #[test]
@@ -2712,6 +2805,196 @@ mod tests {
         sink.receive_media(&packet(2, 128, &frame));
         assert_eq!(sink.stats().received, 2);
         assert_eq!(sink.stats().lost, 0);
+    }
+
+    #[test]
+    fn foreign_ssrc_malformed_or_rtcp_packet_preserves_stream_state() {
+        let frame = frame();
+        let mut sink = ready_sink::<8192>();
+        sink.receive_media(&packet(10, 0, &frame));
+        sink.receive_media(&packet(12, 256, &frame));
+        assert_eq!(sink.buffered_samples(), 256);
+        assert_eq!(sink.stats().reordered, 1);
+
+        // RFC 3550 RTCP Sender Report (PT=200 => marker=1, pt=72) whose byte 12
+        // passes MediaPayload::parse, carrying a different SSRC.
+        let rtcp_sr: [u8; 28] = [
+            0x80, 0xC8, 0x00, 0x06, 0x12, 0x34, 0x56, 0x78, 0xE5, 0xA1, 0x00, 0x01, 0x01, 0xAA,
+            0xBB, 0xCC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        sink.receive_media(&rtcp_sr);
+        assert_eq!(sink.buffered_samples(), 256);
+        assert_eq!(sink.stats().malformed, 1);
+
+        // Foreign-SSRC packet carrying a corrupt SBC CRC must also be dropped
+        // without clearing PCM, reorder buffer, or latching the foreign SSRC.
+        let mut bad_crc = frame.clone();
+        bad_crc[3] ^= 0xff;
+        let mut foreign_bad = packet(11, 128, &bad_crc);
+        foreign_bad[8..12].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        sink.receive_media(&foreign_bad);
+        assert_eq!(sink.buffered_samples(), 256);
+        assert_eq!(sink.stats().malformed, 2);
+
+        // Genuine sequence 11 from the original SSRC fills the gap and releases
+        // both 11 and the still-buffered 12.
+        sink.receive_media(&packet(11, 128, &frame));
+        assert_eq!(sink.stats().received, 3);
+        assert_eq!(sink.stats().lost, 0);
+        assert_eq!(sink.buffered_samples(), 768);
+
+        // A valid SBC packet with a new SSRC resets reception and switches SSRC.
+        let mut new_ssrc = packet(1, 0, &frame);
+        new_ssrc[8..12].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        sink.receive_media(&new_ssrc);
+        assert_eq!(sink.stats().received, 4);
+        assert_eq!(sink.buffered_samples(), 256);
+    }
+
+    #[test]
+    fn sender_that_moved_is_followed() {
+        let frame = frame();
+        // Skipped audio (the sequence goes on), a restart from zero, a restart
+        // with the sequence behind but the timestamp ahead, and sequence/
+        // timestamp wrap-around across the resync run.
+        for (sequence, timestamp) in [
+            (41u16, 1_000_000u32),
+            (0, 0),
+            (0, 1_000_000),
+            (65534, u32::MAX - 64),
+        ] {
+            let mut sink = ready_sink::<16384>();
+            for index in 0..41u16 {
+                sink.receive_media(&packet(index, 50_000 + u32::from(index) * 128, &frame));
+            }
+            assert_eq!(sink.stats().received, 41);
+            let buffered = sink.buffered_samples();
+            for index in 0..10u16 {
+                let ts = timestamp.wrapping_add(u32::from(index) * 128);
+                sink.receive_media(&packet(sequence.wrapping_add(index), ts, &frame));
+            }
+            assert_eq!(sink.stats().received, 49, "{sequence} {timestamp}");
+            assert!(sink.buffered_samples() > buffered);
+        }
+
+        // A sender restarting from zero after fewer than 32 packets overlaps
+        // the `seen` duplicate bitmap, yet three consecutive coherent packets
+        // still resync instead of dropping the whole window as duplicates.
+        for timestamp in [0u32, 1_000_000] {
+            let mut sink = ready_sink::<16384>();
+            for index in 0..10u16 {
+                sink.receive_media(&packet(index, u32::from(index) * 128, &frame));
+            }
+            assert_eq!(sink.stats().received, 10);
+            for index in 0..10u16 {
+                let ts = timestamp.wrapping_add(u32::from(index) * 128);
+                sink.receive_media(&packet(index, ts, &frame));
+            }
+            assert_eq!(sink.stats().received, 18, "short restart {timestamp}");
+        }
+    }
+
+    #[test]
+    fn corrupt_incoherent_or_interrupted_outside_packets_do_not_resync() {
+        let frame = frame();
+        let mut bad_crc = frame.clone();
+        bad_crc[3] ^= 0xff;
+
+        // 1. Corrupt SBC CRC packets outside the window must not wipe a held
+        // reorder packet or reset the timeline.
+        let mut sink = ready_sink::<8192>();
+        sink.receive_media(&packet(10, 0, &frame));
+        sink.receive_media(&packet(12, 256, &frame));
+        assert_eq!(sink.stats().reordered, 1);
+        for index in 0..3u16 {
+            sink.receive_media(&packet(
+                500 + index,
+                1_000_000 + u32::from(index) * 128,
+                &bad_crc,
+            ));
+        }
+        // The held packet 12 is still intact; sequence 11 releases both.
+        sink.receive_media(&packet(11, 128, &frame));
+        assert_eq!(sink.stats().received, 3);
+        assert_eq!(sink.stats().lost, 0);
+
+        // 2. Consecutive sequence numbers with incoherent, frozen, or backward
+        // timestamps must not resync or wipe a held reorder packet.
+        for timestamps in [
+            [1_000_000u32, 5_000_000, 9_000_000],
+            [1_000_000, 1_000_000, 1_000_000],
+            [1_000_000, 999_104, 998_208],
+        ] {
+            let mut sink = ready_sink::<8192>();
+            sink.receive_media(&packet(10, 0, &frame));
+            sink.receive_media(&packet(12, 256, &frame));
+            for (index, ts) in timestamps.iter().enumerate() {
+                sink.receive_media(&packet(500 + index as u16, *ts, &frame));
+            }
+            assert_eq!(sink.stats().received, 1, "{timestamps:?}");
+            sink.receive_media(&packet(11, 128, &frame));
+            assert_eq!(sink.stats().received, 3, "{timestamps:?}");
+        }
+
+        // 3. A valid in-window packet (either delivered or buffered in
+        // `reorder`) breaks an outside run so non-consecutive packets do not
+        // trigger resync.
+        for buffered_in_window in [false, true] {
+            let mut sink = ready_sink::<8192>();
+            sink.receive_media(&packet(10, 0, &frame));
+            sink.receive_media(&packet(500, 1_000_000, &frame));
+            sink.receive_media(&packet(501, 1_000_128, &frame));
+            if buffered_in_window {
+                sink.receive_media(&packet(12, 256, &frame));
+            } else {
+                sink.receive_media(&packet(11, 128, &frame));
+            }
+            sink.receive_media(&packet(502, 1_000_256, &frame));
+            if buffered_in_window {
+                // Packet 12 stayed buffered and 502 did not wipe it.
+                sink.receive_media(&packet(11, 128, &frame));
+                assert_eq!(sink.stats().received, 3);
+            } else {
+                assert_eq!(sink.stats().received, 2);
+                sink.receive_media(&packet(12, 256, &frame));
+                assert_eq!(sink.stats().received, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn large_mtu_stall_resyncs_after_three_packets() {
+        // Packets larger than MAX_REORDER_PAYLOAD (672 B) cannot enter the
+        // reorder buffer, yet a small stall must still resync after 3 packets
+        // rather than dropping packets until MAX_GAP_FRAMES.
+        let frame = frame();
+        let six = [
+            &frame[..],
+            &frame[..],
+            &frame[..],
+            &frame[..],
+            &frame[..],
+            &frame[..],
+        ];
+        assert!(six.len() * frame.len() > MAX_REORDER_PAYLOAD);
+        let mut sink = ready_sink::<16384>();
+        let span = 6 * 128u32;
+        for seq in 0..5u16 {
+            sink.receive_media(&packet_with_frames(seq, u32::from(seq) * span, &six));
+        }
+        assert_eq!(sink.stats().received, 5);
+
+        // Stall of 17 SBC frames before packet 5; packets 5..10 arrive
+        // consecutively after the stall.
+        let base = 5 * span + 17 * 128;
+        for offset in 0..5u16 {
+            sink.receive_media(&packet_with_frames(
+                5 + offset,
+                base + u32::from(offset) * span,
+                &six,
+            ));
+        }
+        assert_eq!(sink.stats().received, 8);
     }
 
     #[test]

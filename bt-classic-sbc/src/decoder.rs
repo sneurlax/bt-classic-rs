@@ -145,6 +145,35 @@ impl Decoder {
         Ok(Self::parse_config(frame)?.frame_len())
     }
 
+    /// Parses and verifies one complete SBC frame, including its header CRC-8,
+    /// without running synthesis filtering.
+    pub fn verify_frame(frame: &[u8]) -> Result<Config, Error> {
+        let config = Self::parse_config(frame)?;
+        if frame.len() < config.frame_len() {
+            return Err(Error::Truncated);
+        }
+        let subbands = config.subbands.count();
+        let channels = config.channels();
+        let mut reader = BitReader::new(&frame[4..]);
+        let mut crc = Crc8::new();
+        crc.update_bits(frame[1] as u32, 8);
+        crc.update_bits(frame[2] as u32, 8);
+        if config.is_joint_stereo() {
+            let joint = reader.read(subbands as u8)?;
+            crc.update_bits(joint, subbands as u8);
+        }
+        for _ in 0..channels {
+            for _ in 0..subbands {
+                let value = reader.read(4)?;
+                crc.update_bits(value, 4);
+            }
+        }
+        if frame[3] != crc.value() {
+            return Err(Error::BadCrc);
+        }
+        Ok(config)
+    }
+
     /// Decodes one complete SBC frame into interleaved `i16` PCM samples.
     ///
     /// `out` must have room for `config.pcm_samples()` values. Trailing input
@@ -888,5 +917,50 @@ mod tests {
         frame[1] = 0xBD;
         frame[2] = 53;
         assert_eq!(decoder.decode(&frame, &mut out), Err(Error::BadCrc));
+    }
+
+    #[test]
+    fn verify_frame_checks_header_length_and_crc() {
+        use crate::{AllocationMethod, Blocks, ChannelMode, Encoder, SamplingFrequency};
+
+        let configs = [
+            Config {
+                frequency: SamplingFrequency::Hz44100,
+                channel_mode: ChannelMode::JointStereo,
+                blocks: Blocks::Sixteen,
+                subbands: Subbands::Eight,
+                allocation: AllocationMethod::Loudness,
+                bitpool: 53,
+            },
+            Config {
+                frequency: SamplingFrequency::Hz48000,
+                channel_mode: ChannelMode::Stereo,
+                blocks: Blocks::Eight,
+                subbands: Subbands::Four,
+                allocation: AllocationMethod::Snr,
+                bitpool: 24,
+            },
+            Config::msbc(),
+        ];
+
+        for config in configs {
+            let mut encoder = Encoder::new(config).unwrap();
+            let pcm = [0i16; 256];
+            let mut encoded = [0u8; crate::MAX_FRAME_LEN];
+            let len = encoder
+                .encode(&pcm[..config.pcm_samples()], &mut encoded)
+                .unwrap();
+            assert_eq!(Decoder::verify_frame(&encoded[..len]), Ok(config));
+            assert_eq!(
+                Decoder::verify_frame(&encoded[..len - 1]),
+                Err(Error::Truncated)
+            );
+            let mut bad_crc = encoded;
+            bad_crc[3] ^= 0xff;
+            assert_eq!(Decoder::verify_frame(&bad_crc[..len]), Err(Error::BadCrc));
+            let mut bad_sf = encoded;
+            bad_sf[5] ^= 0x0f;
+            assert_eq!(Decoder::verify_frame(&bad_sf[..len]), Err(Error::BadCrc));
+        }
     }
 }

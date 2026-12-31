@@ -29,6 +29,8 @@ depends on the profile crate.
   `SinkConfig::jitter_target` deadline expires; loss and `RtpLoss` are reported
   only after that deadline, and each packet is decoded transactionally so a
   malformed packet never leaves partial PCM or advances the receive timeline.
+  A packet far from the expected position is dropped. When three of them follow
+  each other the source itself moved, and the sink continues from there.
 - The sink is a decoder into a caller ring, not a playback clock: the
   application paces `read_pcm`, compensates clock drift with `discard_pcm` or
   `discard_frames`, and reports delay (for example from `buffered_delay` plus
@@ -118,7 +120,8 @@ Representative types are in the
   `DiscoveryComplete { truncated: true }` when a peer advertises more. A
   session with no local SEP answers Discover with a Reject.
 - RTP framing carries the SBC payload; the sink validates sequence numbers and
-  reports loss/reorder.
+  reports loss/reorder. It accepts every RTP payload type, because AVDTP does
+  not announce one and older PulseAudio and PipeWire releases send 1.
 - A2DP SBC requires the RTP marker bit to be zero in every media packet. The
   media payload header carries `F`/`S`/`L` flags and a 4-bit frame count
   (`1..=15`); `SourceConfig::frames_per_packet` rejects values above 15 and the

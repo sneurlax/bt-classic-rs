@@ -1040,11 +1040,7 @@ fn source_stamps_configured_rtp_identifiers() {
         frames_per_packet: 3,
         ..SourceConfig::default()
     };
-    let sink_config = SinkConfig {
-        payload_type: 0x60,
-        ..SinkConfig::default()
-    };
-    let mut harness = Harness::with_configs(source_config, sink_config);
+    let mut harness = Harness::with_configs(source_config, SinkConfig::default());
     harness.setup();
 
     assert_eq!(harness.source.sequence(), 0x1234);
@@ -1361,9 +1357,6 @@ fn sink_counts_malformed_rtp_and_sbc_packets() {
     bad_version[0] = 0x40;
     harness.send_media(&bad_version);
 
-    // Payload type that was not negotiated.
-    harness.send_media(&media_packet(3, 256, ssrc, payload_type + 1, &frame, 1));
-
     // A zero frame count is not a valid A2DP media payload.
     let mut zero_frames = media_packet(4, 384, ssrc, payload_type, &frame, 1);
     zero_frames[rtp::HEADER_LEN] = 0;
@@ -1387,12 +1380,45 @@ fn sink_counts_malformed_rtp_and_sbc_packets() {
 
     let stats = harness.sink.stats();
     assert_eq!(stats.received, 1, "only the valid packet was decoded");
-    assert_eq!(stats.malformed, 7, "every malformed packet was counted");
+    assert_eq!(stats.malformed, 6, "every malformed packet was counted");
     assert_eq!(
         harness.sink.state(),
         bt_classic_a2dp::SinkState::Streaming,
         "malformed media must not tear down the stream"
     );
+}
+
+#[test]
+fn sink_plays_any_rtp_payload_type() {
+    // AVDTP does not announce the payload type. A2DP asks for one from the
+    // dynamic range (96 to 127); PulseAudio up to 12 and PipeWire up to 0.3.31
+    // send 1.
+    for payload_type in [96, 97, 127, 1] {
+        let mut harness = Harness::new();
+        harness.setup();
+        let frame = sbc_frame(&harness);
+        harness.send_media(&media_packet(1, 0, 0x1234_5678, payload_type, &frame, 1));
+        let stats = harness.sink.stats();
+        assert_eq!((stats.received, stats.malformed), (1, 0), "{payload_type}");
+    }
+}
+
+#[test]
+fn sink_plays_on_after_the_source_skipped_audio() {
+    let mut harness = Harness::new();
+    harness.setup();
+    let frame = sbc_frame(&harness);
+    let payload_type = SourceConfig::default().payload_type;
+    // Ten seconds of audio are missing after packet 20. The source dropped them
+    // before it numbered its packets, so the sequence numbers go on.
+    for sequence in 0..40u16 {
+        let skipped = if sequence < 20 { 0 } else { 441_000 };
+        let timestamp = skipped + u32::from(sequence) * 128;
+        let packet = media_packet(sequence, timestamp, 0x1234_5678, payload_type, &frame, 1);
+        harness.send_media(&packet);
+    }
+    // It takes three packets to tell the new position from a stray packet.
+    assert_eq!(harness.sink.stats().received, 38);
 }
 
 #[test]

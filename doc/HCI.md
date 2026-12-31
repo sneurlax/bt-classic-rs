@@ -364,8 +364,8 @@ SCO/eSCO support belongs to the core. Profiles use it as follows:
   Some controllers (Intel parts, for example) accept synchronous flow control
   but then never send `NumberOfCompletedPackets` for SCO/eSCO packets. The
   advertised count would then stop submission after a few packets, which looks
-  like a live link with silent audio and `NoResources` from the profile action
-  once the per-link TX queue fills. The opt-in
+  like a live link with silent audio while `PendingSco::dropped_sends` keeps
+  growing. The opt-in
   `HostConfig::sco_missing_completion_quirk` (default off) keeps such a link
   flowing by exceeding the advertised count until the first completion proves
   the controller accounts for it; a `controller does not report synchronous

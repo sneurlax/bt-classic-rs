@@ -4,7 +4,8 @@
 //! operation that returned [`Error::WouldBlock`].
 //! These queues keep the operations that could not be submitted, so an
 //! application can drain them on the next service pass. Every queue has a
-//! fixed capacity; a full queue reports [`Error::NoResources`].
+//! fixed capacity; a full queue reports [`Error::NoResources`], except that a
+//! full queue of audio packets drops its oldest one (see [`PendingSco`]).
 //!
 //! [`PendingActions`] bundles the three queues that profile actions use.
 //! The SCO queue holds both control operations (setup, accept, reject,
@@ -21,7 +22,7 @@ use crate::{
     AttributeRange, ChannelId, HostOps, L2capChannelParams, OwnerId, ScoParams,
     sdp::MAX_SERVICE_UUIDS,
 };
-use bt_core::{ConnHandle, Error, HostRejectReason, Instant, Uuid};
+use bt_core::{ConnHandle, Error, HostRejectReason, Instant, Uuid, warn};
 
 const MAX_PENDING_CONNECTS: usize = 4;
 const MAX_PENDING_DISCONNECTS: usize = 4;
@@ -299,6 +300,12 @@ impl PendingL2cap {
 /// (for example, a setup that races an existing link) is retried on the next
 /// service pass instead of aborting the caller's action loop. The packet
 /// capacity is the largest HCI SCO payload accepted by [`crate::DefaultHost`].
+///
+/// The packets of a link stay in order, and a busy link does not hold up
+/// another one. Late audio is worth nothing, so when eight packets wait, the
+/// next one drops the oldest. That happens when the controller takes packets
+/// more slowly than the host sends them, because its clock is slower or because
+/// it has stopped. [`Self::dropped_sends`] counts the dropped packets.
 #[derive(Debug, Default)]
 pub struct PendingSco {
     control: Deque<PendingScoControl, MAX_PENDING_SCO_CONTROL>,
@@ -309,6 +316,7 @@ pub struct PendingSco {
         ),
         MAX_PENDING_SCO_SENDS,
     >,
+    dropped_sends: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +345,7 @@ impl PendingSco {
         Self {
             control: Deque::new(),
             sends: Deque::new(),
+            dropped_sends: 0,
         }
     }
 
@@ -344,6 +353,15 @@ impl PendingSco {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.control.is_empty() && self.sends.is_empty()
+    }
+
+    /// Returns the number of audio packets dropped because the queue was full.
+    ///
+    /// The log gets a warning for the first, second, fourth, eighth one and so
+    /// on.
+    #[must_use]
+    pub const fn dropped_sends(&self) -> u32 {
+        self.dropped_sends
     }
 
     /// Sets up a synchronous link or queues the request for a later retry.
@@ -429,19 +447,41 @@ impl PendingSco {
             .map_err(|_| Error::NoResources)
     }
 
-    /// Sends one SCO packet or queues it for a later retry.
+    /// Sends one SCO packet, or queues it if the host is busy or an earlier
+    /// packet of its link still waits.
+    ///
+    /// A full queue drops its oldest packet. A packet that has to wait and is
+    /// longer than 64 octets is refused with [`Error::NoResources`].
     pub fn send(
         &mut self,
         stack: &mut impl HostOps,
         handle: ConnHandle,
         data: &[u8],
     ) -> Result<(), Error> {
-        match stack.sco_send(handle, data) {
+        let result = if self.sends.iter().any(|(queued, _)| *queued == handle) {
+            Err(Error::WouldBlock)
+        } else {
+            stack.sco_send(handle, data)
+        };
+        match result {
             Ok(()) | Err(Error::NotFound) => Ok(()),
             Err(Error::WouldBlock) => {
                 let mut copy = bt_core::collections::Vec::new();
                 copy.extend_from_slice(data)
                     .map_err(|_| Error::NoResources)?;
+                if self.sends.is_full()
+                    && let Some((oldest, _)) = self.sends.pop_front()
+                {
+                    self.dropped_sends = self.dropped_sends.saturating_add(1);
+                    if self.dropped_sends.is_power_of_two() {
+                        warn!(
+                            "sco",
+                            "late audio dropped",
+                            u16("handle", oldest.raw()),
+                            dec("total", self.dropped_sends)
+                        );
+                    }
+                }
                 self.sends
                     .push_back((handle, copy))
                     .map_err(|_| Error::NoResources)
@@ -489,27 +529,25 @@ impl PendingSco {
             }
         }
 
+        // A busy link holds back only its own packets, so every link keeps its
+        // order without waiting for the others.
         let mut sends = core::mem::take(&mut self.sends);
-        let mut blocked = false;
         while let Some((handle, data)) = sends.pop_front() {
-            match stack.sco_send(handle, &data) {
+            let result = if self.sends.iter().any(|(queued, _)| *queued == handle) {
+                Err(Error::WouldBlock)
+            } else {
+                stack.sco_send(handle, &data)
+            };
+            match result {
                 Ok(()) | Err(Error::NotFound) => {}
-                Err(Error::WouldBlock) => {
-                    self.sends
-                        .push_back((handle, data))
-                        .map_err(|_| Error::NoResources)?;
-                    blocked = true;
-                    break;
-                }
+                Err(Error::WouldBlock) => self
+                    .sends
+                    .push_back((handle, data))
+                    .map_err(|_| Error::NoResources)?,
                 Err(error) => {
                     requeue(&mut self.sends, &mut sends);
                     return Err(error);
                 }
-            }
-        }
-        if blocked {
-            while let Some(item) = sends.pop_front() {
-                self.sends.push_back(item).map_err(|_| Error::NoResources)?;
             }
         }
         Ok(())
@@ -857,7 +895,7 @@ impl PendingActions {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingL2cap, PendingSco, PendingSdp};
+    use super::{MAX_PENDING_SCO_SENDS, PendingL2cap, PendingSco, PendingSdp};
     use crate::{
         AttributeRange, ChannelId, ConnectionResult, HostOps, L2capChannelParams, OwnerId,
         PsmPolicy, ScoParams,
@@ -885,6 +923,10 @@ mod tests {
         l2cap_attempts: RefCell<std::vec::Vec<u16>>,
         sco_defer: Cell<bool>,
         sco_fail: Cell<Option<&'static str>>,
+        /// The host refuses the next audio packet of this link.
+        sco_busy: Cell<Option<ConnHandle>>,
+        /// Link and first octet of every audio packet the host took.
+        sco_taken: RefCell<std::vec::Vec<(u16, u8)>>,
         sdp_defer: Cell<bool>,
         sdp_fail: Cell<Option<&'static str>>,
         sdp_owners: RefCell<std::vec::Vec<OwnerId>>,
@@ -1051,12 +1093,16 @@ mod tests {
             self.l2cap_result(cid.raw())
         }
 
-        fn sco_send(&mut self, _handle: ConnHandle, _data: &[u8]) -> Result<(), Error> {
+        fn sco_send(&mut self, handle: ConnHandle, data: &[u8]) -> Result<(), Error> {
             self.record("send");
             self.sco_result("send")?;
-            if self.missing.get() {
+            if self.sco_busy.get() == Some(handle) {
+                self.sco_busy.set(None);
+                Err(Error::WouldBlock)
+            } else if self.missing.get() {
                 Err(Error::NotFound)
             } else {
+                self.sco_taken.borrow_mut().push((handle.raw(), data[0]));
                 Ok(())
             }
         }
@@ -1288,6 +1334,71 @@ mod tests {
         fake.calls.borrow_mut().clear();
         pending.retry(&mut fake, now).unwrap();
         assert_eq!(&*fake.calls.borrow(), &["send"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_full_sco_queue_drops_its_oldest_packets() {
+        let now = Instant::from_micros(0);
+        let handle = ConnHandle::new(1).unwrap();
+        let mut fake = Fake::default();
+        fake.sco_defer.set(true);
+        let mut pending = PendingSco::new();
+        for index in 0..MAX_PENDING_SCO_SENDS + 2 {
+            pending.send(&mut fake, handle, &[index as u8]).unwrap();
+        }
+        assert_eq!(pending.dropped_sends(), 2);
+
+        // The newest packets are left, and they go out in order.
+        fake.sco_defer.set(false);
+        pending.retry(&mut fake, now).unwrap();
+        let expected: std::vec::Vec<_> = (2..MAX_PENDING_SCO_SENDS + 2)
+            .map(|index| (1, index as u8))
+            .collect();
+        assert_eq!(*fake.sco_taken.borrow(), expected);
+        assert!(pending.is_empty());
+        assert_eq!(pending.dropped_sends(), 2);
+    }
+
+    #[test]
+    fn a_sco_packet_waits_behind_the_queued_ones_of_its_link() {
+        let now = Instant::from_micros(0);
+        let link = ConnHandle::new(1).unwrap();
+        let other = ConnHandle::new(2).unwrap();
+        let mut fake = Fake::default();
+        fake.sco_defer.set(true);
+        let mut pending = PendingSco::new();
+        pending.send(&mut fake, link, &[1]).unwrap();
+
+        // The host has room again before the queued packet is retried.
+        fake.sco_defer.set(false);
+        pending.send(&mut fake, link, &[2]).unwrap();
+        pending.send(&mut fake, other, &[3]).unwrap();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.sco_taken.borrow(), &[(2, 3), (1, 1), (1, 2)]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_busy_sco_link_does_not_hold_up_another() {
+        let now = Instant::from_micros(0);
+        let busy = ConnHandle::new(1).unwrap();
+        let other = ConnHandle::new(2).unwrap();
+        let mut fake = Fake::default();
+        fake.sco_defer.set(true);
+        let mut pending = PendingSco::new();
+        for (handle, octet) in [(busy, 1), (other, 2), (busy, 3), (other, 4)] {
+            pending.send(&mut fake, handle, &[octet]).unwrap();
+        }
+
+        fake.sco_defer.set(false);
+        fake.sco_busy.set(Some(busy));
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.sco_taken.borrow(), &[(2, 2), (2, 4)]);
+
+        fake.sco_taken.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.sco_taken.borrow(), &[(1, 1), (1, 3)]);
         assert!(pending.is_empty());
     }
 

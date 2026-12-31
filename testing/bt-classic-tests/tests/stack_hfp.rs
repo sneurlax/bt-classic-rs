@@ -5,8 +5,9 @@ mod support;
 
 use bt_classic_core::{
     Attribute, CodingFormat, EncryptionEnabled, Event, HostConfig, L2capAction, Listening,
-    PacketStatusFlag, PsmPolicy, ScoLinkType, ScoParams, SdpConfig, SecurityRequirements,
-    SecurityState, ServiceRecord, ServiceSet, Value, sdp_services_from_records,
+    PacketStatusFlag, PendingActions, PsmPolicy, ScoLinkType, ScoParams, SdpConfig,
+    SecurityRequirements, SecurityState, ServiceRecord, ServiceSet, Value, VoiceSetting, drive,
+    sdp_services_from_records,
 };
 use bt_classic_hfp::ServerChannel;
 use bt_classic_hfp::{
@@ -779,7 +780,7 @@ fn hands_free_and_gateway_run_the_full_cvsd_flow() {
     )));
 
     // One narrowband packet travels in each direction.
-    let samples: Vec<i8> = (0..60).map(|index| (index as i8).wrapping_mul(3)).collect();
+    let samples: Vec<i8> = (0..30).map(|index| (index as i8).wrapping_mul(3)).collect();
     assert_eq!(harness.agent.write_pcm(&samples).unwrap(), samples.len());
     let mut received = [0i8; 60];
     let mut read = 0;
@@ -793,7 +794,7 @@ fn hands_free_and_gateway_run_the_full_cvsd_flow() {
     }
     assert_eq!(&received[..read], &samples[..]);
 
-    let samples: Vec<i8> = (0..60)
+    let samples: Vec<i8> = (0..30)
         .map(|index| 100i8.wrapping_sub(index as i8))
         .collect();
     assert_eq!(
@@ -1451,6 +1452,80 @@ fn incoming_esco_request_accepts_with_cvsd_esco_parameters() {
 }
 
 #[test]
+fn cvsd_payloads_have_the_sample_size_of_the_voice_setting() {
+    let handle = ConnHandle::new(1).unwrap();
+    let sco = ConnHandle::new(2).unwrap();
+    let now = Instant::from_micros(0);
+    // The voice setting, two samples on the wire, and the same samples read back.
+    for (voice_setting, wire, read) in [
+        (
+            VoiceSetting::CVSD,
+            &[0x34, 0x12, 0x00, 0x80][..],
+            [0x1234, -0x8000],
+        ),
+        (
+            VoiceSetting::new(0x0040),
+            &[0x12, 0x80][..],
+            [0x1200, -0x8000],
+        ),
+    ] {
+        let mut config = HfpConfig::hands_free();
+        config.sco_cvsd.voice_setting = voice_setting;
+        config.sco_packet_len = wire.len() as u16;
+        let mut hands_free = HfpHandsFree::<60, 16>::new(config, shared_pcm::pcm_i16()).unwrap();
+        let connected = Event::Connected {
+            handle,
+            addr: PEER_B,
+            role: Role::Central,
+            encryption: Default::default(),
+        };
+        let requested = Event::ScoConnectionRequest {
+            addr: PEER_B,
+            link_type: ScoLinkType::Sco,
+        };
+        hands_free.handle_core_event(now, &connected).unwrap();
+        hands_free.handle_core_event(now, &requested).unwrap();
+        assert!(matches!(
+            hands_free.poll_action(),
+            Some(HfpAction::AcceptSco { params, .. }) if params.voice_setting == voice_setting
+        ));
+        let audio = Event::ScoConnected {
+            handle: sco,
+            acl_handle: handle,
+            addr: PEER_B,
+            link_type: ScoLinkType::Sco,
+        };
+        hands_free.handle_core_event(now, &audio).unwrap();
+
+        hands_free.write_pcm_i16(&[0x1234, -0x8000]).unwrap();
+        assert!(matches!(
+            hands_free.poll_action(),
+            Some(HfpAction::SendSco { data, .. }) if data == wire
+        ));
+        // Two samples last 250 us, whatever their size.
+        let next = now.wrapping_add(Duration::from_micros(250));
+        assert_eq!(hands_free.next_deadline(), Some(next));
+
+        let received = Event::ScoData {
+            handle: sco,
+            packet_status: PacketStatusFlag::CorrectlyReceived,
+            data: wire,
+        };
+        hands_free.handle_core_event(now, &received).unwrap();
+        let mut pcm = [0i16; 4];
+        assert_eq!(hands_free.read_pcm_i16(&mut pcm), 2);
+        assert_eq!(pcm[..2], read);
+    }
+
+    let config = HfpConfig::hands_free();
+    let too_small = HfpHandsFree::<1, 16>::new(config, shared_pcm::pcm_i16());
+    assert_eq!(
+        too_small.err(),
+        Some(bt_classic_hfp::Error::InvalidParameter)
+    );
+}
+
+#[test]
 fn transmit_underrun_is_reported_once() {
     let handle = ConnHandle::new(1).unwrap();
     let sco = ConnHandle::new(2).unwrap();
@@ -1491,6 +1566,78 @@ fn transmit_underrun_is_reported_once() {
     hands_free.handle_timeout(deadline);
     assert!(hands_free.poll_action().is_none());
     assert!(hands_free.poll_event().is_none());
+}
+
+/// The controller may take no audio for a while, for example because it does not
+/// report completed packets. That costs packets, not the call, and the others
+/// stay in order.
+#[test]
+fn a_controller_that_takes_no_audio_does_not_end_the_call() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    harness.agent.start_audio(harness.pair.now).unwrap();
+    harness.wait_for_audio();
+    let mut pending = PendingActions::new();
+    let mut buffer = [0; 256];
+    let mut sent = Vec::new();
+    for pass in 0..80_i8 {
+        let now = harness.agent.next_deadline().unwrap();
+        // From here on the controller is done with one packet before every pass.
+        if pass >= 20 {
+            let controller = &harness.pair.ca;
+            controller.completed_packets(&mut harness.pair.a, now, harness.sco_handle, 1);
+        }
+        if pass < 60 {
+            harness.agent.write_pcm(&[pass; 30]).unwrap();
+        }
+        harness.agent.handle_timeout(now);
+        drive(&mut harness.agent, &mut harness.pair.a, now, &mut pending).unwrap();
+        if let Some(packet) = harness.pair.a.poll_sco(&mut buffer) {
+            sent.extend(packet.data.last());
+        }
+    }
+    assert!(sent.is_sorted(), "{sent:?}");
+    assert_eq!(sent.last(), Some(&59));
+    assert_eq!(sent.len() + pending.sco.dropped_sends() as usize, 60);
+}
+
+#[test]
+fn a_late_service_pass_does_not_move_the_audio_schedule() {
+    let handle = ConnHandle::new(1).unwrap();
+    let mut hands_free: DefaultHfpHandsFree<'static> =
+        HfpHandsFree::new(HfpConfig::hands_free(), shared_pcm::pcm_i16()).unwrap();
+    for event in [
+        Event::Connected {
+            handle,
+            addr: PEER_B,
+            role: Role::Central,
+            encryption: Default::default(),
+        },
+        Event::ScoConnected {
+            handle: ConnHandle::new(2).unwrap(),
+            acl_handle: handle,
+            addr: PEER_B,
+            link_type: ScoLinkType::Sco,
+        },
+    ] {
+        hands_free.handle_core_event(Instant::ZERO, &event).unwrap();
+    }
+    hands_free.write_pcm(&[0; 600]).unwrap();
+
+    // Returns the number of packets sent and the time of the next one.
+    let mut pass_at = |micros| {
+        hands_free.handle_timeout(Instant::from_micros(micros));
+        let sent = (0..10)
+            .filter(|_| hands_free.poll_action().is_some())
+            .count();
+        (sent, hands_free.next_deadline().unwrap().as_micros())
+    };
+    let (sent, interval) = pass_at(0);
+    assert_eq!(sent, 1);
+    assert_eq!(pass_at(interval + 1_000), (1, 2 * interval));
+    assert_eq!(pass_at(5 * interval), (4, 6 * interval));
+    // The schedule starts again when the pass comes even later.
+    assert_eq!(pass_at(9 * interval + 1), (1, 10 * interval + 1));
 }
 
 #[test]

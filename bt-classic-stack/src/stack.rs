@@ -1215,6 +1215,15 @@ impl<
         self.mux.handle()
     }
 
+    /// Returns the operations that wait for the core.
+    ///
+    /// [`Self::service`] retries them. It drops call audio that waits too long
+    /// without an error, and `pending().sco.dropped_sends()` counts the packets.
+    #[must_use]
+    pub const fn pending(&self) -> &PendingActions {
+        &self.pending
+    }
+
     fn drain_rfcomm(&mut self, now: Instant) -> Result<(), Error> {
         let mut error = None;
         while let Some(step) = self.mux.poll_step(now) {

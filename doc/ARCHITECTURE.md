@@ -511,7 +511,9 @@ does not poll a second outbound packet until that one is delivered.
   `NoResources` when full. `L2capAction::apply` and the profile action helpers
   use them. The `audio_source` example hit this after an AVRCP SDP failure,
   when the AVRCP control-channel connect was deferred while the SDP channel was
-  still closing.
+  still closing. Audio packets are the exception: late audio is worth nothing, so
+  a full queue drops its oldest packet and counts it in
+  `PendingSco::dropped_sends`.
 - **PSM registration requires `Ready`:** `Host::register_psm` calls
   `require_ready` and returns `Error::NotInitialized` before initialization
   completes. Register PSMs from `Application::service` after the `Event::Ready`

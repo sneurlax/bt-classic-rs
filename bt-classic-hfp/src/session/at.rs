@@ -235,7 +235,7 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                     debug!("hfp", "codec confirmed", u8("codec", id));
                     self.select_codec_state(codec);
                     self.sco_pending = true;
-                    let _ = self.send_u8_command(b"AT+BCS=", id, HfPending::User);
+                    let _ = self.send_u8_command(b"AT+BCS=", id, HfPending::Audio);
                 } else {
                     // The Audio Gateway suggested a codec we do not support
                     // (or one this implementation does not know). Re-advertise
@@ -353,7 +353,10 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 let _ = self.apply_call_state(CallState::Dialing);
             }
             AtCommand::Bcc => {
-                if self.codec_negotiation_supported() {
+                if !self.security_satisfied() {
+                    warn!("hfp", "audio request rejected", text("link security"));
+                    let _ = self.send_line(b"ERROR");
+                } else if self.codec_negotiation_supported() {
                     let _ = self.send_line(b"OK");
                     self.sco_pending = true;
                     let codec = self.select_codec();

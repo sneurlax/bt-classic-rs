@@ -94,6 +94,7 @@ enum HfPending {
     Ccwa,
     Nrec,
     Cmee,
+    Audio,
     User,
 }
 

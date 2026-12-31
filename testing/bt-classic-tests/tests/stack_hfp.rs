@@ -1761,3 +1761,96 @@ fn rejected_incoming_audio_does_not_wedge_hands_free() {
         harness.at_trace
     );
 }
+
+#[test]
+fn hands_free_audio_requests_respect_security_and_recover_from_error() {
+    let required = SecurityRequirements {
+        authentication: true,
+        encryption: true,
+        ..SecurityRequirements::NONE
+    };
+    let mut ag_config = HfpConfig::audio_gateway(channel(SERVER_CHANNEL)).with_wideband(true);
+    ag_config.security = Some(required);
+    let mut hf_config = HfpConfig::hands_free().with_wideband(true);
+    hf_config.security = Some(required);
+    let mut harness = Harness::with_configs(ag_config, hf_config, WIDEBAND_AG_DATABASE);
+    let handle = harness.pair.handle;
+    let set_encryption = |harness: &mut Harness, encryption: EncryptionEnabled| {
+        let now = harness.pair.now;
+        let event = Event::EncryptionChanged {
+            handle,
+            status: Status::SUCCESS,
+            encryption,
+            key_size: Some(16),
+            security: SecurityState {
+                authenticated: true,
+                encryption,
+                key_size: 16,
+                ..SecurityState::NONE
+            },
+        };
+        harness.agent.handle_core_event(now, &event).unwrap();
+        harness.hands_free.handle_core_event(now, &event).unwrap();
+    };
+    set_encryption(&mut harness, EncryptionEnabled::OnAesCcm);
+    harness.wait_for_slc();
+
+    // While unsecured, hands-free start_audio refuses to send AT+BCC.
+    set_encryption(&mut harness, EncryptionEnabled::Off);
+    let now = harness.pair.now;
+    assert_eq!(
+        harness.hands_free.start_audio(now),
+        Err(bt_classic_hfp::Error::UnexpectedState)
+    );
+    harness.drive();
+    assert!(
+        !harness
+            .at_lines(AtOrigin::HandsFree)
+            .any(|line| line == &b"AT+BCC"[..])
+    );
+
+    // An in-flight +BCS whose AT+BCS=2 gets ERROR from the gateway must clear
+    // sco_pending so the hands-free unit is not wedged after encryption returns.
+    harness.inject_at_from_agent(b"\r\n+BCS: 2\r\n");
+    harness.drive();
+    assert!(
+        harness
+            .at_lines(AtOrigin::AudioGateway)
+            .any(|line| line == &b"ERROR"[..])
+    );
+
+    // A failed SCO event on a hands-free unit must not queue a legacy SetupSco.
+    let now = harness.pair.now;
+    harness
+        .hands_free
+        .handle_core_event(
+            now,
+            &Event::ScoConnectionFailed {
+                addr: PEER_B,
+                status: Status::INVALID_HCI_COMMAND_PARAMETERS,
+            },
+        )
+        .unwrap();
+    for _ in 0..16 {
+        let Some(action) = harness.hands_free.poll_action() else {
+            break;
+        };
+        assert!(
+            !matches!(action, HfpAction::SetupSco { .. }),
+            "hands-free unit must not initiate legacy SCO fallback"
+        );
+    }
+
+    // Re-secured: start_audio sends AT+BCC and the gateway sets up audio.
+    set_encryption(&mut harness, EncryptionEnabled::OnAesCcm);
+    let now = harness.pair.now;
+    harness.hands_free.start_audio(now).unwrap();
+    harness.drive();
+    assert!(
+        harness
+            .at_lines(AtOrigin::HandsFree)
+            .any(|line| line == &b"AT+BCC"[..]),
+        "hands-free unit remained wedged after ERROR to AT+BCS: {:?}",
+        harness.at_trace
+    );
+}

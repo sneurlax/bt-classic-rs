@@ -66,6 +66,11 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             return Ok(());
         }
         self.security = state;
+        // The answer to an earlier codec offer must not open audio any more.
+        if !self.security_satisfied() && matches!(self.ag_await, AgAwait::Bcs(_)) {
+            self.ag_await = AgAwait::None;
+            self.sco_pending = false;
+        }
         if self.awaiting_security && self.security_satisfied() {
             self.awaiting_security = false;
             self.link_ready(rfcomm)?;

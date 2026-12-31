@@ -1,5 +1,6 @@
 use super::*;
 use crate::Psm;
+use bt_core::warn;
 
 impl<
     const MAX_CONNECTIONS: usize,
@@ -187,6 +188,40 @@ impl<
     pub fn l2cap_set_owner(&mut self, cid: ChannelId, owner: OwnerId) -> Result<(), Error> {
         self.require_ready()?;
         self.l2cap.set_channel_owner(cid, owner)
+    }
+
+    /// Tells `owner` that its connection to `psm` failed because this host has
+    /// no room for it.
+    ///
+    /// The owner gets the [`Event::L2capChannelClosed`] of a connection that
+    /// the peer refuses. The reason is [`Status::MEMORY_CAPACITY_EXCEEDED`],
+    /// and the channel identifier is not in use. Does nothing if the host is
+    /// not ready or `handle` is not connected.
+    pub fn l2cap_connect_failed(&mut self, handle: ConnHandle, psm: Psm, owner: OwnerId) {
+        if self.require_ready().is_err() || self.gap.connection(handle).is_none() {
+            return;
+        }
+        let owner = if owner == OwnerId::UNOWNED {
+            self.l2cap.psm_owner(psm.get())
+        } else {
+            owner
+        };
+        warn!(
+            "l2cap",
+            "no room for a connection",
+            u16("handle", handle.raw()),
+            u16("psm", psm.get())
+        );
+        if let Some(cid) = self.l2cap.allocate_cid() {
+            self.push_event(EventMeta::L2capChannelClosed {
+                handle,
+                cid: ChannelId::from_raw(cid),
+                psm: psm.get(),
+                direction: ChannelDirection::Outbound,
+                reason: Status::MEMORY_CAPACITY_EXCEEDED,
+                owner,
+            });
+        }
     }
 
     /// Iterates over the current L2CAP channels.

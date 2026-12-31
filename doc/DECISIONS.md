@@ -114,10 +114,13 @@ owns the bounded `PendingActions` bundle (`PendingL2cap`, `PendingSco`, and
 
 **Consequences:** There is one way to apply SDP/L2CAP actions to a `DefaultHost`.
 Every service pass must call `retry` or a deferred operation is dropped. Do not
-duplicate the action enum or the retry logic in a profile.
+duplicate the action enum or the retry logic in a profile. A connect that finds
+no room is reported to the profile as a refused one.
 
 **Alternatives rejected:** a per-profile action type would duplicate the apply
-logic and drift between profiles.
+logic and drift between profiles. Letting a connect wait until a channel is free
+would open a channel long after the application gave up, because a profile cannot
+take back a queued L2CAP connect.
 
 ## D7 — Core independent of `bt-hci`; adapter at the packet boundary
 

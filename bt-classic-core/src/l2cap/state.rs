@@ -1314,7 +1314,7 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
         Some(index)
     }
 
-    fn allocate_cid(&mut self) -> Option<u16> {
+    pub(crate) fn allocate_cid(&mut self) -> Option<u16> {
         let start = self.next_cid.max(MIN_DYNAMIC_CID);
         let base = usize::from(start - MIN_DYNAMIC_CID);
         let count = usize::from(u16::MAX - MIN_DYNAMIC_CID) + 1;

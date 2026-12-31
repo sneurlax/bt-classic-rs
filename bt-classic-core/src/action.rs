@@ -101,6 +101,11 @@ impl L2capAction<'_> {
     /// `pending` for a later retry. `SdpDisconnect` also treats `NotFound` as a
     /// no-op. SDP actions run as an unowned transaction; use [`Self::apply_for`]
     /// when the action belongs to a profile facade.
+    ///
+    /// A connect that finds no free channel or connect-queue slot is not an
+    /// error. The profile gets [`crate::Event::L2capChannelClosed`] with
+    /// [`bt_core::Status::MEMORY_CAPACITY_EXCEEDED`], as if the peer had
+    /// refused it.
     pub fn apply<S: HostOps>(
         self,
         stack: &mut S,

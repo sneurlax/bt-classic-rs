@@ -248,7 +248,9 @@ where
         }
         app.service(now, host).map_err(Error::Host)?;
         while let Some(action) = app.poll_host_action() {
-            apply_host_action(host, action).map_err(Error::Host)?;
+            if let Err(error) = apply_host_action(host, action) {
+                app.handle_core_error(error);
+            }
         }
 
         if pending_command.is_none() {

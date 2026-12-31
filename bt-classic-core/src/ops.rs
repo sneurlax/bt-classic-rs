@@ -255,6 +255,14 @@ pub trait HostOps {
         params: L2capChannelParams,
     ) -> Result<ChannelId, Error>;
 
+    /// Tells `owner` that its connection to `psm` failed because the stack has
+    /// no room for it.
+    ///
+    /// [`crate::PendingActions`] calls this in place of returning an error. The
+    /// owner gets [`Event::L2capChannelClosed`], as if the peer had refused the
+    /// connection.
+    fn l2cap_connect_failed(&mut self, handle: ConnHandle, psm: Psm, owner: OwnerId);
+
     /// Accepts an inbound L2CAP channel with explicit parameters.
     fn l2cap_accept_with_params(
         &mut self,
@@ -403,6 +411,10 @@ impl<
         params: L2capChannelParams,
     ) -> Result<ChannelId, Error> {
         Host::l2cap_connect_with_params(self, now, handle, psm, params)
+    }
+
+    fn l2cap_connect_failed(&mut self, handle: ConnHandle, psm: Psm, owner: OwnerId) {
+        Host::l2cap_connect_failed(self, handle, psm, owner);
     }
 
     fn l2cap_accept_with_params(

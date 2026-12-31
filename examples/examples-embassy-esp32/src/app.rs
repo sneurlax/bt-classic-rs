@@ -911,7 +911,7 @@ impl Application for App {
     }
 
     fn handle_core_error(&mut self, error: bt_core::Error) {
-        warn!("controller packet rejected: {}", error);
+        warn!("controller packet or host action refused: {}", error);
     }
 
     fn service(

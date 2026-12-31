@@ -1598,3 +1598,345 @@ fn blocking_runner_holds_a_busy_packet_until_it_is_written() {
         .collect();
     assert_eq!(resets.len(), 1, "Reset must be delivered exactly once");
 }
+
+/// Asks for late and duplicate host actions, then verifies that the runner
+/// keeps servicing subsequent connections and events.
+struct LateActions {
+    connect_requested: bool,
+    actions: Vec<HostAction>,
+    refused: Vec<bt_core::Error>,
+    serviced_after_refusal: bool,
+}
+
+impl LateActions {
+    fn new() -> Self {
+        Self {
+            connect_requested: false,
+            actions: Vec::new(),
+            refused: Vec::new(),
+            serviced_after_refusal: false,
+        }
+    }
+}
+
+impl Application for LateActions {
+    type Host = DefaultHost;
+
+    fn handle_event(&mut self, _now: Instant, event: RoutedEvent<'_>) {
+        match &event.event {
+            Event::Ready { .. } => {
+                self.actions.push(HostAction::Disconnect {
+                    handle: ConnHandle::new(2).unwrap(),
+                    reason: DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION,
+                });
+                self.actions.push(HostAction::RejectPairing {
+                    addr: PEER,
+                    reason: IoCapabilityNegativeReplyReason::AUTHENTICATION_FAILURE,
+                });
+            }
+            Event::Connected { handle, .. } => {
+                // Two back-to-back disconnects on a live link: the first
+                // succeeds and the second is refused with `WouldBlock`.
+                for _ in 0..2 {
+                    self.actions.push(HostAction::Disconnect {
+                        handle: *handle,
+                        reason: DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn service(&mut self, now: Instant, host: &mut Self::Host) -> Result<(), bt_core::Error> {
+        if self.refused.len() == 2 && !self.connect_requested {
+            self.connect_requested = true;
+            host.connect(now, PEER)?;
+        } else if self.refused.len() == 3 {
+            self.serviced_after_refusal = true;
+        }
+        Ok(())
+    }
+
+    fn poll_host_action(&mut self) -> Option<HostAction> {
+        if self.actions.is_empty() {
+            None
+        } else {
+            Some(self.actions.remove(0))
+        }
+    }
+
+    fn handle_core_error(&mut self, error: bt_core::Error) {
+        self.refused.push(error);
+    }
+
+    fn finished(&self) -> bool {
+        self.serviced_after_refusal
+    }
+}
+
+#[test]
+fn a_refused_host_action_is_reported_and_not_fatal() {
+    let expected = vec![
+        bt_core::Error::NotFound,
+        bt_core::Error::NotFound,
+        bt_core::Error::WouldBlock,
+    ];
+    let host = || DefaultHost::new(HostConfig::default());
+
+    let mut runner = Runner::new(host(), FakeTransport::new(), LateActions::new());
+    let result = block_on(with_timeout(Duration::from_secs(2), runner.run()));
+    assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+    assert_eq!(runner.app().refused, expected);
+    assert!(runner.app().serviced_after_refusal);
+    assert!(runner.transport().outbound().iter().any(|(kind, body)| {
+        *kind == PacketKind::Cmd as u8 && body[0..2] == op::DISCONNECT.to_le_bytes()
+    }));
+
+    let mut runner = BlockingRunner::new(host(), BlockingFake::new(), LateActions::new());
+    for millis in 0..1_000 {
+        runner
+            .step(Instant::from_micros(millis * 1_000))
+            .expect("blocking step");
+        if runner.is_finished() {
+            break;
+        }
+    }
+    assert!(runner.is_finished());
+    assert_eq!(runner.app().refused, expected);
+    assert!(runner.app().serviced_after_refusal);
+    assert!(
+        runner
+            .transport()
+            .state
+            .lock()
+            .unwrap()
+            .outbound
+            .iter()
+            .any(|(kind, body)| {
+                *kind == PacketKind::Cmd as u8 && body[0..2] == op::DISCONNECT.to_le_bytes()
+            })
+    );
+}
+
+/// Frames one complete Controller-to-Host L2CAP signaling command on `ACL_HANDLE`.
+fn l2cap_signal(code: u8, id: u8, payload: &[u8]) -> Vec<u8> {
+    let l2cap_len = (4 + payload.len()) as u16;
+    let acl_len = 4 + l2cap_len;
+    let mut packet = Vec::with_capacity(5 + usize::from(acl_len));
+    packet.push(PacketKind::AclData as u8);
+    // Controller-to-Host start packet (PB = 0b10) on `ACL_HANDLE`.
+    let handle_pb = ACL_HANDLE | (0b10 << 12);
+    packet.extend_from_slice(&handle_pb.to_le_bytes());
+    packet.extend_from_slice(&acl_len.to_le_bytes());
+    packet.extend_from_slice(&l2cap_len.to_le_bytes());
+    packet.extend_from_slice(&0x0001u16.to_le_bytes()); // signaling CID
+    packet.push(code);
+    packet.push(id);
+    packet.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+/// Replenishes one ACL buffer credit on `ACL_HANDLE`.
+fn completed_acl_packet() -> Vec<u8> {
+    let mut params = vec![1]; // Number_of_Handles
+    params.extend_from_slice(&ACL_HANDLE.to_le_bytes());
+    params.extend_from_slice(&1u16.to_le_bytes());
+    frame_event(event_code::NUMBER_OF_COMPLETED_PACKETS, &params)
+}
+
+/// Answers outbound L2CAP Connection and Configure Requests so the peer can
+/// fill every channel slot and then fall completely silent.
+struct SilentPeerTransport(FakeTransport);
+
+impl ErrorType for SilentPeerTransport {
+    type Error = FakeError;
+}
+
+impl Transport for SilentPeerTransport {
+    async fn read<'a, P: PacketToHost<'a>>(&self, rx: &'a mut [u8]) -> Result<P, Self::Error> {
+        self.0.read(rx).await
+    }
+
+    async fn write<P: PacketToController>(&self, tx: &P) -> Result<(), Self::Error> {
+        let mut body = Vec::new();
+        tx.write_hci_async(&mut VecWriter(&mut body))
+            .await
+            .unwrap_or_else(|never| match never {});
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .outbound
+            .push((P::KIND as u8, body.clone()));
+        if P::KIND == PacketKind::Cmd {
+            self.0.respond(&body);
+        } else if P::KIND == PacketKind::AclData && body.len() >= 12 {
+            self.0.push(completed_acl_packet());
+            let cid = u16::from_le_bytes([body[6], body[7]]);
+            if cid == 0x0001 {
+                let sig_code = body[8];
+                let sig_id = body[9];
+                let payload = &body[12..];
+                if sig_code == 0x02 && payload.len() >= 4 {
+                    let scid = u16::from_le_bytes([payload[2], payload[3]]);
+                    let dcid = scid.wrapping_add(0x0100);
+                    let mut rsp = Vec::with_capacity(8);
+                    rsp.extend_from_slice(&dcid.to_le_bytes());
+                    rsp.extend_from_slice(&scid.to_le_bytes());
+                    rsp.extend_from_slice(&0u16.to_le_bytes()); // success
+                    rsp.extend_from_slice(&0u16.to_le_bytes());
+                    self.0.push(l2cap_signal(0x03, sig_id, &rsp));
+                    let mut cfg = Vec::with_capacity(4);
+                    cfg.extend_from_slice(&scid.to_le_bytes());
+                    cfg.extend_from_slice(&0u16.to_le_bytes());
+                    self.0.push(l2cap_signal(0x04, sig_id, &cfg));
+                } else if sig_code == 0x04 && payload.len() >= 4 {
+                    let dcid = u16::from_le_bytes([payload[0], payload[1]]);
+                    let scid = dcid.wrapping_sub(0x0100);
+                    let mut rsp = Vec::with_capacity(6);
+                    rsp.extend_from_slice(&scid.to_le_bytes());
+                    rsp.extend_from_slice(&0u16.to_le_bytes());
+                    rsp.extend_from_slice(&0u16.to_le_bytes()); // success
+                    self.0.push(l2cap_signal(0x05, sig_id, &rsp));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fills every L2CAP channel, waits on an application timer while the peer is
+/// silent, and then opens one more channel through `PendingActions`.
+struct FullTableApp {
+    ready: bool,
+    acl_requested: bool,
+    handle: Option<ConnHandle>,
+    opened: usize,
+    pending: bt_classic_core::PendingActions,
+    connect_at: Option<Instant>,
+    try_connect: bool,
+    failed_reason: Option<Status>,
+    serviced_after_failure: bool,
+}
+
+impl FullTableApp {
+    const HELD_PSM: u16 = 0x1001;
+    const EXTRA_PSM: u16 = 0x1003;
+    const OWNER: bt_classic_core::OwnerId = bt_classic_core::OwnerId::new(9);
+
+    fn new() -> Self {
+        Self {
+            ready: false,
+            acl_requested: false,
+            handle: None,
+            opened: 0,
+            pending: bt_classic_core::PendingActions::new(),
+            connect_at: None,
+            try_connect: false,
+            failed_reason: None,
+            serviced_after_failure: false,
+        }
+    }
+}
+
+impl Application for FullTableApp {
+    type Host = DefaultHost;
+
+    fn handle_event(&mut self, now: Instant, event: RoutedEvent<'_>) {
+        match event.event {
+            Event::Ready { .. } => self.ready = true,
+            Event::Connected { handle, .. } => self.handle = Some(handle),
+            Event::L2capChannelOpened { psm, .. } if psm == Self::HELD_PSM => {
+                self.opened += 1;
+                if self.opened == DefaultHost::L2CAP_CHANNEL_CAPACITY {
+                    self.connect_at = Some(now.wrapping_add(bt_core::Duration::from_millis(5)));
+                }
+            }
+            Event::L2capChannelClosed {
+                psm,
+                direction: bt_classic_core::ChannelDirection::Outbound,
+                reason,
+                ..
+            } if psm == Self::EXTRA_PSM && event.owner == Some(Self::OWNER) => {
+                self.failed_reason = Some(reason);
+            }
+            _ => {}
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.connect_at
+    }
+
+    fn handle_timeout(&mut self, now: Instant) {
+        if self
+            .connect_at
+            .is_some_and(|deadline| Instant::reached(now, deadline))
+        {
+            self.connect_at = None;
+            self.try_connect = true;
+        }
+    }
+
+    fn service(&mut self, now: Instant, host: &mut Self::Host) -> Result<(), bt_core::Error> {
+        if self.failed_reason.is_some() {
+            self.serviced_after_failure = true;
+            return Ok(());
+        }
+        if self.ready && !self.acl_requested {
+            self.acl_requested = true;
+            host.connect(now, PEER)?;
+        }
+        let params = bt_classic_core::L2capChannelParams::basic(672);
+        if let Some(handle) = self.handle {
+            let count = host.l2cap_channels().count();
+            if count < DefaultHost::L2CAP_CHANNEL_CAPACITY
+                && self.opened == count
+                && self.pending.is_empty()
+            {
+                self.pending
+                    .l2cap
+                    .connect(host, now, handle, Self::HELD_PSM, params)?;
+            }
+            if self.try_connect {
+                self.try_connect = false;
+                assert_eq!(host.next_deadline(), None, "peer must have no host timer");
+                self.pending.l2cap.connect_for(
+                    host,
+                    now,
+                    handle,
+                    Self::EXTRA_PSM,
+                    params,
+                    Self::OWNER,
+                )?;
+            }
+        }
+        self.pending.retry(host, now)
+    }
+
+    fn finished(&self) -> bool {
+        self.serviced_after_failure
+    }
+}
+
+/// With a silent peer holding every channel, a connect from an application
+/// timer fails inside `service`. The async runner must deliver the synthetic
+/// close event and run another service pass without waiting for controller
+/// input.
+#[test]
+fn async_runner_delivers_a_connect_failure_when_all_channels_are_held() {
+    let mut runner = Runner::new(
+        DefaultHost::new(HostConfig::default()),
+        SilentPeerTransport(FakeTransport::new()),
+        FullTableApp::new(),
+    );
+    let result = block_on(with_timeout(Duration::from_secs(2), runner.run()));
+    assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+    assert_eq!(
+        runner.app().failed_reason,
+        Some(Status::MEMORY_CAPACITY_EXCEEDED)
+    );
+    assert!(runner.app().serviced_after_failure);
+}

@@ -58,7 +58,9 @@ impl ObexSession<...> {
 - `poll_packet` yields a complete outbound packet borrowed until the next poll.
   `current_packet`/`packet_delivered` let the RFCOMM adapter retry the same
   packet without loss or duplication. `take_disconnect` is only true after the
-  outbound queue has drained, so a final response reaches the peer first.
+  outbound queue has drained, so a final response reaches the peer first. The
+  exception is a DISCONNECT that finds the queue full: its answer takes the
+  place of the last response in the queue.
 - Time comes only from the caller. `Instant::reached` makes deadline checks
   wrap-safe.
 

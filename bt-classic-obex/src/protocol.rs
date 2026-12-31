@@ -931,6 +931,12 @@ impl<const PACKET: usize, const BODY: usize, const EVENTS: usize, const OUT: usi
                     let _ = self.respond_directly(ResponseCode::BadRequest);
                     return Ok(());
                 }
+                // In single-response mode the queue may be full of parts. The
+                // last response in it makes room: a peer that disconnects does
+                // not wait for it.
+                if self.out.is_full() {
+                    self.out.pop_back();
+                }
                 self.respond_directly(ResponseCode::Success)?;
                 self.disconnect_pending = true;
                 self.deadline = None;
@@ -1532,6 +1538,23 @@ mod tests {
             request(&mut session, packet::opcode::GET_FINAL);
             send_part(&mut session).unwrap();
         }
+    }
+
+    #[test]
+    fn server_answers_disconnect_when_the_queue_is_full() {
+        let mut session = sending_server(true);
+        for _ in 0..8 {
+            send_part(&mut session).unwrap();
+        }
+        assert_eq!(send_part(&mut session), Err(Error::NoResources));
+
+        request(&mut session, packet::opcode::DISCONNECT);
+        for _ in 0..7 {
+            assert_eq!(next_code(&mut session), ResponseCode::Continue);
+        }
+        assert_eq!(next_code(&mut session), ResponseCode::Success);
+        session.packet_delivered();
+        assert!(session.take_disconnect());
     }
 
     #[test]

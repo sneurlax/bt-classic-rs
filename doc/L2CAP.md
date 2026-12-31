@@ -162,14 +162,23 @@ stateDiagram-v2
   (with the new peer MTU) instead of a second `Event::L2capChannelOpened`, so
   profiles do not mistake it for a new channel. An SDU already accepted by the
   TX path is completed (transmitted, and acknowledged for ERTM) before the
-  channel enters `Config`, as Table 6.7 requires; new `l2cap_send` calls are
-  refused while the outgoing SDU drains and until the reconfiguration
-  completes. If the request is unacceptable (mode conflict, unknown options),
-  the stack answers negatively and the channel stays `Open` with its previous
-  parameters: nothing is half-applied and no reverse request is sent.
+  channel enters `Config`, as Table 6.7 requires; new `l2cap_send` calls return
+  `WouldBlock` while the outgoing SDU drains and until the reconfiguration
+  completes, so `PendingActions` keeps the SDU. If the request is unacceptable
+  (mode conflict, unknown options), the stack answers negatively and the channel
+  stays `Open` with its previous parameters: nothing is half-applied and no
+  reverse request is sent.
 - A reconfiguration request that omits MTU or the Retransmission and Flow
   Control option keeps the previously agreed peer MTU/mode and segmentation
   parameters (§4.4); only an initial configuration falls back to the defaults.
+- The peer may lower the MTU of a Basic channel. `l2cap_send` returns
+  `InvalidParameter` for an SDU that no longer fits, and `PendingL2cap` closes
+  the channel (deferring the disconnect if signaling is busy) and discards
+  remaining queued sends for that channel: the SDU has left the queue of its
+  profile, and the stream is broken without it. Likewise, if a peer negotiates
+  or lowers the SDP channel's MTU below a valid typed SDP request or
+  continuation PDU, the core aborts the request and disconnects the SDP channel
+  rather than returning `InvalidParameter` out of `service`.
 - Once an ERTM channel has reached `Open`, only the Retransmission and Monitor
   timeout fields may change in a reconfiguration; every other ERTM parameter is
   fixed (Vol 3 Part A §5.4). A request that changes the mode (handled by the

@@ -4379,6 +4379,53 @@ fn reconfiguration_waits_for_outgoing_basic_sdu() {
     assert!(channel.remote_cfg_rsp_sent);
 }
 
+/// §6.1.5 Table 6.7: a channel that is being reconfigured is still in use. An
+/// SDU is refused as busy, so the caller keeps it, and is accepted once the
+/// channel is open again. A channel that never opened or is closing refuses it
+/// for good.
+#[test]
+fn send_is_busy_until_a_reconfiguration_completes() {
+    let now = Instant::from_micros(0);
+    let (mut state, handle, local_cid) = basic_inbound_config();
+    let cid = ChannelId::from_raw(local_cid);
+    assert_eq!(state.send(cid, b"hello"), Err(Error::UnexpectedEvent));
+    force_open(&mut state, handle, local_cid);
+
+    let reconfigure = |state: &mut L2capState<2, 4, 64>, identifier| {
+        state
+            .receive(
+                handle,
+                PbFlag::Complete,
+                &basic_configure_request(local_cid, identifier),
+                now,
+            )
+            .unwrap();
+        assert_eq!(poll_signaling(state, now)[4], code::CONFIGURE_RESPONSE);
+        let reverse = poll_signaling(state, now);
+        assert_eq!(reverse[4], code::CONFIGURE_REQUEST);
+        reverse[5]
+    };
+
+    let identifier = reconfigure(&mut state, 9);
+    assert_eq!(state.send(cid, b"hello"), Err(Error::WouldBlock));
+    state
+        .receive(
+            handle,
+            PbFlag::Complete,
+            &configure_response(local_cid, identifier, config_result::SUCCESS),
+            now,
+        )
+        .unwrap();
+    assert_eq!(state.send(cid, b"hello"), Ok(()));
+    let mut out = [0u8; 64];
+    let tx = state.poll_tx(&mut out, 64, now).expect("data PDU");
+    assert_eq!(&out[4..tx.len], b"hello");
+
+    reconfigure(&mut state, 10);
+    state.disconnect(cid, now).unwrap();
+    assert_eq!(state.send(cid, b"hello"), Err(Error::UnexpectedEvent));
+}
+
 /// §6.1.5 Table 6.7: an ERTM reconfiguration waits until the outgoing SDU is
 /// acknowledged by the peer.
 #[test]

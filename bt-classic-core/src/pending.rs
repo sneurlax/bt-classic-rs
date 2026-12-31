@@ -103,6 +103,12 @@ impl PendingL2cap {
         self.sends.iter().any(|(queued, _, _)| *queued == cid)
     }
 
+    fn disconnect_is_deferred(&self, cid: ChannelId, owner: OwnerId) -> bool {
+        self.disconnects
+            .iter()
+            .any(|&(queued_cid, queued_owner)| queued_cid == cid && queued_owner == owner)
+    }
+
     /// Opens a channel or queues the request for a later retry.
     pub fn connect(
         &mut self,
@@ -154,6 +160,11 @@ impl PendingL2cap {
     }
 
     /// Sends one SDU on behalf of `owner`, or queues it for a later retry.
+    ///
+    /// An SDU above the peer's MTU closes the channel (deferring the disconnect
+    /// if L2CAP signaling is busy). Once a disconnect is deferred for `cid`,
+    /// further sends on that channel are discarded so smaller frames cannot
+    /// slip out ahead of teardown.
     pub fn send_for(
         &mut self,
         stack: &mut impl HostOps,
@@ -165,6 +176,9 @@ impl PendingL2cap {
             Ok(_) => {}
             Err(Error::NotFound) => return Ok(()),
             Err(error) => return Err(error),
+        }
+        if self.disconnect_is_deferred(cid, owner) {
+            return Ok(());
         }
         // An SDU already deferred for this channel has to go out first.
         let result = if self.send_is_deferred(cid) {
@@ -186,6 +200,30 @@ impl PendingL2cap {
                 // The peer closed the channel while a frame was queued. That
                 // is teardown, not a protocol failure.
                 Ok(())
+            }
+            Err(Error::InvalidParameter) => self.close_after_oversized_send(stack, cid, owner),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Closes a channel whose peer lowered its MTU below an SDU that has
+    /// already left its profile queue, deferring the disconnect when signaling
+    /// is busy or its queue is transiently full.
+    fn close_after_oversized_send(
+        &mut self,
+        stack: &mut impl HostOps,
+        cid: ChannelId,
+        owner: OwnerId,
+    ) -> Result<(), Error> {
+        match stack.l2cap_disconnect(cid) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
+            Err(Error::WouldBlock | Error::NoResources) => {
+                if self.disconnect_is_deferred(cid, owner) {
+                    return Ok(());
+                }
+                self.disconnects
+                    .push_back((cid, owner))
+                    .map_err(|_| Error::NoResources)
             }
             Err(error) => Err(error),
         }
@@ -211,10 +249,14 @@ impl PendingL2cap {
         }
         match stack.l2cap_disconnect(cid) {
             Ok(()) | Err(Error::NotFound) => Ok(()),
-            Err(Error::WouldBlock) => self
-                .disconnects
-                .push_back((cid, owner))
-                .map_err(|_| Error::NoResources),
+            Err(Error::WouldBlock | Error::NoResources) => {
+                if self.disconnect_is_deferred(cid, owner) {
+                    return Ok(());
+                }
+                self.disconnects
+                    .push_back((cid, owner))
+                    .map_err(|_| Error::NoResources)
+            }
             Err(error) => Err(error),
         }
     }
@@ -263,7 +305,7 @@ impl PendingL2cap {
             }
             match stack.l2cap_disconnect(cid) {
                 Ok(()) | Err(Error::NotFound) => {}
-                Err(Error::WouldBlock) => self
+                Err(Error::WouldBlock | Error::NoResources) => self
                     .disconnects
                     .push_back((cid, owner))
                     .map_err(|_| Error::NoResources)?,
@@ -278,6 +320,9 @@ impl PendingL2cap {
         // its submission order without waiting for the others.
         let mut sends = core::mem::take(&mut self.sends);
         while let Some((cid, owner, data)) = sends.pop_front() {
+            if self.disconnect_is_deferred(cid, owner) {
+                continue;
+            }
             if self.send_is_deferred(cid) {
                 self.sends
                     .push_back((cid, owner, data))
@@ -299,6 +344,14 @@ impl PendingL2cap {
                     .push_back((cid, owner, data))
                     .map_err(|_| Error::NoResources)?,
                 Err(Error::UnexpectedEvent) => {}
+                Err(Error::InvalidParameter) => {
+                    if let Err(error) = self.close_after_oversized_send(stack, cid, owner) {
+                        let _ = sends.push_front((cid, owner, data));
+                        requeue(&mut self.sends, &mut sends);
+                        return Err(error);
+                    }
+                    sends.retain(|(queued, _, _)| *queued != cid);
+                }
                 Err(error) => {
                     requeue(&mut self.sends, &mut sends);
                     return Err(error);
@@ -922,7 +975,11 @@ mod tests {
         l2cap_mode: Cell<L2capMode>,
         l2cap_failing: Cell<Option<u16>>,
         l2cap_busy: Cell<Option<u16>>,
+        l2cap_send_max: Cell<Option<(u16, usize)>>,
+        l2cap_disconnect_err: Cell<Option<Error>>,
+        l2cap_owner: Cell<Option<(u16, OwnerId)>>,
         l2cap_attempts: RefCell<std::vec::Vec<u16>>,
+        l2cap_disconnects: RefCell<std::vec::Vec<u16>>,
         sco_defer: Cell<bool>,
         sco_fail: Cell<Option<&'static str>>,
         sdp_defer: Cell<bool>,
@@ -1045,7 +1102,12 @@ mod tests {
             self.sdp_result("sdp_continue")
         }
 
-        fn l2cap_owner(&self, _cid: ChannelId) -> Option<crate::OwnerId> {
+        fn l2cap_owner(&self, cid: ChannelId) -> Option<crate::OwnerId> {
+            if let Some((target, owner)) = self.l2cap_owner.get()
+                && target == cid.raw()
+            {
+                return Some(owner);
+            }
             Some(crate::OwnerId::UNOWNED)
         }
 
@@ -1084,11 +1146,22 @@ mod tests {
             unreachable!()
         }
 
-        fn l2cap_send(&mut self, cid: ChannelId, _data: &[u8]) -> Result<(), Error> {
+        fn l2cap_send(&mut self, cid: ChannelId, data: &[u8]) -> Result<(), Error> {
+            if let Some((target, max_len)) = self.l2cap_send_max.get()
+                && target == cid.raw()
+                && data.len() > max_len
+            {
+                self.l2cap_attempts.borrow_mut().push(cid.raw());
+                return Err(Error::InvalidParameter);
+            }
             self.l2cap_result(cid.raw())
         }
 
         fn l2cap_disconnect(&mut self, cid: ChannelId) -> Result<(), Error> {
+            self.l2cap_disconnects.borrow_mut().push(cid.raw());
+            if let Some(error) = self.l2cap_disconnect_err.get() {
+                return Err(error);
+            }
             self.l2cap_result(cid.raw())
         }
 
@@ -1320,6 +1393,169 @@ mod tests {
         pending.retry(&mut fake, now).unwrap();
         assert_eq!(&*fake.l2cap_attempts.borrow(), &[0x0040]);
         assert!(pending.is_empty());
+    }
+
+    /// When a peer lowers its MTU below an SDU, `PendingL2cap` closes the
+    /// channel, discards any further queued sends for that channel, ignores new
+    /// smaller sends while the disconnect is deferred, and keeps other channels
+    /// running.
+    #[test]
+    fn an_oversized_send_closes_the_channel_and_drops_following_sends() {
+        let now = Instant::from_micros(0);
+        let shrunk = ChannelId::new(0x0040).unwrap();
+        let healthy = ChannelId::new(0x0041).unwrap();
+
+        // Part 1: two queued sends on `shrunk` (oversized, then small). Both fit
+        // even in the bounded `no_std` queue (`MAX_PENDING_SENDS = 2`).
+        let mut fake = Fake::default();
+        let mut pending = PendingL2cap::new();
+        pending.send(&mut fake, shrunk, &[0xaa; 10]).unwrap();
+        pending.send(&mut fake, shrunk, &[0xbb; 2]).unwrap();
+
+        fake.l2cap_mode.set(L2capMode::Serve);
+        fake.l2cap_send_max.set(Some((shrunk.raw(), 4)));
+        fake.l2cap_disconnect_err.set(Some(Error::WouldBlock));
+        fake.l2cap_attempts.borrow_mut().clear();
+        fake.l2cap_disconnects.borrow_mut().clear();
+
+        pending.retry(&mut fake, now).unwrap();
+        // Only the first oversized SDU was attempted; the queued small SDU was
+        // dropped in place and never sent out of order.
+        assert_eq!(&*fake.l2cap_attempts.borrow(), &[0x0040]);
+        assert_eq!(&*fake.l2cap_disconnects.borrow(), &[0x0040]);
+        assert!(pending.sends.is_empty());
+        assert_eq!(pending.disconnects.len(), 1);
+
+        // An explicit disconnect for the same `(cid, owner)` deduplicates
+        // against the deferred disconnect already in the queue.
+        pending.disconnect(&mut fake, shrunk).unwrap();
+        assert_eq!(pending.disconnects.len(), 1);
+
+        // A new small SDU while the disconnect is still deferred must also be
+        // discarded instead of slipping out ahead of teardown.
+        fake.l2cap_attempts.borrow_mut().clear();
+        pending.send(&mut fake, shrunk, &[0xcc; 2]).unwrap();
+        assert!(fake.l2cap_attempts.borrow().is_empty());
+        assert!(pending.sends.is_empty());
+        assert_eq!(pending.disconnects.len(), 1);
+
+        // A transient `NoResources` from a full signaling TX queue keeps the
+        // disconnect deferred until room opens.
+        fake.l2cap_disconnect_err.set(Some(Error::NoResources));
+        fake.l2cap_disconnects.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.l2cap_disconnects.borrow(), &[0x0040]);
+        assert_eq!(pending.disconnects.len(), 1);
+
+        // Once signaling clears, the deferred disconnect completes.
+        fake.l2cap_disconnect_err.set(None);
+        fake.l2cap_disconnects.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.l2cap_disconnects.borrow(), &[0x0040]);
+        assert!(pending.is_empty());
+
+        // Part 2: `shrunk` failing in `retry` does not disturb `healthy`.
+        fake.l2cap_mode.set(L2capMode::Defer);
+        fake.l2cap_send_max.set(None);
+        pending.send(&mut fake, shrunk, &[0xaa; 10]).unwrap();
+        pending.send(&mut fake, healthy, &[0xdd; 4]).unwrap();
+
+        fake.l2cap_mode.set(L2capMode::Serve);
+        fake.l2cap_send_max.set(Some((shrunk.raw(), 4)));
+        fake.l2cap_attempts.borrow_mut().clear();
+        fake.l2cap_disconnects.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        // Attempts: oversized send on `shrunk`, disconnect on `shrunk`, send on `healthy`.
+        assert_eq!(&*fake.l2cap_attempts.borrow(), &[0x0040, 0x0040, 0x0041]);
+        assert_eq!(&*fake.l2cap_disconnects.borrow(), &[0x0040]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn deferred_disconnect_is_scoped_to_owner_and_preserves_sends_when_full() {
+        let now = Instant::from_micros(0);
+        let cid = ChannelId::new(0x0040).unwrap();
+        let owner_a = OwnerId::new(1);
+        let owner_b = OwnerId::new(2);
+
+        // 1. A stale deferred disconnect for `owner_a` on `cid` must not drop
+        // sends from `owner_b` after CID reuse.
+        let mut fake = Fake::default();
+        fake.l2cap_mode.set(L2capMode::Serve);
+        fake.l2cap_owner.set(Some((cid.raw(), owner_a)));
+        fake.l2cap_disconnect_err.set(Some(Error::WouldBlock));
+
+        let mut pending = PendingL2cap::new();
+        pending.disconnect_for(&mut fake, cid, owner_a).unwrap();
+        assert_eq!(pending.disconnects.len(), 1);
+
+        // Channel recycled to `owner_b`: `owner_b`'s send goes through.
+        fake.l2cap_owner.set(Some((cid.raw(), owner_b)));
+        fake.l2cap_attempts.borrow_mut().clear();
+        pending
+            .send_for(&mut fake, cid, &[0x11; 4], owner_b)
+            .unwrap();
+        assert_eq!(&*fake.l2cap_attempts.borrow(), &[cid.raw()]);
+
+        // And an oversized send for `owner_b` queues its own disconnect rather
+        // than deduplicating against `owner_a`'s stale entry.
+        fake.l2cap_send_max.set(Some((cid.raw(), 2)));
+        pending
+            .send_for(&mut fake, cid, &[0x22; 6], owner_b)
+            .unwrap();
+        assert_eq!(pending.disconnects.len(), 2);
+
+        // On retry, `owner_a`'s stale disconnect is dropped on `NotOwner` and
+        // `owner_b`'s disconnect runs once signaling clears.
+        fake.l2cap_disconnect_err.set(None);
+        fake.l2cap_disconnects.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert_eq!(&*fake.l2cap_disconnects.borrow(), &[cid.raw()]);
+        assert!(pending.is_empty());
+
+        // 2. When the disconnect queue is full during `retry`, neither the
+        // oversized SDU nor the trailing SDU on the same channel is dropped,
+        // so the next retry can still tear down the channel cleanly.
+        let mut fake = Fake::default();
+        let mut pending = PendingL2cap::new();
+        fake.l2cap_mode.set(L2capMode::Defer);
+        pending.send(&mut fake, cid, &[0xaa; 10]).unwrap();
+        pending.send(&mut fake, cid, &[0xbb; 2]).unwrap();
+
+        fake.l2cap_mode.set(L2capMode::Serve);
+        fake.l2cap_disconnect_err.set(Some(Error::WouldBlock));
+        for raw in 0x0050..0x0054 {
+            pending
+                .disconnect(&mut fake, ChannelId::new(raw).unwrap())
+                .unwrap();
+        }
+        assert_eq!(pending.disconnects.len(), super::MAX_PENDING_DISCONNECTS);
+
+        fake.l2cap_send_max.set(Some((cid.raw(), 4)));
+        assert_eq!(pending.retry(&mut fake, now), Err(Error::NoResources));
+        assert_eq!(
+            pending.sends.len(),
+            2,
+            "oversized and trailing sends stay queued until disconnect succeeds"
+        );
+
+        // Once the disconnect queue clears, the next retry closes `cid` and
+        // drops the trailing small SDU without transmitting it.
+        fake.l2cap_disconnect_err.set(None);
+        fake.l2cap_attempts.borrow_mut().clear();
+        fake.l2cap_disconnects.borrow_mut().clear();
+        pending.retry(&mut fake, now).unwrap();
+        assert!(pending.is_empty());
+        assert!(fake.l2cap_disconnects.borrow().contains(&cid.raw()));
+        // `cid` only sees the retried oversized send + disconnect (not the small SDU).
+        let cid_attempts: std::vec::Vec<u16> = fake
+            .l2cap_attempts
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|&raw| raw == cid.raw())
+            .collect();
+        assert_eq!(cid_attempts, &[cid.raw(), cid.raw()]);
     }
 
     /// A facade with this many SDUs queued for one channel.

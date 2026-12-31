@@ -145,7 +145,9 @@ impl<
     ///
     /// Returns [`Error::WouldBlock`] while the previous SDU is still being
     /// segmented (Basic mode) or acknowledged (ERTM).
-    /// [`Event::L2capTxReady`] reports that the buffer is free again.
+    /// [`Event::L2capTxReady`] reports that the buffer is free again. The same
+    /// error is returned while the peer reconfigures the channel, until
+    /// [`Event::L2capChannelReconfigured`].
     pub fn l2cap_send(&mut self, cid: ChannelId, data: &[u8]) -> Result<(), Error> {
         self.require_ready()?;
         self.l2cap.send(cid, data)

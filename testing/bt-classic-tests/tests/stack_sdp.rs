@@ -1001,3 +1001,295 @@ fn invalid_server_configuration_is_reported() {
     stack.init(now);
     controller.run_until_ready(&mut stack, now).unwrap();
 }
+
+/// A peer may negotiate or lower the SDP channel's Basic-mode MTU to 48 octets.
+/// A valid typed SDP request larger than that closes the SDP channel cleanly
+/// instead of returning `InvalidParameter` out of `PendingActions` / `service`,
+/// while raw diagnostic sends keep reporting `InvalidParameter`.
+#[test]
+fn an_sdp_request_above_the_peers_mtu_closes_the_sdp_channel() {
+    use bt_classic_core::ChannelState;
+    use bt_core::{PbFlag, Uuid};
+    use support::stack::{l2cap_pdu, poll_pdu, signal_command};
+
+    const OWNER: OwnerId = OwnerId::new(5);
+    let mut server = HostConfig::default();
+    server.sdp.services = sdp_services_from_records![BULK_RECORD];
+    let mut pair = Pair::with_configs(672, HostConfig::default(), server);
+    let (now, handle) = (pair.now, pair.handle);
+
+    let lower_open_sdp_mtu = |pair: &mut Pair, sdp_cid: bt_classic_core::ChannelId, id: u8| {
+        let mut req = Vec::new();
+        req.extend_from_slice(&sdp_cid.raw().to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes());
+        req.extend_from_slice(&[0x01, 0x02]); // MTU option
+        req.extend_from_slice(&48u16.to_le_bytes());
+        let pdu = l2cap_pdu(0x0001, &signal_command(0x04, id, &req));
+        pair.a
+            .handle_acl_data(now, handle, PbFlag::Complete, &pdu)
+            .unwrap();
+        let response = poll_pdu(&mut pair.a, &pair.ca, now);
+        assert_eq!(response[4], 0x05, "expected a Configure Response");
+        let reverse = poll_pdu(&mut pair.a, &pair.ca, now);
+        assert_eq!(reverse[4], 0x04, "expected a Configure Request");
+        let mut acceptance = Vec::new();
+        acceptance.extend_from_slice(&sdp_cid.raw().to_le_bytes());
+        acceptance.extend_from_slice(&[0; 4]);
+        let accept_pdu = l2cap_pdu(0x0001, &signal_command(0x05, reverse[5], &acceptance));
+        pair.a
+            .handle_acl_data(now, handle, PbFlag::Complete, &accept_pdu)
+            .unwrap();
+        let info = pair.a.l2cap_channel(sdp_cid).expect("SDP channel");
+        assert_eq!(
+            (info.state, info.remote_mtu),
+            (ChannelState::Open, Some(48))
+        );
+        drain(&mut pair.a);
+    };
+
+    let open_sdp_channel = |pair: &mut Pair| {
+        pair.a.sdp_connect_for(now, handle, OWNER).unwrap();
+        pair.pump();
+        drain(&mut pair.a);
+        drain(&mut pair.b);
+        pair.a
+            .l2cap_channels()
+            .find(|channel| channel.psm == SDP_PSM)
+            .expect("open SDP channel")
+            .local_cid
+    };
+
+    // 1. Typed search request larger than 48 octets closes the SDP channel.
+    let sdp_cid = open_sdp_channel(&mut pair);
+    lower_open_sdp_mtu(&mut pair, sdp_cid, 51);
+    let pattern = [Uuid::Uuid128([0x11; 16])];
+    let attributes = [
+        AttributeRange::single(0x0000),
+        AttributeRange::single(0x0001),
+        AttributeRange::single(0x0004),
+        AttributeRange::single(0x0005),
+        AttributeRange::single(0x0009),
+        AttributeRange::single(0x0100),
+        AttributeRange::single(0x0200),
+        AttributeRange::single(0x0315),
+        AttributeRange::single(0x0316),
+        AttributeRange::single(0x0317),
+    ];
+    let mut pending = PendingActions::default();
+    L2capAction::SdpSearch {
+        handle,
+        pattern: &pattern,
+        attributes: &attributes,
+        max_bytes: 512,
+    }
+    .apply_for(OWNER, &mut pair.a, now, &mut pending)
+    .unwrap();
+    assert_eq!(
+        pair.a.l2cap_channel(sdp_cid).map(|info| info.state),
+        Some(ChannelState::WaitDisconnect)
+    );
+    pair.pump();
+    let mut closed_for_owner = false;
+    drain_routed(&mut pair.a, |owner, event| {
+        if matches!(event, Event::L2capChannelClosed { psm, .. } if psm == SDP_PSM) {
+            assert_eq!(owner, Some(OWNER));
+            closed_for_owner = true;
+        }
+    });
+    assert!(closed_for_owner, "owner must see SDP channel close");
+    assert_eq!(pair.a.sdp_owner(handle), None);
+
+    // 2. Typed continuation whose request exceeds a lowered 48-octet MTU also
+    // closes the SDP channel cleanly.
+    let sdp_cid = open_sdp_channel(&mut pair);
+    let cont_pattern = [well_known::SERIAL_PORT];
+    let cont_attributes = [
+        AttributeRange::single(0x0000),
+        AttributeRange::single(0x0001),
+        AttributeRange::single(0x0004),
+        AttributeRange::single(0x0005),
+        AttributeRange::single(0x0009),
+        AttributeRange::single(0x0100),
+        AttributeRange::single(0x0101),
+        AttributeRange::single(0x0102),
+        AttributeRange::single(0x0200),
+        AttributeRange::single(0x0201),
+        AttributeRange::single(0x0300),
+        AttributeRange::single(0x0301),
+        AttributeRange::single(0x0302),
+        AttributeRange::single(0x0303),
+    ];
+    L2capAction::SdpSearch {
+        handle,
+        pattern: &cont_pattern,
+        attributes: &cont_attributes,
+        max_bytes: 34,
+    }
+    .apply_for(OWNER, &mut pair.a, now, &mut pending)
+    .unwrap();
+    pair.pump();
+    let events = drain(&mut pair.a);
+    assert!(
+        events.iter().any(|event| matches!(event, TestEvent::More)),
+        "expected a continuation before shrinking MTU: {events:?}"
+    );
+    lower_open_sdp_mtu(&mut pair, sdp_cid, 52);
+    L2capAction::SdpContinue { handle }
+        .apply_for(OWNER, &mut pair.a, now, &mut pending)
+        .unwrap();
+    assert_eq!(
+        pair.a.l2cap_channel(sdp_cid).map(|info| info.state),
+        Some(ChannelState::WaitDisconnect)
+    );
+    pair.pump();
+    let mut cont_closed = false;
+    drain_routed(&mut pair.a, |owner, event| {
+        if matches!(event, Event::L2capChannelClosed { psm, .. } if psm == SDP_PSM) {
+            assert_eq!(owner, Some(OWNER));
+            cont_closed = true;
+        }
+    });
+    assert!(
+        cont_closed,
+        "owner must see SDP channel close on oversized continuation"
+    );
+    assert_eq!(pair.a.sdp_owner(handle), None);
+
+    // 3. Invalid caller arguments still return `InvalidParameter` without
+    // closing the SDP channel.
+    let sdp_cid = open_sdp_channel(&mut pair);
+    lower_open_sdp_mtu(&mut pair, sdp_cid, 53);
+    assert_eq!(
+        pair.a
+            .sdp_search_attributes_for(handle, &[], &attributes, 512, OWNER),
+        Err(Error::InvalidParameter)
+    );
+    assert_eq!(
+        pair.a
+            .sdp_search_attributes_for(handle, &pattern, &attributes, 0, OWNER),
+        Err(Error::InvalidParameter)
+    );
+    assert_eq!(
+        pair.a.l2cap_channel(sdp_cid).map(|info| info.state),
+        Some(ChannelState::Open)
+    );
+
+    // 4. Raw diagnostic PDU sends still report `InvalidParameter` and leave
+    // the channel open.
+    assert_eq!(
+        pair.a.sdp_send_raw_pdu_for(handle, &[0x02; 60], OWNER),
+        Err(Error::InvalidParameter)
+    );
+    assert_eq!(
+        pair.a.l2cap_channel(sdp_cid).map(|info| info.state),
+        Some(ChannelState::Open)
+    );
+
+    // 5. When the link's signaling TX queue is transiently full (17 queued
+    // signaling responses, no pending request), an oversized typed SDP request
+    // returns `WouldBlock` so `PendingActions` retries and closes the channel
+    // once ACL polling frees a slot instead of wedging the SDP client.
+    let oversize_echo = l2cap_pdu(0x0001, &signal_command(0x08, 1, &[0u8; 64]));
+    for id in 0..17u8 {
+        let mut pdu = oversize_echo.clone();
+        pdu[5] = id.wrapping_add(1);
+        pair.a
+            .handle_acl_data(now, handle, PbFlag::Complete, &pdu)
+            .unwrap();
+    }
+    L2capAction::SdpSearch {
+        handle,
+        pattern: &pattern,
+        attributes: &attributes,
+        max_bytes: 512,
+    }
+    .apply_for(OWNER, &mut pair.a, now, &mut pending)
+    .unwrap();
+    assert!(
+        !pending.is_empty(),
+        "oversized SDP request must queue for retry while signal_tx is full"
+    );
+    assert_eq!(
+        pair.a.l2cap_channel(sdp_cid).map(|info| info.state),
+        Some(ChannelState::Open)
+    );
+    // Drain one queued Command Reject so L2CAP signaling has room for Disconnect.
+    let reject = poll_pdu(&mut pair.a, &pair.ca, now);
+    assert_eq!(reject[4], 0x01, "expected Command Reject from full queue");
+    pending.retry(&mut pair.a, now).unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(
+        pair.a.l2cap_channel(sdp_cid).map(|info| info.state),
+        Some(ChannelState::WaitDisconnect)
+    );
+    pair.pump();
+    let mut full_closed = false;
+    drain_routed(&mut pair.a, |owner, event| {
+        if matches!(event, Event::L2capChannelClosed { psm, .. } if psm == SDP_PSM) {
+            assert_eq!(owner, Some(OWNER));
+            full_closed = true;
+        }
+    });
+    assert!(
+        full_closed,
+        "owner must see SDP channel close after signal_tx drains"
+    );
+    assert_eq!(pair.a.sdp_owner(handle), None);
+
+    // 6. An oversized typed SDP request submitted while the SDP channel is
+    // mid-reconfiguration to MTU 48 is deferred in `PendingActions` and closes
+    // the SDP channel on retry once reconfiguration completes.
+    let sdp_cid = open_sdp_channel(&mut pair);
+    let mut req = Vec::new();
+    req.extend_from_slice(&sdp_cid.raw().to_le_bytes());
+    req.extend_from_slice(&0u16.to_le_bytes());
+    req.extend_from_slice(&[0x01, 0x02]); // MTU option
+    req.extend_from_slice(&48u16.to_le_bytes());
+    let cfg_pdu = l2cap_pdu(0x0001, &signal_command(0x04, 54, &req));
+    pair.a
+        .handle_acl_data(now, handle, PbFlag::Complete, &cfg_pdu)
+        .unwrap();
+    let response = poll_pdu(&mut pair.a, &pair.ca, now);
+    assert_eq!(response[4], 0x05);
+    let reverse = poll_pdu(&mut pair.a, &pair.ca, now);
+    assert_eq!(reverse[4], 0x04);
+    assert_eq!(
+        pair.a.l2cap_channel(sdp_cid).map(|info| info.state),
+        Some(ChannelState::Config)
+    );
+    L2capAction::SdpSearch {
+        handle,
+        pattern: &pattern,
+        attributes: &attributes,
+        max_bytes: 512,
+    }
+    .apply_for(OWNER, &mut pair.a, now, &mut pending)
+    .unwrap();
+    assert!(!pending.is_empty());
+    let mut acceptance = Vec::new();
+    acceptance.extend_from_slice(&sdp_cid.raw().to_le_bytes());
+    acceptance.extend_from_slice(&[0; 4]);
+    let accept_pdu = l2cap_pdu(0x0001, &signal_command(0x05, reverse[5], &acceptance));
+    pair.a
+        .handle_acl_data(now, handle, PbFlag::Complete, &accept_pdu)
+        .unwrap();
+    pending.retry(&mut pair.a, now).unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(
+        pair.a.l2cap_channel(sdp_cid).map(|info| info.state),
+        Some(ChannelState::WaitDisconnect)
+    );
+    pair.pump();
+    let mut reconfig_closed = false;
+    drain_routed(&mut pair.a, |owner, event| {
+        if matches!(event, Event::L2capChannelClosed { psm, .. } if psm == SDP_PSM) {
+            assert_eq!(owner, Some(OWNER));
+            reconfig_closed = true;
+        }
+    });
+    assert!(
+        reconfig_closed,
+        "owner must see SDP channel close after reconfig retry"
+    );
+    assert_eq!(pair.a.sdp_owner(handle), None);
+}

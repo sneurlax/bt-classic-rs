@@ -60,13 +60,18 @@ impl<
     /// L2CAP accepts the PDU.
     ///
     /// A transient `WouldBlock` leaves the client in its previous state so the
-    /// same operation can be retried; any other error aborts the prepared
-    /// transaction.
+    /// same operation can be retried; an oversized typed SDP request disconnects
+    /// the SDP channel instead of propagating `InvalidParameter` (because the
+    /// peer negotiated or lowered the SDP MTU below the valid request),
+    /// returning `WouldBlock` if the L2CAP signaling queue is transiently full
+    /// so the caller retries teardown; any other error aborts the prepared
+    /// transaction and returns the error.
     fn send_prepared_sdp(
         &mut self,
         handle: ConnHandle,
         cid: ChannelId,
         prepared: PreparedSdpRequest<L2CAP_MTU>,
+        close_on_oversized: bool,
     ) -> Result<(), Error> {
         let length = self.sdp.tx_scratch().len();
         match self.l2cap.send(cid, &self.sdp.tx_scratch()[..length]) {
@@ -75,6 +80,20 @@ impl<
                 Ok(())
             }
             Err(Error::WouldBlock) => Err(Error::WouldBlock),
+            Err(Error::InvalidParameter) if close_on_oversized => {
+                match self.l2cap.disconnect(cid, self.now) {
+                    Ok(effects) => {
+                        self.sdp.abort_request(handle);
+                        self.push_l2cap_effects(effects);
+                        Ok(())
+                    }
+                    Err(Error::NoResources) => Err(Error::WouldBlock),
+                    Err(error) => {
+                        self.sdp.abort_request(handle);
+                        Err(error)
+                    }
+                }
+            }
             Err(error) => {
                 self.sdp.abort_request(handle);
                 Err(error)
@@ -83,6 +102,10 @@ impl<
     }
 
     /// Issues a service search request as an unowned transaction.
+    ///
+    /// If the encoded request exceeds the peer's negotiated SDP MTU, aborts
+    /// the request and disconnects the SDP channel instead of returning
+    /// [`Error::InvalidParameter`], delivering [`Event::L2capChannelClosed`].
     pub fn sdp_search(
         &mut self,
         handle: ConnHandle,
@@ -93,6 +116,11 @@ impl<
     }
 
     /// Issues a service search request on behalf of `owner`.
+    ///
+    /// If the encoded request exceeds the peer's negotiated SDP MTU, aborts
+    /// the request and disconnects the SDP channel instead of returning
+    /// [`Error::InvalidParameter`], delivering [`Event::L2capChannelClosed`]
+    /// to `owner`.
     pub fn sdp_search_for(
         &mut self,
         handle: ConnHandle,
@@ -105,10 +133,14 @@ impl<
         let (cid, prepared) = self
             .sdp
             .prepare_search(handle, pattern, max_records, self.now)?;
-        self.send_prepared_sdp(handle, cid, prepared)
+        self.send_prepared_sdp(handle, cid, prepared, true)
     }
 
     /// Issues a service attribute request as an unowned transaction.
+    ///
+    /// If the encoded request exceeds the peer's negotiated SDP MTU, aborts
+    /// the request and disconnects the SDP channel instead of returning
+    /// [`Error::InvalidParameter`], delivering [`Event::L2capChannelClosed`].
     pub fn sdp_get_attributes(
         &mut self,
         handle: ConnHandle,
@@ -126,6 +158,11 @@ impl<
     }
 
     /// Issues a service attribute request on behalf of `owner`.
+    ///
+    /// If the encoded request exceeds the peer's negotiated SDP MTU, aborts
+    /// the request and disconnects the SDP channel instead of returning
+    /// [`Error::InvalidParameter`], delivering [`Event::L2capChannelClosed`]
+    /// to `owner`.
     pub fn sdp_get_attributes_for(
         &mut self,
         handle: ConnHandle,
@@ -143,11 +180,15 @@ impl<
             max_bytes,
             self.now,
         )?;
-        self.send_prepared_sdp(handle, cid, prepared)
+        self.send_prepared_sdp(handle, cid, prepared, true)
     }
 
     /// Issues a combined service search and attribute request as an unowned
     /// transaction.
+    ///
+    /// If the encoded request exceeds the peer's negotiated SDP MTU, aborts
+    /// the request and disconnects the SDP channel instead of returning
+    /// [`Error::InvalidParameter`], delivering [`Event::L2capChannelClosed`].
     pub fn sdp_search_attributes(
         &mut self,
         handle: ConnHandle,
@@ -160,6 +201,11 @@ impl<
 
     /// Issues a combined service search and attribute request on behalf of
     /// `owner`.
+    ///
+    /// If the encoded request exceeds the peer's negotiated SDP MTU, aborts
+    /// the request and disconnects the SDP channel instead of returning
+    /// [`Error::InvalidParameter`], delivering [`Event::L2capChannelClosed`]
+    /// to `owner`.
     pub fn sdp_search_attributes_for(
         &mut self,
         handle: ConnHandle,
@@ -173,16 +219,25 @@ impl<
         let (cid, prepared) = self
             .sdp
             .prepare_search_attributes(handle, pattern, attributes, max_bytes, self.now)?;
-        self.send_prepared_sdp(handle, cid, prepared)
+        self.send_prepared_sdp(handle, cid, prepared, true)
     }
 
     /// Continues an SDP transaction as an unowned caller.
+    ///
+    /// If the encoded continuation exceeds the peer's negotiated SDP MTU,
+    /// aborts the request and disconnects the SDP channel instead of returning
+    /// [`Error::InvalidParameter`], delivering [`Event::L2capChannelClosed`].
     pub fn sdp_continue(&mut self, handle: ConnHandle) -> Result<(), Error> {
         self.sdp_continue_for(handle, OwnerId::UNOWNED)
     }
 
     /// Continues an SDP transaction after [`Event::SdpMore`] on behalf of
     /// `owner`.
+    ///
+    /// If the encoded continuation exceeds the peer's negotiated SDP MTU,
+    /// aborts the request and disconnects the SDP channel instead of returning
+    /// [`Error::InvalidParameter`], delivering [`Event::L2capChannelClosed`]
+    /// to `owner`.
     pub fn sdp_continue_for(&mut self, handle: ConnHandle, owner: OwnerId) -> Result<(), Error> {
         self.require_ready()?;
         self.sdp.authorize_client(handle, owner)?;
@@ -198,7 +253,7 @@ impl<
             }
             Err(error) => return Err(error),
         };
-        self.send_prepared_sdp(handle, cid, prepared)
+        self.send_prepared_sdp(handle, cid, prepared, true)
     }
 
     /// Closes the SDP channel for `handle` as an unowned caller.
@@ -218,12 +273,18 @@ impl<
 
     /// Sends a raw SDP PDU as an unowned transaction and reports the response
     /// with [`Event::SdpRawResponse`].
+    ///
+    /// Unlike typed SDP queries, a raw PDU exceeding the peer's SDP MTU
+    /// returns [`Error::InvalidParameter`] without closing the channel.
     pub fn sdp_send_raw_pdu(&mut self, handle: ConnHandle, pdu: &[u8]) -> Result<(), Error> {
         self.sdp_send_raw_pdu_for(handle, pdu, OwnerId::UNOWNED)
     }
 
     /// Sends a raw SDP PDU on behalf of `owner` and reports the response with
     /// [`Event::SdpRawResponse`].
+    ///
+    /// Unlike typed SDP queries, a raw PDU exceeding the peer's SDP MTU
+    /// returns [`Error::InvalidParameter`] without closing the channel.
     pub fn sdp_send_raw_pdu_for(
         &mut self,
         handle: ConnHandle,
@@ -233,7 +294,7 @@ impl<
         self.require_ready()?;
         self.sdp.authorize_client(handle, owner)?;
         let (cid, prepared) = self.sdp.prepare_raw(handle, pdu, self.now)?;
-        self.send_prepared_sdp(handle, cid, prepared)
+        self.send_prepared_sdp(handle, cid, prepared, false)
     }
 
     /// Returns the facade that owns the SDP client transaction on `handle`, or

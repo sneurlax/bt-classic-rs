@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Returns how many calls the indicators describe.
+pub(super) fn calls(indicators: Indicators) -> u8 {
+    let established = match (indicators.call, indicators.call_held) {
+        (0, _) => 0,
+        (_, 1) => 2,
+        _ => 1,
+    };
+    established + u8::from(indicators.call_setup != 0)
+}
+
 impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EVENTS> {
     pub(super) fn indicators_from_values(&self, values: IndicatorValues) -> Indicators {
         let mut indicators = self.indicators;
@@ -56,6 +66,25 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
     pub(super) fn apply_indicators(&mut self, indicators: Indicators) {
         if indicators == self.indicators {
             return;
+        }
+        // The stored number and direction belong to the newest call. Drop them
+        // when a different call starts, a call ends, no calls remain, or two
+        // established calls exist without a setup call to identify.
+        let new_setup = indicators.call_setup != 0
+            && indicators.call_setup != self.indicators.call_setup
+            && !(self.indicators.call_setup == 2 && indicators.call_setup == 3);
+        let two_established =
+            indicators.call != 0 && indicators.call_held == 1 && indicators.call_setup == 0;
+        if new_setup
+            || calls(indicators) < calls(self.indicators)
+            || two_established
+            || calls(indicators) == 0
+        {
+            self.call_incoming = false;
+            self.call_number = None;
+        }
+        if indicators.call_setup != 0 {
+            self.call_incoming = indicators.call_setup == 1;
         }
         self.indicators = indicators;
         if let Some(handle) = self.handle {

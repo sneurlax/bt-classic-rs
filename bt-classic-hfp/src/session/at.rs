@@ -357,14 +357,20 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 if let Some(handle) = self.handle {
                     self.emit(HfpEvent::Dial { handle, number });
                 }
-                let _ = self.apply_call_state(CallState::Dialing);
+                if self.apply_call_state(CallState::Dialing).is_ok() {
+                    self.call_incoming = false;
+                    self.call_number = (!number.is_empty()).then_some(number);
+                }
             }
             AtCommand::Redial => {
                 let _ = self.send_line(b"OK");
                 if let Some(handle) = self.handle {
                     self.emit(HfpEvent::Redial { handle });
                 }
-                let _ = self.apply_call_state(CallState::Dialing);
+                if self.apply_call_state(CallState::Dialing).is_ok() {
+                    self.call_incoming = false;
+                    self.call_number = None;
+                }
             }
             AtCommand::Bcc => {
                 if self.codec_negotiation_supported() {
@@ -405,6 +411,34 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 }
             }
             AtCommand::Bcs(id) => self.on_hf_confirmed_codec(id),
+            // Without a number to report, `AT+CNUM` takes a plain OK.
+            AtCommand::CopsFormat | AtCommand::Cnum => {
+                let _ = self.send_line(b"OK");
+            }
+            AtCommand::Dtmf(code) => {
+                // HFP 1.6 section 4.27 requires an active call for AT+VTS.
+                let has_active_call = self.slc_established
+                    && self.indicators.call != 0
+                    && self.indicators.call_held != 2;
+                if has_active_call {
+                    let _ = self.send_line(b"OK");
+                    if let Some(handle) = self.handle {
+                        self.emit(HfpEvent::Dtmf { handle, code });
+                    }
+                } else {
+                    let _ = self.send_line(b"ERROR");
+                }
+            }
+            AtCommand::CopsRead => {
+                if let Err(error) = self.send_response_lines(&[b"+COPS: 0", b"OK"]) {
+                    self.emit(HfpEvent::Error(error));
+                }
+            }
+            AtCommand::Clcc => {
+                if let Err(error) = self.send_current_calls_response() {
+                    self.emit(HfpEvent::Error(error));
+                }
+            }
             AtCommand::Invalid | AtCommand::Overflow => {}
             AtCommand::Unsupported => {
                 warn!("hfp", "at command unsupported", text("answering ERROR"));

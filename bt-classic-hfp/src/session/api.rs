@@ -42,6 +42,8 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
             peer_cli: false,
             indicators: Indicators::DEFAULT,
             call_state: CallState::Idle,
+            call_incoming: false,
+            call_number: None,
             hf_pending: HfPending::None,
             hf_optional_clip: false,
             hf_optional_ccwa: false,

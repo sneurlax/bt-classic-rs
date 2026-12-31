@@ -132,6 +132,8 @@ pub(crate) struct Engine<'a, const SCO_PACKET: usize, const EVENTS: usize> {
     peer_cli: bool,
     indicators: Indicators,
     call_state: CallState,
+    call_incoming: bool,
+    call_number: Option<PhoneNumber>,
     hf_pending: HfPending,
     hf_optional_clip: bool,
     hf_optional_ccwa: bool,

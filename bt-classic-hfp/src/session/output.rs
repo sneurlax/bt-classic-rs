@@ -65,6 +65,65 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
         self.send_built_response(&line)
     }
 
+    /// Queues a multi-line response atomically so a full TX buffer never emits
+    /// a truncated reply without its final result code.
+    pub(super) fn send_response_lines(&mut self, lines: &[&[u8]]) -> Result<(), Error> {
+        let needed: usize = lines.iter().map(|line| line.len() + 4).sum();
+        if needed > AT_TX_CAPACITY - self.at_tx.len() {
+            return Err(Error::NoResources);
+        }
+        for line in lines {
+            self.send_line(line)?;
+        }
+        Ok(())
+    }
+
+    /// Reports the calls the indicators describe, one `+CLCC` line each,
+    /// followed by `OK`, queued atomically.
+    ///
+    /// The indicators do not tell two calls apart. The stored number and
+    /// direction belong to the newest call, so earlier calls report direction
+    /// `0` and omit the number.
+    pub(super) fn send_current_calls_response(&mut self) -> Result<(), Error> {
+        let indicators = self.indicators;
+        // The states of HFP 1.6 section 4.33: active, held, dialing, alerting,
+        // incoming, and waiting.
+        let mut calls = bt_core::collections::Vec::<u8, 3>::new();
+        let established: &[u8] = match (indicators.call, indicators.call_held) {
+            (0, _) => &[],
+            (_, 1) => &[0, 1],
+            (_, 2) => &[1],
+            _ => &[0],
+        };
+        let _ = calls.extend_from_slice(established);
+        let _ = match (indicators.call_setup, indicators.call) {
+            (1, 0) => calls.push(4),
+            (1, _) => calls.push(5),
+            (2, _) => calls.push(2),
+            (3, _) => calls.push(3),
+            _ => Ok(()),
+        };
+        let mut needed = b"OK".len() + 4;
+        for (index, state) in calls.iter().enumerate() {
+            let newest = index + 1 == calls.len() && (calls.len() == 1 || *state > 1);
+            let incoming = newest && self.call_incoming;
+            let number = self.call_number.filter(|_| newest);
+            let line = format_clcc_line(index, *state, incoming, number)?;
+            needed += line.as_slice().len() + 4;
+        }
+        if needed > AT_TX_CAPACITY - self.at_tx.len() {
+            return Err(Error::NoResources);
+        }
+        for (index, state) in calls.iter().enumerate() {
+            let newest = index + 1 == calls.len() && (calls.len() == 1 || *state > 1);
+            let incoming = newest && self.call_incoming;
+            let number = self.call_number.filter(|_| newest);
+            let line = format_clcc_line(index, *state, incoming, number)?;
+            self.send_built_response(&line)?;
+        }
+        self.send_line(b"OK")
+    }
+
     pub(super) fn send_cind_values(&mut self) -> Result<(), Error> {
         let mut line = LineBuilder::new();
         line.push(b"+CIND: ").map_err(|_| Error::NoResources)?;
@@ -150,5 +209,87 @@ impl<'a, const SCO_PACKET: usize, const EVENTS: usize> Engine<'a, SCO_PACKET, EV
                 }
             }
         }
+    }
+}
+
+fn format_clcc_line(
+    index: usize,
+    state: u8,
+    incoming: bool,
+    number: Option<PhoneNumber>,
+) -> Result<LineBuilder, Error> {
+    let mut line = LineBuilder::new();
+    line.push(b"+CLCC: ").map_err(|_| Error::NoResources)?;
+    line.push_decimal(index as u32 + 1)
+        .map_err(|_| Error::NoResources)?;
+    line.push(if incoming { b",1," } else { b",0," })
+        .map_err(|_| Error::NoResources)?;
+    line.push_decimal(u32::from(state))
+        .map_err(|_| Error::NoResources)?;
+    line.push(b",0,0").map_err(|_| Error::NoResources)?;
+    if let Some(number) = number.filter(|number| !number.is_empty()) {
+        line.push(b",\"").map_err(|_| Error::NoResources)?;
+        line.push(number.as_bytes())
+            .map_err(|_| Error::NoResources)?;
+        let international = number.as_bytes().starts_with(b"+");
+        line.push(if international { b"\",145" } else { b"\",129" })
+            .map_err(|_| Error::NoResources)?;
+    }
+    Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gateway_engine<'a>(tx: &'a mut [i16], rx: &'a mut [i16]) -> Engine<'a, 60, 8> {
+        let config = HfpConfig::audio_gateway(bt_classic_rfcomm::ServerChannel::new(1).unwrap());
+        Engine::new(HfpRole::AudioGateway, config, PcmBuffers::new(tx, rx)).unwrap()
+    }
+
+    #[test]
+    fn multi_line_responses_check_exact_remaining_capacity() {
+        let mut tx = [0i16; 128];
+        let mut rx = [0i16; 128];
+        let mut engine = gateway_engine(&mut tx, &mut rx);
+        engine.indicators = CallState::Active.apply(Indicators::DEFAULT);
+
+        // One active call without a number:
+        // `\r\n+CLCC: 1,0,0,0,0\r\n` (20 bytes) + `\r\nOK\r\n` (6 bytes) = 26 bytes.
+        let exact_clcc = 26;
+        let fill = AT_TX_CAPACITY - (exact_clcc - 1);
+        for _ in 0..fill {
+            engine.at_tx.push(b'x').unwrap();
+        }
+        assert_eq!(
+            engine.send_current_calls_response(),
+            Err(Error::NoResources)
+        );
+        assert_eq!(
+            engine.at_tx.len(),
+            fill,
+            "failed +CLCC response must not leave truncated lines in at_tx"
+        );
+
+        engine.at_tx.remove_prefix(1);
+        assert_eq!(engine.send_current_calls_response(), Ok(()));
+        assert_eq!(engine.at_tx.len(), AT_TX_CAPACITY);
+
+        // `AT+COPS?` response: `\r\n+COPS: 0\r\n` (12 bytes) + `\r\nOK\r\n` (6 bytes) = 18 bytes.
+        engine.at_tx.clear();
+        let exact_cops = 18;
+        let fill = AT_TX_CAPACITY - (exact_cops - 1);
+        for _ in 0..fill {
+            engine.at_tx.push(b'x').unwrap();
+        }
+        assert_eq!(
+            engine.send_response_lines(&[b"+COPS: 0", b"OK"]),
+            Err(Error::NoResources)
+        );
+        assert_eq!(engine.at_tx.len(), fill);
+
+        engine.at_tx.remove_prefix(1);
+        assert_eq!(engine.send_response_lines(&[b"+COPS: 0", b"OK"]), Ok(()));
+        assert_eq!(engine.at_tx.len(), AT_TX_CAPACITY);
     }
 }

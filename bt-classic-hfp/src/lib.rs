@@ -780,6 +780,13 @@ pub enum HfpEvent {
         /// Dialled number.
         number: PhoneNumber,
     },
+    /// The Hands-Free unit asked for a DTMF tone in the active call.
+    Dtmf {
+        /// ACL connection handle.
+        handle: ConnHandle,
+        /// ASCII code of the tone, one of `0-9`, `*`, `#`, and `A-D`.
+        code: u8,
+    },
     /// The Hands-Free unit requested a redial.
     Redial {
         /// ACL connection handle.

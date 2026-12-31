@@ -162,11 +162,12 @@ stateDiagram-v2
   (with the new peer MTU) instead of a second `Event::L2capChannelOpened`, so
   profiles do not mistake it for a new channel. An SDU already accepted by the
   TX path is completed (transmitted, and acknowledged for ERTM) before the
-  channel enters `Config`, as Table 6.7 requires; new `l2cap_send` calls are
-  refused while the outgoing SDU drains and until the reconfiguration
-  completes. If the request is unacceptable (mode conflict, unknown options),
-  the stack answers negatively and the channel stays `Open` with its previous
-  parameters: nothing is half-applied and no reverse request is sent.
+  channel enters `Config`, as Table 6.7 requires; new `l2cap_send` calls return
+  `WouldBlock` while the outgoing SDU drains and until the reconfiguration
+  completes, so `PendingActions` keeps the SDU. If the request is unacceptable
+  (mode conflict, unknown options), the stack answers negatively and the channel
+  stays `Open` with its previous parameters: nothing is half-applied and no
+  reverse request is sent.
 - A reconfiguration request that omits MTU or the Retransmission and Flow
   Control option keeps the previously agreed peer MTU/mode and segmentation
   parameters (§4.4); only an initial configuration falls back to the defaults.

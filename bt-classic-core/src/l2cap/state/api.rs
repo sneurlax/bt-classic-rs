@@ -336,13 +336,14 @@ impl<const MAX_CONNECTIONS: usize, const MAX_CHANNELS: usize, const L2CAP_MTU: u
         let index = self.channel_index(cid.raw()).ok_or(Error::NotFound)?;
         let channel = self.channels[index].as_mut().ok_or(Error::NotFound)?;
 
+        // §6.1.5 Table 6.7: the outgoing SDU is completed before entering the
+        // reconfiguration; suspend new SDUs until the channel is open again.
+        let reconfiguring = channel.state == ChannelState::Config && channel.reconfiguring;
+        if reconfiguring || channel.pending_reconfig.is_some() {
+            return Err(Error::WouldBlock);
+        }
         if channel.state != ChannelState::Open {
             return Err(Error::UnexpectedEvent);
-        }
-        if channel.pending_reconfig.is_some() {
-            // §6.1.5 Table 6.7: the outgoing SDU is completed before entering
-            // the reconfiguration; suspend new SDUs until it finishes.
-            return Err(Error::WouldBlock);
         }
         if data.len() > L2CAP_MTU {
             return Err(Error::BufferTooSmall);

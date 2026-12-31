@@ -2279,6 +2279,163 @@ fn peer_initiated_reconfiguration_reopens_with_new_mtu() {
     assert_eq!(info.remote_mtu, Some(512));
 }
 
+/// An SDU handed over while the peer reconfigures the channel waits in the
+/// retry queue and goes out once the channel is open again.
+#[test]
+fn a_send_during_a_reconfiguration_goes_out_when_the_channel_reopens() {
+    let mut pair = open_pair(1024, true);
+    let cid_a = pair.cid_a;
+
+    let mut request = Vec::new();
+    request.extend_from_slice(&cid_a.raw().to_le_bytes());
+    request.extend_from_slice(&0u16.to_le_bytes());
+    inject_signaling(
+        &mut pair.a,
+        pair.now,
+        pair.handle,
+        &signal_command(0x04, 40, &request),
+    );
+    let mut pending = PendingActions::default();
+    L2capAction::Send {
+        cid: cid_a,
+        data: b"report",
+    }
+    .apply(&mut pair.a, pair.now, &mut pending)
+    .unwrap();
+
+    let response = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(response[4], 0x05, "expected a Configure Response");
+    let reverse = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(reverse[4], 0x04, "expected a Configure Request");
+    let mut acceptance = Vec::new();
+    acceptance.extend_from_slice(&cid_a.raw().to_le_bytes());
+    acceptance.extend_from_slice(&[0; 4]);
+    inject_signaling(
+        &mut pair.a,
+        pair.now,
+        pair.handle,
+        &signal_command(0x05, reverse[5], &acceptance),
+    );
+    let info = pair.a.l2cap_channel(cid_a).expect("channel is visible");
+    assert_eq!(info.state, ChannelState::Open);
+
+    pending.retry(&mut pair.a, pair.now).unwrap();
+    let sdu = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(&sdu[4..], b"report");
+}
+
+/// While one peer holds a channel in reconfiguration, `drive_for` leaves
+/// further sends inside that channel's facade, keeps other channels sending,
+/// and transmits the deferred SDU before newer ones when the channel reopens.
+#[test]
+fn a_reconfiguring_channel_does_not_block_another_or_reorder_its_own_sends() {
+    use std::collections::VecDeque;
+
+    struct Queue {
+        cid: ChannelId,
+        frames: VecDeque<&'static [u8]>,
+    }
+
+    impl bt_classic_core::ActionSource for Queue {
+        type Action<'a> = L2capAction<'a>;
+
+        fn poll_action(&mut self) -> Option<L2capAction<'_>> {
+            self.frames.pop_front().map(|data| L2capAction::Send {
+                cid: self.cid,
+                data,
+            })
+        }
+    }
+
+    let mut pair = open_pair(1024, true);
+    let cid_1 = pair.cid_a;
+    // Open a second channel on the same link.
+    let psm2 = bt_classic_core::Psm::new(0x1003).unwrap();
+    pair.a
+        .register_psm(psm2, PsmPolicy::accepting(672))
+        .unwrap();
+    pair.b
+        .register_psm(psm2, PsmPolicy::accepting(672))
+        .unwrap();
+    let cid_2 = pair.a.l2cap_connect(pair.now, pair.handle, psm2).unwrap();
+    pump(&mut pair.a, &pair.ca, &mut pair.b, &pair.cb, pair.now);
+    drain(&mut pair.a);
+    drain(&mut pair.b);
+
+    let owner_1 = OwnerId::new(1);
+    let owner_2 = OwnerId::new(2);
+    pair.a.l2cap_set_owner(cid_1, owner_1).unwrap();
+    pair.a.l2cap_set_owner(cid_2, owner_2).unwrap();
+
+    // Put `cid_1` into peer-initiated reconfiguration and stall its reply.
+    let mut request = Vec::new();
+    request.extend_from_slice(&cid_1.raw().to_le_bytes());
+    request.extend_from_slice(&0u16.to_le_bytes());
+    inject_signaling(
+        &mut pair.a,
+        pair.now,
+        pair.handle,
+        &signal_command(0x04, 42, &request),
+    );
+    let response = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(response[4], 0x05);
+    let reverse = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(reverse[4], 0x04);
+
+    let mut pending = PendingActions::default();
+    let mut q1 = Queue {
+        cid: cid_1,
+        frames: VecDeque::from([
+            b"first".as_slice(),
+            b"second".as_slice(),
+            b"third".as_slice(),
+        ]),
+    };
+    let mut q2 = Queue {
+        cid: cid_2,
+        frames: VecDeque::from([b"healthy-1".as_slice(), b"healthy-2".as_slice()]),
+    };
+
+    // Repeated service passes while `cid_1` is stalled neither overflow
+    // `pending` nor block `cid_2`.
+    for _ in 0..3 {
+        bt_classic_core::drive_for(&mut q1, owner_1, &mut pair.a, pair.now, &mut pending).unwrap();
+    }
+    assert_eq!(
+        q1.frames.len(),
+        2,
+        "only one SDU deferred for stalled owner"
+    );
+
+    bt_classic_core::drive_for(&mut q2, owner_2, &mut pair.a, pair.now, &mut pending).unwrap();
+    let healthy_1 = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(&healthy_1[4..], b"healthy-1");
+    bt_classic_core::drive_for(&mut q2, owner_2, &mut pair.a, pair.now, &mut pending).unwrap();
+    let healthy_2 = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+    assert_eq!(&healthy_2[4..], b"healthy-2");
+
+    // Now finish `cid_1`'s reconfiguration; its frames must leave in order.
+    let mut acceptance = Vec::new();
+    acceptance.extend_from_slice(&cid_1.raw().to_le_bytes());
+    acceptance.extend_from_slice(&[0; 4]);
+    inject_signaling(
+        &mut pair.a,
+        pair.now,
+        pair.handle,
+        &signal_command(0x05, reverse[5], &acceptance),
+    );
+    let mut sent = Vec::new();
+    for _ in 0..3 {
+        bt_classic_core::drive_for(&mut q1, owner_1, &mut pair.a, pair.now, &mut pending).unwrap();
+        let sdu = poll_pdu(&mut pair.a, &pair.ca, pair.now);
+        sent.push(sdu[4..].to_vec());
+    }
+    assert_eq!(
+        sent,
+        vec![b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
+    );
+}
+
 /// An unacceptable Configure Request on an OPEN channel is refused with a
 /// negative response and leaves the channel open with its previous parameters:
 /// no half-applied reconfiguration and no reverse request.

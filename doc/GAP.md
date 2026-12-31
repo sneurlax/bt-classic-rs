@@ -558,6 +558,10 @@ authentication/link key or after 5 minutes without another failure. The manager
 learns the peer address from `Event::Connected` (for a tracked handle),
 `Event::SecurityRequired`, and `AuthenticationComplete`/`LinkKeyNotification`,
 so forward those events to it for the backoff to apply across reconnections.
+It counts only the failures of the link that it follows. Replies to other peers
+do not wait. No event reports the end of a backoff: include
+`SecurityManager::next_deadline` in the deadline of the application so that
+`service` runs then.
 
 `SecurityManager::store_link_key(StoredLinkKey::new(addr, key))` seeds a key
 with an unknown type, so it only satisfies Level 0/1 (the levels that do not

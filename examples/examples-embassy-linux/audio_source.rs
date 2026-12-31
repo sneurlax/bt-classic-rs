@@ -1381,6 +1381,7 @@ impl Application for AudioSourceApp {
     fn next_deadline(&self) -> Option<Instant> {
         let deadline = self.stack.next_deadline();
         let deadline = earlier_deadline(deadline, self.reconnect_at);
+        let deadline = earlier_deadline(deadline, self.security.next_deadline());
         let deadline = earlier_deadline(deadline, self.call_at);
         let deadline = earlier_deadline(deadline, self.ring_at);
         let retry = self.audio_retry.map(|retry| retry.at);

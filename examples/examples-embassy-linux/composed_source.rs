@@ -290,7 +290,8 @@ impl Application for ComposedApp {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        earlier_deadline(self.stack.next_deadline(), self.reconnect_at)
+        let deadline = earlier_deadline(self.stack.next_deadline(), self.reconnect_at);
+        earlier_deadline(deadline, self.security.next_deadline())
     }
 
     fn finished(&self) -> bool {

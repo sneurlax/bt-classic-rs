@@ -323,8 +323,10 @@ pub enum SecurityNotice {
     /// The manager switched away from a tracked link.
     ///
     /// `SecurityRequired` for a different handle reset the per-link state
-    /// before adopting the new link, so any authentication, encryption, or
-    /// deferred prompt on `handle` was abandoned.
+    /// before adopting the new link, so any authentication or encryption
+    /// procedure on `handle` was abandoned. A deferred user prompt stays open
+    /// until its own peer's pairing or link ends, the prompt expires, or it is
+    /// answered or replaced.
     LinkAbandoned {
         /// Previously tracked connection handle.
         handle: ConnHandle,
@@ -593,6 +595,14 @@ enum PendingInteraction {
     Passkey { addr: BdAddr },
 }
 
+impl PendingInteraction {
+    const fn addr(self) -> BdAddr {
+        match self {
+            Self::Confirmation { addr } | Self::Passkey { addr } => addr,
+        }
+    }
+}
+
 /// Per-peer authentication-failure state for Repeat Attempts backoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -604,6 +614,8 @@ struct AuthFailure {
     retry_at: Option<Instant>,
     /// Instant the most recent failure was observed by `service`.
     last_failure: Option<Instant>,
+    /// Whether `retry_at` was still ahead when `service` last ran.
+    waiting: bool,
 }
 
 /// A bounded link-security state machine.
@@ -861,7 +873,7 @@ impl SecurityManager {
     /// so SDP-only traffic does not trigger pairing prompts (Vol 3 Part C
     /// §5.2.2.8).
     pub fn on_connected(&mut self, handle: ConnHandle) {
-        self.reset();
+        self.reset_link_state();
         self.handle = Some(handle);
         self.stage = if matches!(self.level, SecurityLevel::Level0)
             && !self.requirements.requires_authentication()
@@ -881,17 +893,17 @@ impl SecurityManager {
     /// authentication-failure backoff, and policy.
     pub fn reset(&mut self) {
         self.reset_link_state();
+        self.pending = None;
         self.actions.clear();
         self.notices.clear();
     }
 
-    /// Clears the fields describing the tracked link, keeping queued actions
-    /// and notices that may belong to a different peer.
+    /// Clears the fields describing the tracked link, keeping the deferred
+    /// prompt, queued actions, and notices that may belong to a different peer.
     fn reset_link_state(&mut self) {
         self.stage = SecurityStage::Idle;
         self.handle = None;
         self.addr = None;
-        self.pending = None;
         self.authentication_requested = false;
         self.encryption_requested = false;
         self.security = SecurityState::NONE;
@@ -912,12 +924,18 @@ impl SecurityManager {
     /// Only events for the tracked link are applied. An authentication or
     /// encryption completion carrying any other handle is ignored, and
     /// `Event::Disconnected` resets the per-link state without dropping the
-    /// stored bonds.
+    /// stored bonds. The end of any link or a failed connection setup drops
+    /// the actions queued for its peer.
     ///
-    /// A full action queue drops the new reply; the stack bounds the number of
-    /// outstanding security requests, so this only happens when the caller does
-    /// not service the manager. A full notice queue likewise drops the new
-    /// notice, so drain it on every service pass.
+    /// A new prompt or reply replaces any outdated reply still queued for that
+    /// prompt of the same peer, and a completed Simple Pairing phase,
+    /// controller `AuthenticationComplete`, expired prompt, or
+    /// [`Self::reject_pairing`] drops held replies that no longer apply, so
+    /// one peer cannot fill the action queue or answer a later prompt with an
+    /// older decision. A full queue drops the new reply. This happens only when
+    /// the caller does not service the manager, or when replies to many peers
+    /// in backoff wait. A full notice queue likewise drops the new notice, so
+    /// drain it on every service pass.
     pub fn handle_event(&mut self, event: &Event<'_>) {
         match event {
             Event::Connected { handle, addr, .. } if self.handle == Some(*handle) => {
@@ -1033,6 +1051,13 @@ impl SecurityManager {
                         });
                     }
                     UserConfirmationPolicy::Deferred => {
+                        // A held answer belongs to an earlier number. Keep any
+                        // explicit `Reject` queued before `handle_event` ran.
+                        self.drop_request_answer(
+                            *addr,
+                            SecurityRequestKind::UserConfirmation,
+                            false,
+                        );
                         self.pending = Some(PendingInteraction::Confirmation { addr: *addr });
                     }
                 }
@@ -1053,6 +1078,7 @@ impl SecurityManager {
                         reason: IoCapabilityNegativeReplyReason::PIN_OR_KEY_MISSING,
                     }),
                     PasskeyPolicy::Deferred => {
+                        self.drop_request_answer(*addr, SecurityRequestKind::UserPasskey, false);
                         self.pending = Some(PendingInteraction::Passkey { addr: *addr });
                     }
                 }
@@ -1077,28 +1103,48 @@ impl SecurityManager {
                 addr,
                 status,
                 security,
-            } if self.tracks_link(*handle) => {
-                self.notify(SecurityNotice::SimplePairingComplete {
-                    handle: *handle,
-                    addr: *addr,
-                    status: *status,
-                });
-                self.apply_authentication_result(*addr, *status, *security);
+            } => {
+                // `Host` always clears every pending security prompt for `addr`
+                // when Simple Pairing completes.
+                if self.tracks_link(*handle) || self.addr != Some(*addr) {
+                    self.close_deferred_prompt(*addr);
+                    self.drop_peer_replies(*addr);
+                }
+                if self.tracks_link(*handle) {
+                    self.notify(SecurityNotice::SimplePairingComplete {
+                        handle: *handle,
+                        addr: *addr,
+                        status: *status,
+                    });
+                    self.apply_authentication_result(*addr, *status, *security);
+                }
             }
             Event::AuthenticationComplete {
                 handle,
                 addr,
                 status,
                 security,
-            } if self.tracks_link(*handle) => {
-                // Queue the event notice before any derived notice so a
-                // caller draining the queue sees them in event order.
-                self.notify(SecurityNotice::AuthenticationComplete {
-                    handle: *handle,
-                    addr: *addr,
-                    status: *status,
-                });
-                self.apply_authentication_result(*addr, *status, *security);
+            } => {
+                // Controller `Authentication Complete` clears every pending
+                // prompt for `addr` in `Host`; host-internal statuses
+                // (`HOST_TIMEOUT`) only end a local `Authentication Requested`
+                // procedure while controller prompts stay open.
+                if !status.is_host_internal()
+                    && (self.tracks_link(*handle) || self.addr != Some(*addr))
+                {
+                    self.close_deferred_prompt(*addr);
+                    self.drop_peer_replies(*addr);
+                }
+                if self.tracks_link(*handle) {
+                    // Queue the event notice before any derived notice so a
+                    // caller draining the queue sees them in event order.
+                    self.notify(SecurityNotice::AuthenticationComplete {
+                        handle: *handle,
+                        addr: *addr,
+                        status: *status,
+                    });
+                    self.apply_authentication_result(*addr, *status, *security);
+                }
             }
             Event::EncryptionChanged {
                 handle,
@@ -1160,6 +1206,7 @@ impl SecurityManager {
                 prompt_available,
             } => {
                 if !prompt_available {
+                    self.drop_request_answer(*addr, *kind, true);
                     match (kind, self.pending) {
                         (
                             SecurityRequestKind::UserConfirmation,
@@ -1181,13 +1228,31 @@ impl SecurityManager {
                     prompt_available: *prompt_available,
                 });
             }
-            Event::Disconnected { handle, .. } => {
+            Event::ConnectionFailed { addr, status }
+                if *status != Status::CONNECTION_ALREADY_EXISTS
+                    && (self.handle.is_none() || self.addr != Some(*addr)) =>
+            {
+                // A prompt from a link setup that never completed will get no
+                // `Disconnected` event. Keep replies when an established link
+                // to this address is already tracked, or when our page crossed
+                // an inbound connection from the same peer.
+                self.close_deferred_prompt(*addr);
+                self.drop_peer_replies(*addr);
+            }
+            Event::Disconnected { handle, addr, .. } => {
                 // Losing the tracked link invalidates the procedure it was
                 // running. Bonds and policy outlive the connection, so they
                 // stay in the store.
                 if self.handle == Some(*handle) {
-                    self.reset();
+                    self.reset_link_state();
                 }
+                // The prompts of this peer ended with its link. Replies queued
+                // for other peers are still owed.
+                self.close_deferred_prompt(*addr);
+                self.actions.retain(|action| match action {
+                    SecurityAction::Disconnect { handle: queued, .. } => queued != handle,
+                    action => action_addr(action) != Some(*addr),
+                });
             }
             Event::SecurityRequired {
                 handle,
@@ -1260,6 +1325,7 @@ impl SecurityManager {
     /// answers controller prompts. This is the queued equivalent of
     /// [`crate::Host::accept_pairing`].
     pub fn accept_pairing(&mut self, addr: BdAddr) {
+        self.drop_peer_reject(addr);
         self.queue(SecurityAction::AcceptPairing { addr });
     }
 
@@ -1276,6 +1342,7 @@ impl SecurityManager {
             return Err(Error::NotFound);
         }
         self.pending = None;
+        self.drop_peer_reject(addr);
         self.queue(SecurityAction::ReplyUserConfirmation { addr, accept });
         Ok(())
     }
@@ -1290,6 +1357,7 @@ impl SecurityManager {
             return Err(Error::NotFound);
         }
         self.pending = None;
+        self.drop_peer_reject(addr);
         self.queue(SecurityAction::ReplyPasskey { addr, passkey });
         Ok(())
     }
@@ -1300,9 +1368,11 @@ impl SecurityManager {
     /// next [`Self::service`] pass. This is the queued equivalent of
     /// [`crate::Host::reject_pairing`]. It also declines a prompt left
     /// outstanding by [`UserConfirmationPolicy::Deferred`] or
-    /// [`PasskeyPolicy::Deferred`].
+    /// [`PasskeyPolicy::Deferred`] and drops any earlier replies held for
+    /// `addr`.
     pub fn reject_pairing(&mut self, addr: BdAddr, reason: IoCapabilityNegativeReplyReason) {
-        self.pending = None;
+        self.close_deferred_prompt(addr);
+        self.drop_peer_replies(addr);
         self.queue(SecurityAction::Reject { addr, reason });
     }
 
@@ -1323,7 +1393,8 @@ impl SecurityManager {
     ///
     /// Per-peer authentication-failure backoff is evaluated against `now`
     /// (Vol 2 Part H §5.1): replies and new authentication attempts for a peer
-    /// that recently failed are held until its waiting interval elapses.
+    /// that recently failed are held until its waiting interval elapses, and
+    /// [`Self::next_deadline`] reports when that is. Other peers do not wait.
     pub fn service<
         const MAX_CONNECTIONS: usize,
         const MAX_L2CAP_CHANNELS: usize,
@@ -1377,7 +1448,41 @@ impl SecurityManager {
         }
     }
 
+    /// Forgets the deferred prompt of `addr`. The question about another peer
+    /// stays open.
+    fn close_deferred_prompt(&mut self, addr: BdAddr) {
+        self.pending = self.pending.filter(|pending| pending.addr() != addr);
+    }
+
+    fn drop_peer_replies(&mut self, addr: BdAddr) {
+        self.actions
+            .retain(|action| action_addr(action) != Some(addr));
+    }
+
+    fn drop_request_answer(&mut self, addr: BdAddr, kind: SecurityRequestKind, drop_reject: bool) {
+        self.actions.retain(|queued| {
+            if action_addr(queued) != Some(addr) {
+                return true;
+            }
+            if drop_reject && matches!(queued, SecurityAction::Reject { .. }) {
+                return false;
+            }
+            !answers_request_kind(queued, kind)
+        });
+    }
+
+    fn drop_peer_reject(&mut self, addr: BdAddr) {
+        self.actions.retain(
+            |queued| !matches!(queued, SecurityAction::Reject { addr: old, .. } if *old == addr),
+        );
+    }
+
+    /// Queues an action. The host keeps one prompt of each kind for a peer, so an
+    /// older answer to the same prompt is out of date. A peer in backoff cannot
+    /// fill the queue by asking again.
     fn queue(&mut self, action: SecurityAction) {
+        self.actions
+            .retain(|queued| !answers_same_prompt(queued, &action));
         let _ = self.actions.push_back(action);
     }
 
@@ -1410,8 +1515,12 @@ impl SecurityManager {
         security: SecurityState,
     ) {
         self.addr = Some(addr);
-        // The pairing stage that produced any deferred prompt is over.
-        self.pending = None;
+        // A controller completion ends any pairing stage that produced a
+        // deferred prompt; a host-internal `HOST_TIMEOUT` only ends a local
+        // `Authentication Requested` procedure while controller prompts remain.
+        if !status.is_host_internal() {
+            self.close_deferred_prompt(addr);
+        }
         self.record_security(Some(addr), security);
         if status.is_success() {
             self.clear_authentication_failure(addr);
@@ -1503,6 +1612,7 @@ impl SecurityManager {
             record.failures = record.failures.saturating_add(1);
             record.retry_at = None;
             record.last_failure = None;
+            record.waiting = false;
             return;
         }
         if self.auth_failures.is_full() {
@@ -1513,6 +1623,7 @@ impl SecurityManager {
             failures: 1,
             retry_at: None,
             last_failure: None,
+            waiting: false,
         });
     }
 
@@ -1533,12 +1644,14 @@ impl SecurityManager {
         let mut index = 0;
         while index < self.auth_failures.len() {
             let record = &mut self.auth_failures[index];
-            if record.retry_at.is_none() {
+            let Some(retry_at) = record.retry_at else {
                 record.last_failure = Some(now);
                 record.retry_at = Some(now.wrapping_add(auth_failure_backoff(record.failures)));
+                record.waiting = true;
                 index += 1;
                 continue;
-            }
+            };
+            record.waiting = !Instant::reached(now, retry_at);
             let idle = record.last_failure.is_some_and(|last| {
                 Instant::reached(now, last.wrapping_add(AUTH_FAILURE_IDLE_RESET))
             });
@@ -1548,6 +1661,36 @@ impl SecurityManager {
                 index += 1;
             }
         }
+    }
+
+    /// Returns when [`Self::service`] has to run again even if no event
+    /// arrives.
+    ///
+    /// This is the end of the first authentication-failure backoff that holds
+    /// back a queued reply or a new authentication attempt. Combine it with the
+    /// deadline of the host before sleeping.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let retries = match self.stage {
+            SecurityStage::Failed => self.reinitiate_authentication,
+            SecurityStage::Authenticating => !self.authentication_requested,
+            _ => false,
+        };
+        let holds_back = |addr: BdAddr| {
+            (retries && self.addr == Some(addr))
+                || self
+                    .actions
+                    .iter()
+                    .any(|action| action_addr(action) == Some(addr))
+        };
+        bt_core::earliest(
+            self.auth_failures
+                .iter()
+                // A backoff that is over needs no wake-up. What still waits
+                // then waits for the host, which reports an event.
+                .filter(|record| record.waiting && holds_back(record.addr))
+                .map(|record| record.retry_at),
+        )
     }
 
     /// Returns whether a reply or new authentication for `addr` may proceed.
@@ -1687,12 +1830,18 @@ impl SecurityManager {
             MAX_DEVICES,
         >,
     ) {
-        while let Some(action) = self.actions.pop_front() {
-            if let Some(addr) = action_addr(&action)
-                && !self.auth_retry_allowed(now, addr)
-            {
-                let _ = self.actions.push_front(action);
+        // Every action that has to wait goes to the back. All of them pass by
+        // once, so they keep their order.
+        let mut busy = false;
+        for _ in 0..self.actions.len() {
+            let Some(action) = self.actions.pop_front() else {
                 break;
+            };
+            // Only the peer in backoff has to wait for it.
+            let held = action_addr(&action).is_some_and(|addr| !self.auth_retry_allowed(now, addr));
+            if busy || held {
+                let _ = self.actions.push_back(action);
+                continue;
             }
             let result = match action {
                 SecurityAction::ReplyIoCapability { addr } => {
@@ -1710,8 +1859,7 @@ impl SecurityManager {
                     key_type,
                 } => stack.reply_link_key(addr, &key, key_type),
                 SecurityAction::RejectLinkKey { addr, require_mitm } => {
-                    let result = stack
-                        .reject_pairing(addr, IoCapabilityNegativeReplyReason::PIN_OR_KEY_MISSING);
+                    let result = stack.reject_link_key(addr);
                     if result.is_ok() && require_mitm {
                         // §7.7.23: ask for MITM protection in the pairing that
                         // follows the negative link-key reply.
@@ -1730,8 +1878,8 @@ impl SecurityManager {
             match result {
                 Ok(()) => {}
                 Err(error) if retryable(error) => {
-                    let _ = self.actions.push_front(action);
-                    break;
+                    busy = true;
+                    let _ = self.actions.push_back(action);
                 }
                 Err(error) => {
                     // The action could not be applied (the prompt already
@@ -1864,6 +2012,44 @@ const fn auth_failure_backoff(failures: u8) -> Duration {
     } else {
         Duration::from_secs(seconds)
     }
+}
+
+/// Returns whether `action` answers a controller prompt of `kind`.
+const fn answers_request_kind(action: &SecurityAction, kind: SecurityRequestKind) -> bool {
+    matches!(
+        (action, kind),
+        (
+            SecurityAction::ReplyLinkKey { .. } | SecurityAction::RejectLinkKey { .. },
+            SecurityRequestKind::LinkKey,
+        ) | (
+            SecurityAction::ReplyIoCapability { .. },
+            SecurityRequestKind::IoCapability,
+        ) | (
+            SecurityAction::ReplyUserConfirmation { .. },
+            SecurityRequestKind::UserConfirmation,
+        ) | (
+            SecurityAction::ReplyPasskey { .. },
+            SecurityRequestKind::UserPasskey,
+        ) | (
+            SecurityAction::ReplyPin { .. },
+            SecurityRequestKind::PinCode,
+        )
+    )
+}
+
+/// Returns whether both actions answer the same kind of prompt of one peer.
+fn answers_same_prompt(first: &SecurityAction, second: &SecurityAction) -> bool {
+    let is_link_key = |action: &SecurityAction| {
+        matches!(
+            action,
+            SecurityAction::ReplyLinkKey { .. } | SecurityAction::RejectLinkKey { .. }
+        )
+    };
+    let same_kind = core::mem::discriminant(first) == core::mem::discriminant(second)
+        || (is_link_key(first) && is_link_key(second))
+        || (matches!(first, SecurityAction::ReplyPasskey { .. })
+            && matches!(second, SecurityAction::Reject { .. }));
+    same_kind && action_addr(first).is_some() && action_addr(first) == action_addr(second)
 }
 
 /// Returns the peer address a security reply applies to, if any.
@@ -2018,6 +2204,122 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_prompt_gets_one_answer() {
+        const OTHER: BdAddr = BdAddr::new([0x11; 6]);
+        let key_request = |addr| Event::LinkKeyRequest {
+            addr,
+            remote_supports_ssp: Some(true),
+        };
+        let mut security = manager();
+        for _ in 0..MAX_SECURITY_ACTIONS {
+            security.accept_pairing(PEER);
+            security.handle_event(&key_request(PEER));
+        }
+        security
+            .store_link_key(StoredLinkKey::with_type(
+                PEER,
+                LinkKey::new([0x71; 16]),
+                LinkKeyType::AuthenticatedCombination,
+            ))
+            .unwrap();
+        security.handle_event(&key_request(PEER));
+        security.handle_event(&key_request(OTHER));
+        let reason = DisconnectReason::REMOTE_USER_TERMINATED_CONNECTION;
+        security.disconnect(handle(), reason);
+        security.disconnect(ConnHandle::new(2).unwrap(), reason);
+
+        let queued: std::vec::Vec<_> = core::iter::from_fn(|| security.pop_action()).collect();
+        assert!(
+            matches!(
+                queued[..],
+                [
+                    SecurityAction::AcceptPairing { addr: PEER },
+                    SecurityAction::ReplyLinkKey { addr: PEER, .. },
+                    SecurityAction::RejectLinkKey { addr: OTHER, .. },
+                    SecurityAction::Disconnect { .. },
+                    SecurityAction::Disconnect { .. },
+                ]
+            ),
+            "{queued:?}"
+        );
+    }
+
+    #[test]
+    fn deferred_prompts_and_reject_drop_stale_answers() {
+        const OTHER: BdAddr = BdAddr::new([0x11; 6]);
+        let mut security = SecurityManager::with_policy(SecurityPolicy {
+            user_confirmation: UserConfirmationPolicy::Deferred,
+            passkey: PasskeyPolicy::Deferred,
+            ..SecurityPolicy::default()
+        });
+
+        // A new deferred confirmation drops a held answer for an earlier number.
+        security.handle_event(&Event::UserConfirmationRequest {
+            addr: PEER,
+            numeric_value: 111_111,
+        });
+        security.confirm_user_confirmation(PEER, true).unwrap();
+        security.handle_event(&Event::UserConfirmationRequest {
+            addr: PEER,
+            numeric_value: 222_222,
+        });
+        assert_eq!(security.pop_action(), None);
+
+        // A new deferred passkey drops a held passkey for an earlier prompt.
+        security.handle_event(&Event::UserPasskeyRequest { addr: PEER });
+        security
+            .enter_passkey(PEER, Passkey::new(123_456).unwrap())
+            .unwrap();
+        security.handle_event(&Event::UserPasskeyRequest { addr: PEER });
+        assert_eq!(security.pop_action(), None);
+
+        // Accepting PairingRequest before forwarding the event keeps the action.
+        security.accept_pairing(PEER);
+        security.handle_event(&Event::PairingRequest { addr: PEER });
+        assert_eq!(
+            security.pop_action(),
+            Some(SecurityAction::AcceptPairing { addr: PEER })
+        );
+
+        // reject_pairing drops held positive replies for the peer while keeping other peers.
+        security.handle_event(&Event::IoCapabilityRequest { addr: PEER });
+        security.handle_event(&Event::UserConfirmationRequest {
+            addr: PEER,
+            numeric_value: 333_333,
+        });
+        security.confirm_user_confirmation(PEER, true).unwrap();
+        security.handle_event(&Event::LinkKeyRequest {
+            addr: OTHER,
+            remote_supports_ssp: Some(true),
+        });
+        security.reject_pairing(PEER, IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
+        let queued: std::vec::Vec<_> = core::iter::from_fn(|| security.pop_action()).collect();
+        assert!(
+            matches!(
+                queued[..],
+                [
+                    SecurityAction::RejectLinkKey { addr: OTHER, .. },
+                    SecurityAction::Reject { addr: PEER, .. },
+                ]
+            ),
+            "{queued:?}"
+        );
+
+        // An expired prompt drops the held answer of that kind.
+        security.handle_event(&Event::LinkKeyRequest {
+            addr: PEER,
+            remote_supports_ssp: Some(true),
+        });
+        security.handle_event(&Event::SecurityReplyFailed {
+            addr: PEER,
+            kind: SecurityRequestKind::LinkKey,
+            status: Status::HOST_TIMEOUT,
+            prompt_available: false,
+        });
+        assert_eq!(security.pop_action(), None);
+    }
+
+    #[test]
     fn a_configured_passkey_is_used() {
         let mut security = manager();
         let mut policy = security.policy();
@@ -2066,6 +2368,113 @@ mod tests {
         // The prompt is answered once; a stale second answer is refused.
         assert_eq!(
             security.confirm_user_confirmation(PEER, false),
+            Err(Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn only_its_own_peer_ends_a_deferred_prompt() {
+        const OTHER: BdAddr = BdAddr::new([0x11; 6]);
+        let links = [1, 2].map(|raw| ConnHandle::new(raw).unwrap());
+        let ended = |handle, addr| Event::Disconnected {
+            handle,
+            addr,
+            reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+        };
+        let failed = |handle, addr| Event::AuthenticationComplete {
+            handle: Some(handle),
+            addr,
+            status: Status::AUTHENTICATION_FAILURE,
+            security: SecurityState::NONE,
+        };
+        let mut security = manager();
+        let mut policy = security.policy();
+        policy.user_confirmation = UserConfirmationPolicy::Deferred;
+        security.set_policy(policy);
+        let ask = |security: &mut SecurityManager| {
+            security.on_connected(links[0]);
+            security.handle_event(&Event::UserConfirmationRequest {
+                addr: PEER,
+                numeric_value: 123_456,
+            });
+        };
+
+        // Another device connects, fails to authenticate, and leaves.
+        ask(&mut security);
+        security.on_connected(links[1]);
+        security.handle_event(&failed(links[1], OTHER));
+        security.reject_pairing(OTHER, IoCapabilityNegativeReplyReason::PAIRING_NOT_ALLOWED);
+        security.handle_event(&ended(links[1], OTHER));
+        assert_eq!(security.confirm_user_confirmation(PEER, true), Ok(()));
+
+        // The same events of the device itself end the prompt.
+        for event in [failed(links[0], PEER), ended(links[0], PEER)] {
+            ask(&mut security);
+            security.handle_event(&event);
+            assert_eq!(
+                security.confirm_user_confirmation(PEER, true),
+                Err(Error::NotFound),
+                "{event:?}"
+            );
+        }
+
+        // A crossing outbound page or a local `HOST_TIMEOUT` leaves PEER's
+        // deferred prompt open.
+        for event in [
+            Event::ConnectionFailed {
+                addr: PEER,
+                status: Status::CONNECTION_ALREADY_EXISTS,
+            },
+            Event::AuthenticationComplete {
+                handle: Some(links[0]),
+                addr: PEER,
+                status: Status::HOST_TIMEOUT,
+                security: SecurityState::NONE,
+            },
+        ] {
+            ask(&mut security);
+            security.handle_event(&event);
+            assert_eq!(
+                security.confirm_user_confirmation(PEER, true),
+                Ok(()),
+                "kept open on {event:?}"
+            );
+        }
+
+        // Controller completion or non-crossing link-setup failure for PEER
+        // also closes its prompt while the manager follows another link.
+        let ssp_failed = Event::SimplePairingComplete {
+            handle: Some(links[0]),
+            addr: PEER,
+            status: Status::AUTHENTICATION_FAILURE,
+            security: SecurityState::NONE,
+        };
+        let setup_failed = Event::ConnectionFailed {
+            addr: PEER,
+            status: Status::AUTHENTICATION_FAILURE,
+        };
+        for event in [failed(links[0], PEER), ssp_failed, setup_failed] {
+            ask(&mut security);
+            security.on_connected(links[1]);
+            security.handle_event(&Event::Connected {
+                handle: links[1],
+                addr: OTHER,
+                role: bt_core::Role::Central,
+                encryption: EncryptionEnabled::Off,
+            });
+            security.handle_event(&event);
+            assert_eq!(
+                security.confirm_user_confirmation(PEER, true),
+                Err(Error::NotFound),
+                "untracked close {event:?}"
+            );
+        }
+
+        // So does a reset by the application.
+        ask(&mut security);
+        security.reset();
+        assert_eq!(
+            security.confirm_user_confirmation(PEER, true),
             Err(Error::NotFound)
         );
     }

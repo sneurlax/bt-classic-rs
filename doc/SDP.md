@@ -276,10 +276,22 @@ queue in `PendingSdp`, and deferred/retry ordering. `SdpProbe` implements
 `ActionSource`, so a standalone probe can be driven directly by `drive_for`.
 
 `abort` stops a discovery at any point, and `start` may follow at once. If the
-SDP channel is still opening, the probe closes it when it opens, so keep feeding
-events after an abort. A discovery that starts on the same link before then uses
-that channel. Call `reset` when the link goes down, as the profiles do; the next
-link may have the same handle.
+SDP channel is still opening (or still queued in `PendingSdp` behind another
+profile), the probe closes it when it opens, so keep feeding events after an
+abort. A discovery that starts on the same link before then uses that channel.
+Until the peer has answered, an opening channel occupies the one SDP client of
+the link, and a search of another profile waits. The L2CAP timers limit that:
+30 seconds for a peer that says nothing, 300 seconds after a `Pending` answer.
+One edge case remains when `PendingActions::retry` runs before facade actions
+(as in `ComposedStack::service`): if an application starts, stops, and restarts
+a search, the peer refuses the first request, and the application immediately
+starts a third search on that failure before the queued `SdpDisconnect` is
+applied, the third channel can open and hold the link's SDP client.
+
+Call `link_down` for every link that goes down, also for one that the probe does
+not search on. It forgets that link, because the next one may have the same
+handle, and leaves the work on other links alone. `reset` forgets all of it, so a
+channel that a stopped discovery left on another link would stay open.
 
 Role and feature validation stays in the profile decoder: returning
 `Ok(None)` or `DiscoveryError::NotFound` rejects a record (for example the

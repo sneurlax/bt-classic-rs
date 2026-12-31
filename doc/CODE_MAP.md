@@ -278,6 +278,8 @@ Where the implementation lives. Paths are relative to the repository root.
 - `testing/bt-classic-tests/tests/stack_spp.rs` — two-stack SPP SDP discovery,
   automatic and manual inbound acceptance, direct-channel setup, bidirectional
   data, write readiness, security gating, link loss, and record validation.
+- `testing/bt-classic-tests/tests/stack_sdp_links.rs` — service searches of every
+  profile that can turn to another link, while the link to a second device ends.
 - `testing/bt-classic-tests/tests/golden_rfcomm.rs` — RFCOMM frame and MCC golden
   vectors.
 - `testing/bt-classic-tests/tests/stack_sco.rs` — SCO/eSCO setup, incoming requests,

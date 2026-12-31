@@ -861,7 +861,7 @@ impl SecurityManager {
     /// so SDP-only traffic does not trigger pairing prompts (Vol 3 Part C
     /// §5.2.2.8).
     pub fn on_connected(&mut self, handle: ConnHandle) {
-        self.reset();
+        self.reset_link_state();
         self.handle = Some(handle);
         self.stage = if matches!(self.level, SecurityLevel::Level0)
             && !self.requirements.requires_authentication()
@@ -912,7 +912,8 @@ impl SecurityManager {
     /// Only events for the tracked link are applied. An authentication or
     /// encryption completion carrying any other handle is ignored, and
     /// `Event::Disconnected` resets the per-link state without dropping the
-    /// stored bonds.
+    /// stored bonds. The end of any link or a failed connection setup drops
+    /// the actions queued for its peer.
     ///
     /// A full action queue drops the new reply; the stack bounds the number of
     /// outstanding security requests, so this only happens when the caller does
@@ -1181,13 +1182,29 @@ impl SecurityManager {
                     prompt_available: *prompt_available,
                 });
             }
-            Event::Disconnected { handle, .. } => {
+            Event::ConnectionFailed { addr, status }
+                if *status != Status::CONNECTION_ALREADY_EXISTS
+                    && (self.handle.is_none() || self.addr != Some(*addr)) =>
+            {
+                // A prompt from a link setup that never completed will get no
+                // `Disconnected` event. Keep replies when an established link
+                // to this address is already tracked, or when our page crossed
+                // an inbound connection from the same peer.
+                self.drop_peer_replies(*addr);
+            }
+            Event::Disconnected { handle, addr, .. } => {
                 // Losing the tracked link invalidates the procedure it was
                 // running. Bonds and policy outlive the connection, so they
                 // stay in the store.
                 if self.handle == Some(*handle) {
-                    self.reset();
+                    self.reset_link_state();
                 }
+                // The prompts of this peer ended with its link. Replies queued
+                // for other peers are still owed.
+                self.actions.retain(|action| match action {
+                    SecurityAction::Disconnect { handle: queued, .. } => queued != handle,
+                    action => action_addr(action) != Some(*addr),
+                });
             }
             Event::SecurityRequired {
                 handle,
@@ -1323,7 +1340,8 @@ impl SecurityManager {
     ///
     /// Per-peer authentication-failure backoff is evaluated against `now`
     /// (Vol 2 Part H §5.1): replies and new authentication attempts for a peer
-    /// that recently failed are held until its waiting interval elapses.
+    /// that recently failed are held until its waiting interval elapses. Other
+    /// peers do not wait.
     pub fn service<
         const MAX_CONNECTIONS: usize,
         const MAX_L2CAP_CHANNELS: usize,
@@ -1375,6 +1393,11 @@ impl SecurityManager {
         } else {
             level
         }
+    }
+
+    fn drop_peer_replies(&mut self, addr: BdAddr) {
+        self.actions
+            .retain(|action| action_addr(action) != Some(addr));
     }
 
     fn queue(&mut self, action: SecurityAction) {
@@ -1687,12 +1710,18 @@ impl SecurityManager {
             MAX_DEVICES,
         >,
     ) {
-        while let Some(action) = self.actions.pop_front() {
-            if let Some(addr) = action_addr(&action)
-                && !self.auth_retry_allowed(now, addr)
-            {
-                let _ = self.actions.push_front(action);
+        // Every action that has to wait goes to the back. All of them pass by
+        // once, so they keep their order.
+        let mut busy = false;
+        for _ in 0..self.actions.len() {
+            let Some(action) = self.actions.pop_front() else {
                 break;
+            };
+            // Only the peer in backoff has to wait for it.
+            let held = action_addr(&action).is_some_and(|addr| !self.auth_retry_allowed(now, addr));
+            if busy || held {
+                let _ = self.actions.push_back(action);
+                continue;
             }
             let result = match action {
                 SecurityAction::ReplyIoCapability { addr } => {
@@ -1730,8 +1759,8 @@ impl SecurityManager {
             match result {
                 Ok(()) => {}
                 Err(error) if retryable(error) => {
-                    let _ = self.actions.push_front(action);
-                    break;
+                    busy = true;
+                    let _ = self.actions.push_back(action);
                 }
                 Err(error) => {
                     // The action could not be applied (the prompt already

@@ -69,6 +69,8 @@ Where the implementation lives. Paths are relative to the repository root.
   and drives authentication/encryption.
 - `bt-classic-core/src/action.rs` — `L2capAction`, the shared SDP/L2CAP action
   type and its `apply` helper, used by every profile facade.
+- `bt-classic-core/src/links.rs` — `Links`, the table of ACL links in which a
+  profile finds the device it was asked to connect to, or the security of a link.
 - `bt-classic-core/src/pending.rs` — `PendingActions` and its `PendingL2cap`,
   `PendingSco`, and `PendingSdp` queues: bounded retries for L2CAP
   connects/sends/disconnects, SCO sends, and SDP connects/disconnects.

@@ -2632,13 +2632,16 @@ fn security_manager_reinitiates_authentication_after_a_non_bonded_failure() {
     security.handle_event(&event);
     assert!(security.failed());
 
-    // Re-initiation is held by the authentication-failure backoff.
+    // Re-initiation is held by the authentication-failure backoff. No event
+    // reports the end of it, only the deadline does.
     security.service(now, &mut stack);
     assert_eq!(stack.poll_command(), None);
     let later = now.wrapping_add(Duration::from_millis(1_000));
+    assert_eq!(security.next_deadline(), Some(later));
     security.service(later, &mut stack);
     assert_eq!(poll_one(&mut stack).opcode(), op::AUTHENTICATION_REQUESTED);
     assert_eq!(security.stage(), SecurityStage::Authenticating);
+    assert_eq!(security.next_deadline(), None);
 }
 
 const POLL_BOUND: usize = 10_000;
@@ -2714,6 +2717,8 @@ fn security_manager_holds_back_only_the_failing_peer() {
     let now = Instant::from_micros(0);
     let controller = FakeController::default();
     let (mut stack, mut security, _) = failing_and_bonded_peer(&controller, now);
+    assert_eq!(security.next_deadline(), None, "nothing waits yet");
+
     controller.link_key_request(&mut stack, now, PEER);
     controller.link_key_request(&mut stack, now, PEER_TWO);
     forward_events(&mut stack, &mut security);
@@ -2723,10 +2728,12 @@ fn security_manager_holds_back_only_the_failing_peer() {
     );
 
     let end = now.wrapping_add(Duration::from_millis(1_000));
+    assert_eq!(security.next_deadline(), Some(end));
     assert_eq!(
         link_key_replies(&mut stack, &controller, &mut security, end),
         [(op::LINK_KEY_REQUEST_NEGATIVE_REPLY, PEER)]
     );
+    assert_eq!(security.next_deadline(), None);
 }
 
 #[test]
@@ -2755,6 +2762,7 @@ fn security_manager_drops_only_the_replies_of_the_lost_link() {
             "follows the lost link: {follows_lost_link}"
         );
         // Nothing is left for the peer that is gone.
+        assert_eq!(security.next_deadline(), None);
         assert_eq!(security.pop_action(), None);
     }
 }
@@ -2898,5 +2906,150 @@ fn security_manager_keeps_the_order_of_waiting_actions() {
             ]
         ),
         "{waiting:?}"
+    );
+}
+
+/// The link can still be busy when the backoff ends. The event loop must not
+/// spin on a deadline that has passed.
+#[test]
+fn security_manager_reports_no_deadline_that_has_passed() {
+    let now = Instant::from_micros(0);
+    let controller = FakeController::default();
+    let (mut stack, mut security, handles) = failing_and_bonded_peer(&controller, now);
+    security.retry_authentication().unwrap();
+    security.service(now, &mut stack);
+    let end = now.wrapping_add(Duration::from_millis(1_000));
+    assert_eq!(security.next_deadline(), Some(end));
+
+    stack.encrypt(end, handles[0], true).unwrap();
+    security.service(end, &mut stack);
+    assert_eq!(security.stage(), SecurityStage::Authenticating);
+    assert_eq!(security.next_deadline(), None);
+}
+
+/// Two backoffs across a clock wrap and a sleeping loop that wakes only on
+/// `next_deadline()` reach every retry without spinning.
+#[test]
+fn security_manager_deadline_handles_clock_wrap_and_sleeping_loop() {
+    let failed = |raw: u16, addr: BdAddr| Event::SimplePairingComplete {
+        handle: Some(ConnHandle::new(raw).unwrap()),
+        addr,
+        status: Status::AUTHENTICATION_FAILURE,
+        security: SecurityState::NONE,
+    };
+
+    for before_wrap in [0u64, 1, 500_000, 1_000_000, 1_500_000, 2_500_000] {
+        let controller = FakeController::default();
+        let now = Instant::from_micros(u64::MAX - before_wrap);
+        let mut stack = initialized_with(&controller, HostConfig::default(), now);
+        let mut security = SecurityManager::new(PinCode::new(b"1234").unwrap());
+        for (raw, addr, times) in [(1, PEER, 2), (2, PEER_TWO, 1)] {
+            security.on_connected(ConnHandle::new(raw).unwrap());
+            for _ in 0..times {
+                security.handle_event(&failed(raw, addr));
+                let _ = security.retry_authentication();
+            }
+        }
+        security.service(now, &mut stack);
+        security.handle_event(&Event::LinkKeyRequest {
+            addr: PEER,
+            remote_supports_ssp: None,
+        });
+        assert_eq!(
+            security.next_deadline(),
+            Some(now.wrapping_add(Duration::from_millis(1_000))),
+            "tracked retry of PEER_TWO comes first, {before_wrap}"
+        );
+        security.handle_event(&Event::Disconnected {
+            handle: ConnHandle::new(2).unwrap(),
+            addr: PEER_TWO,
+            reason: Status::SUCCESS,
+        });
+        assert_eq!(
+            security.next_deadline(),
+            Some(now.wrapping_add(Duration::from_millis(2_000)))
+        );
+        security.service(
+            now.wrapping_add(Duration::from_micros(1_999_999)),
+            &mut stack,
+        );
+        assert!(security.next_deadline().is_some());
+        security.service(now.wrapping_add(Duration::from_millis(2_000)), &mut stack);
+        assert_eq!(security.next_deadline(), None);
+    }
+
+    let controller = FakeController::default();
+    let mut now = Instant::from_micros(7);
+    let mut stack = initialized_with(&controller, HostConfig::default(), now);
+    let mut security = SecurityManager::with_policy(SecurityPolicy {
+        authentication_failure: AuthenticationFailurePolicy::Reinitiate,
+        ..SecurityPolicy::default()
+    });
+    let handle = ConnHandle::new(1).unwrap();
+    establish_link(&mut stack, &controller, now, handle, PEER);
+    security.on_connected(handle);
+    security.handle_event(&Event::Connected {
+        handle,
+        addr: PEER,
+        role: bt_core::Role::Central,
+        encryption: EncryptionEnabled::Off,
+    });
+    let mut log = Vec::new();
+    let mut asleep = false;
+    for _ in 0..200 {
+        forward_events(&mut stack, &mut security);
+        security.service(now, &mut stack);
+        let mut commands = Vec::new();
+        for count in 0.. {
+            assert!(count < POLL_BOUND, "command queue did not drain");
+            let Some(command) = stack.poll_command() else {
+                break;
+            };
+            commands.push(command.opcode());
+        }
+        if !commands.is_empty() {
+            for opcode in commands {
+                log.push((now.as_micros(), opcode));
+                controller.command_status(&mut stack, now, opcode, Status::SUCCESS);
+                if opcode == op::AUTHENTICATION_REQUESTED {
+                    controller.authentication_complete(
+                        &mut stack,
+                        now,
+                        Status::AUTHENTICATION_FAILURE,
+                        handle,
+                    );
+                }
+                if opcode == op::DISCONNECT {
+                    controller.disconnection_complete(
+                        &mut stack,
+                        now,
+                        Status::SUCCESS,
+                        handle,
+                        Status::CONNECTION_TERMINATED_BY_LOCAL_HOST,
+                    );
+                }
+            }
+            continue;
+        }
+        match security.next_deadline() {
+            Some(deadline) => {
+                assert!(!Instant::reached(now, deadline), "deadline spun at {now:?}");
+                now = deadline;
+            }
+            None => {
+                asleep = true;
+                break;
+            }
+        }
+    }
+    assert!(asleep, "loop never went idle: {log:?}");
+    assert_eq!(
+        log,
+        [
+            (7, op::AUTHENTICATION_REQUESTED),
+            (1_000_007, op::AUTHENTICATION_REQUESTED),
+            (3_000_007, op::AUTHENTICATION_REQUESTED),
+            (3_000_007, op::DISCONNECT),
+        ]
     );
 }

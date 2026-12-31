@@ -604,6 +604,8 @@ struct AuthFailure {
     retry_at: Option<Instant>,
     /// Instant the most recent failure was observed by `service`.
     last_failure: Option<Instant>,
+    /// Whether `retry_at` was still ahead when `service` last ran.
+    waiting: bool,
 }
 
 /// A bounded link-security state machine.
@@ -1340,8 +1342,8 @@ impl SecurityManager {
     ///
     /// Per-peer authentication-failure backoff is evaluated against `now`
     /// (Vol 2 Part H §5.1): replies and new authentication attempts for a peer
-    /// that recently failed are held until its waiting interval elapses. Other
-    /// peers do not wait.
+    /// that recently failed are held until its waiting interval elapses, and
+    /// [`Self::next_deadline`] reports when that is. Other peers do not wait.
     pub fn service<
         const MAX_CONNECTIONS: usize,
         const MAX_L2CAP_CHANNELS: usize,
@@ -1526,6 +1528,7 @@ impl SecurityManager {
             record.failures = record.failures.saturating_add(1);
             record.retry_at = None;
             record.last_failure = None;
+            record.waiting = false;
             return;
         }
         if self.auth_failures.is_full() {
@@ -1536,6 +1539,7 @@ impl SecurityManager {
             failures: 1,
             retry_at: None,
             last_failure: None,
+            waiting: false,
         });
     }
 
@@ -1556,12 +1560,14 @@ impl SecurityManager {
         let mut index = 0;
         while index < self.auth_failures.len() {
             let record = &mut self.auth_failures[index];
-            if record.retry_at.is_none() {
+            let Some(retry_at) = record.retry_at else {
                 record.last_failure = Some(now);
                 record.retry_at = Some(now.wrapping_add(auth_failure_backoff(record.failures)));
+                record.waiting = true;
                 index += 1;
                 continue;
-            }
+            };
+            record.waiting = !Instant::reached(now, retry_at);
             let idle = record.last_failure.is_some_and(|last| {
                 Instant::reached(now, last.wrapping_add(AUTH_FAILURE_IDLE_RESET))
             });
@@ -1571,6 +1577,36 @@ impl SecurityManager {
                 index += 1;
             }
         }
+    }
+
+    /// Returns when [`Self::service`] has to run again even if no event
+    /// arrives.
+    ///
+    /// This is the end of the first authentication-failure backoff that holds
+    /// back a queued reply or a new authentication attempt. Combine it with the
+    /// deadline of the host before sleeping.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let retries = match self.stage {
+            SecurityStage::Failed => self.reinitiate_authentication,
+            SecurityStage::Authenticating => !self.authentication_requested,
+            _ => false,
+        };
+        let holds_back = |addr: BdAddr| {
+            (retries && self.addr == Some(addr))
+                || self
+                    .actions
+                    .iter()
+                    .any(|action| action_addr(action) == Some(addr))
+        };
+        bt_core::earliest(
+            self.auth_failures
+                .iter()
+                // A backoff that is over needs no wake-up. What still waits
+                // then waits for the host, which reports an event.
+                .filter(|record| record.waiting && holds_back(record.addr))
+                .map(|record| record.retry_at),
+        )
     }
 
     /// Returns whether a reply or new authentication for `addr` may proceed.

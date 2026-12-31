@@ -900,6 +900,7 @@ impl Application for App {
             };
         bt_core::earliest([
             link,
+            self.security.next_deadline(),
             self.stream.next_deadline(),
             self.avrcp.next_deadline(),
         ])

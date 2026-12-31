@@ -726,6 +726,34 @@ fn a_busy_channel_loses_no_rfcomm_frame() {
 }
 
 #[test]
+fn a_profile_connects_on_the_multiplexer_that_the_peer_started() {
+    const PEER_CHANNEL: u8 = 9;
+    let mut fixture = fixture();
+    let now = bt_core::Instant::ZERO;
+    fixture
+        .stack
+        .handle_event(now, RoutedEvent::new(connected_event(), None))
+        .unwrap();
+    open_inbound_mux(&mut fixture);
+    open_dlc(&mut fixture, HFP_CHANNEL << 1);
+    fixture.fake.sent.clear();
+
+    fixture
+        .stack
+        .spp()
+        .unwrap()
+        .connect_channel(now, bt_core::BdAddr::NULL, channel(PEER_CHANNEL))
+        .unwrap();
+    fixture.stack.service(now, &mut fixture.fake).unwrap();
+
+    let (frame, _) = frame::parse(&fixture.fake.sent[0]).unwrap();
+    let command = mcc::Mcc::parse(frame.info).unwrap();
+    let pn = Pn::parse(command.value).unwrap();
+    // Direction bit 1: the multiplexer responder opens this channel.
+    assert_eq!(pn.dlci, (PEER_CHANNEL << 1) | 1);
+}
+
+#[test]
 fn hfp_and_hsp_share_one_rfcomm_session() {
     let mut fixture = fixture();
     let now = bt_core::Instant::ZERO;

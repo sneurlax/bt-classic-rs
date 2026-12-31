@@ -77,7 +77,7 @@ impl<
         if !frame::is_server_channel(server_channel) {
             return Err(Error::InvalidParameter);
         }
-        let dlci = frame::dlci_for(server_channel, true);
+        let dlci = frame::dlci_for(server_channel, self.command_bit());
         if self.dlc_index(dlci).is_some() {
             return Err(Error::UnexpectedState);
         }
@@ -234,6 +234,7 @@ impl<
 
     pub(super) fn open_dlc(&mut self, index: usize) -> Result<(), Error> {
         self.dlcs[index].state = DlcState::Open;
+        self.channel_opened = true;
         self.dlcs[index].deadline = None;
         self.dlcs[index].retries = 0;
         let dlci = self.dlcs[index].dlci;

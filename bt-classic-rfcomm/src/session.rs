@@ -431,6 +431,8 @@ pub struct RfcommSession<
     local_frame_size: u16,
     server_channels: u32,
     flow_off: bool,
+    /// Whether any channel has been open on this multiplexer.
+    channel_opened: bool,
     dlcs: Vec<Dlc<TX_CAPACITY>, MAX_DLCS>,
     pending_outbound: Vec<u8, MAX_DLCS>,
     tx_cursor: usize,
@@ -1816,5 +1818,40 @@ mod tests {
 
         let held = credits_after(3, &send_all(&mut b), 6);
         assert_eq!(held, b.dlcs[0].rx_credits);
+    }
+
+    #[test]
+    fn the_responder_opens_channels_once_the_peer_has_one() {
+        let (mut a, mut b) = sessions(config());
+        b.listen(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.connect(Instant::ZERO, handle(1), server(3)).unwrap();
+        a.listen(Instant::ZERO, handle(1), server(5)).unwrap();
+        open_l2cap(&mut a, &mut b);
+        assert_eq!(
+            b.connect(Instant::ZERO, handle(1), server(5)),
+            Err(Error::UnexpectedState)
+        );
+        assert_eq!(settle(&mut a, &mut b).0, [6]);
+
+        b.connect(Instant::ZERO, handle(1), server(5)).unwrap();
+        // Direction bit 1: the responder reaches a server of the initiator.
+        assert_eq!(settle(&mut b, &mut a).0, [11]);
+
+        b.send(11, b"hello").unwrap();
+        assert_eq!(settle(&mut b, &mut a).1, 5);
+
+        // That also holds after the first channel has closed.
+        b.close(11).unwrap();
+        a.close(6).unwrap();
+        settle(&mut a, &mut b);
+        b.connect(Instant::ZERO, handle(1), server(5)).unwrap();
+        assert_eq!(settle(&mut b, &mut a).0, [11]);
+
+        // Cancelling a waiting connect of the responder uses its direction bit.
+        crowd(&mut b);
+        b.connect(Instant::ZERO, handle(1), server(6)).unwrap();
+        b.close(13).unwrap();
+        assert_eq!(closed(&mut b), [13]);
+        assert_eq!(b.close(13), Err(Error::NotFound));
     }
 }

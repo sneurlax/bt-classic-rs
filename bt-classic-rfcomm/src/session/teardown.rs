@@ -100,6 +100,7 @@ impl<
         self.peer_l2cap_mtu = self.config.l2cap_params.mtu;
         self.local_frame_size = self.config.max_frame_size;
         self.flow_off = false;
+        self.channel_opened = false;
         self.role = None;
         self.dlcs.clear();
         self.pending_outbound.clear();

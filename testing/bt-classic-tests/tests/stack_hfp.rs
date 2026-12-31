@@ -1265,6 +1265,29 @@ fn hands_free_controls_an_active_and_a_held_call() {
 }
 
 #[test]
+fn ringback_audio_stays_open_until_the_call_ends() {
+    let mut harness = Harness::new();
+    harness.wait_for_slc();
+    let now = harness.pair.now;
+    harness
+        .agent
+        .set_call_state(now, CallState::Dialing)
+        .unwrap();
+    harness.agent.start_audio(now).unwrap();
+    harness.wait_for_audio();
+
+    // Dialing after Active is the next call.
+    for state in [CallState::Alerting, CallState::Active, CallState::Dialing] {
+        harness.agent.set_call_state(now, state).unwrap();
+        harness.drive();
+        assert!(harness.agent.is_audio_active(), "{state:?}");
+    }
+    harness.agent.hang_up(now).unwrap();
+    harness.drive();
+    assert!(!harness.agent.is_audio_active());
+}
+
+#[test]
 fn security_is_required_before_discovery() {
     let mut config = HfpConfig::hands_free();
     config.security = Some(SecurityRequirements::encrypted());

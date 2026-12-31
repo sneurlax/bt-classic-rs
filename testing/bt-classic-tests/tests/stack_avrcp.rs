@@ -1035,6 +1035,53 @@ fn a_controller_reports_a_peer_that_refuses_its_channels() {
     assert_eq!(controller.state(), AvrcpState::Idle);
 }
 
+/// The application ends two attempts at any point and connects again at once.
+fn connects_again(connect: fn(&mut Harness)) {
+    let params = L2capChannelParams::basic(DEFAULT_MTU);
+    // The setup takes 13 passes.
+    for (first, second) in (0..196).map(|index| (index % 14, index / 14)) {
+        let mut harness = Harness::connecting(true, params, params);
+        harness.drive(first);
+        harness.controller.disconnect(harness.pair.now).unwrap();
+        connect(&mut harness);
+        harness.drive(second);
+        harness.controller.disconnect(harness.pair.now).unwrap();
+        harness.collect_events();
+        harness.controller_seen.clear();
+
+        connect(&mut harness);
+        harness.drive(64);
+        assert!(
+            matches!(
+                harness.controller_seen[..],
+                [Seen::Connected, Seen::BrowsingConnected]
+            ),
+            "{first}, {second}: {:?}",
+            harness.controller_seen
+        );
+        for stack in [&harness.pair.a, &harness.pair.b] {
+            let channels = stack.l2cap_channels();
+            assert_eq!(channels.filter(|channel| channel.psm != SDP_PSM).count(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_search_follows_a_disconnect_at_any_point() {
+    connects_again(|harness| {
+        let now = harness.pair.now;
+        harness.controller.connect(now, PEER_B).unwrap();
+    });
+}
+
+#[test]
+fn a_direct_connection_follows_a_disconnect_at_any_point() {
+    connects_again(|harness| {
+        let (now, handle) = (harness.pair.now, harness.pair.handle);
+        harness.controller.connect_direct(now, handle).unwrap();
+    });
+}
+
 /// The application disconnects and connects again while the first control channel
 /// is opening. The peer counts that channel and refuses the second one, as Zephyr
 /// does.
@@ -1156,6 +1203,31 @@ fn a_late_search_does_not_end_the_session() {
     );
     assert_eq!(harness.controller.state(), AvrcpState::Browsing);
     assert_eq!(direct, Err(Error::UnexpectedState));
+}
+
+#[test]
+fn disconnect_ends_the_setup_at_any_point() {
+    let params = L2capChannelParams::basic(DEFAULT_MTU);
+    for passes in 0.. {
+        let mut harness = Harness::connecting(true, params, params);
+        harness.drive(passes);
+        let complete = harness.controller.state() == AvrcpState::Browsing;
+
+        harness.controller.disconnect(harness.pair.now).unwrap();
+        harness.drive(64);
+        assert_eq!(
+            harness.controller.state(),
+            AvrcpState::Idle,
+            "disconnected after {passes} passes"
+        );
+        for stack in [&harness.pair.a, &harness.pair.b] {
+            assert_eq!(stack.l2cap_channels().count(), 0, "after {passes} passes");
+        }
+        if complete {
+            break;
+        }
+        assert!(passes < 64, "the setup did not complete");
+    }
 }
 
 #[test]

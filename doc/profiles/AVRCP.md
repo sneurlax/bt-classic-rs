@@ -65,6 +65,10 @@ return the one-element array form. Each record builder accepts an optional
   browsing channel is refused, it reports `BrowsingDisconnected` and stays
   connected. An attempt asks for one channel of each kind, so `connect` and
   `connect_direct` return `UnexpectedState` while it is running.
+- `disconnect` also ends an attempt to connect. The controller forgets a connect
+  that waits for the link or for security, and closes a channel that opens
+  afterwards. If the application connects again before that, the first control
+  channel that opens is used and a second one is closed.
 - An application can call `disconnect` and connect again while the control channel
   is still opening. The device then gets a second request. Zephyr refuses it and
   keeps the first channel, which the controller uses. BlueZ closes both, so the

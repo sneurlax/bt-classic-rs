@@ -99,17 +99,18 @@ impl<
         let Some(cid) = self.browsing.cid else {
             return Err(Error::NotFound);
         };
+        let Some(handle) = self.handle else {
+            return Err(Error::UnexpectedState);
+        };
         info!(
             "avrcp",
             "browsing channel down",
             u16("cid", cid.raw()),
             text("requested locally")
         );
+        self.push_action(ControlAction::Disconnect { handle, cid })?;
         self.browsing.release();
-        self.push_action(ControlAction::Disconnect { cid })?;
-        if let Some(handle) = self.handle {
-            self.emit(QueuedEvent::BrowsingDisconnected { handle });
-        }
+        self.emit(QueuedEvent::BrowsingDisconnected { handle });
         if self.state == AvrcpState::Browsing {
             self.state = AvrcpState::Connected;
         }
@@ -118,14 +119,21 @@ impl<
 
     pub(crate) fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.now = now;
+        self.connect_requested = false;
+        self.awaiting_security = false;
+        self.pending_browsing_psm = None;
+        self.end_session();
         if let Some(handle) = self.handle {
             self.discovery.abort(handle);
-        }
-        if let Some(cid) = self.browsing.release() {
-            let _ = self.push_action(ControlAction::Disconnect { cid });
-        }
-        if let Some(cid) = self.control.release() {
-            let _ = self.push_action(ControlAction::Disconnect { cid });
+            if let Some(cid) = self.browsing.release() {
+                let _ = self.push_action(ControlAction::Disconnect { handle, cid });
+            }
+            if let Some(cid) = self.control.release() {
+                let _ = self.push_action(ControlAction::Disconnect { handle, cid });
+            }
+        } else {
+            self.browsing.release();
+            self.control.release();
         }
         self.clear_transactions();
         if self.session_active {

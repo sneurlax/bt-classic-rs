@@ -29,6 +29,7 @@ impl<
             params: self.config.control_params,
         })?;
         self.state = AvrcpState::Connecting;
+        self.ended = false;
         if let Some(browsing_psm) = browsing_psm {
             self.pending_browsing_psm = Some(browsing_psm);
         }
@@ -51,6 +52,23 @@ impl<
         })?;
         self.state = AvrcpState::BrowsingConnecting;
         Ok(())
+    }
+
+    /// Ends the session and takes back the channel requests that have not left
+    /// yet. A channel that still opens after this is closed.
+    pub(super) fn end_session(&mut self) {
+        self.ended = true;
+        for _ in 0..self.actions.len() {
+            match self.actions.pop_front() {
+                Some(ControlAction::Connect { handle, psm, .. }) => {
+                    self.take_request(handle, psm);
+                }
+                Some(action) => {
+                    let _ = self.actions.push_back(action);
+                }
+                None => {}
+            }
+        }
     }
 
     pub(super) fn require_controller_connected(&self) -> Result<(), Error> {
@@ -89,6 +107,9 @@ impl<
         self.security = SecurityState::NONE;
         self.awaiting_security = false;
         self.connect_requested = false;
+        self.ended = true;
+        self.control.accepted = None;
+        self.browsing.accepted = None;
         self.session_active = false;
         self.peer_features = 0;
         self.peer_version = 0;
@@ -113,8 +134,20 @@ impl<
         self.actions
             .push_back(action)
             .map_err(|_| Error::NoResources)?;
-        if let ControlAction::Connect { handle, psm, .. } = action {
-            let _ = self.requests.push((handle, psm));
+        match action {
+            ControlAction::Connect { handle, psm, .. } => {
+                let _ = self.requests.push((handle, psm));
+            }
+            ControlAction::Disconnect { handle, cid } => {
+                let entry = (handle, cid);
+                if !self.closing.contains(&entry) {
+                    if self.closing.is_full() {
+                        let _ = self.closing.remove(0);
+                    }
+                    let _ = self.closing.push(entry);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

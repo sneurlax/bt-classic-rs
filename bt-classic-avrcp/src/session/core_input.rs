@@ -66,6 +66,9 @@ impl<
         }
         match self.discovery.handle_event(event) {
             Ok(SdpProbeOutcome::Complete { info, .. }) => {
+                if self.state != AvrcpState::Discovering || self.control.is_open() {
+                    return Ok(());
+                }
                 self.peer_features = info.features;
                 self.peer_version = info.profile_version;
                 let Some(handle) = self.handle else {
@@ -171,7 +174,7 @@ impl<
                 },
                 ControlAction::Accept { cid, params } => L2capAction::Accept { cid, params },
                 ControlAction::Reject { cid, result } => L2capAction::Reject { cid, result },
-                ControlAction::Disconnect { cid } => L2capAction::Disconnect { cid },
+                ControlAction::Disconnect { cid, .. } => L2capAction::Disconnect { cid },
             });
         }
 

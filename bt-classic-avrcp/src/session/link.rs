@@ -32,6 +32,7 @@ impl<
     ) -> Result<(), Error> {
         self.discovery.link_down(handle);
         self.requests.retain(|(link, _)| *link != handle);
+        self.closing.retain(|(link, _)| *link != handle);
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
@@ -110,7 +111,6 @@ impl<
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
-        self.handle = Some(handle);
 
         if self.role != AvrcpRole::Target || !self.listening {
             warn!(
@@ -136,10 +136,22 @@ impl<
                 result: ConnectionResult::PsmNotSupported,
             });
         }
+        if psm == BROWSING_PSM && !self.control.is_open() {
+            warn!(
+                "avrcp",
+                "channel rejected",
+                u16("psm", psm),
+                text("control channel not open")
+            );
+            return self.push_action(ControlAction::Reject {
+                cid,
+                result: ConnectionResult::NoResourcesAvailable,
+            });
+        }
         let duplicate = if psm == CONTROL_PSM {
-            self.control.is_open()
+            self.control.is_open() || self.control.accepted.is_some()
         } else {
-            self.browsing.is_open()
+            self.browsing.is_open() || self.browsing.accepted.is_some()
         };
         if duplicate {
             warn!(
@@ -162,13 +174,22 @@ impl<
                 "control"
             });
         });
-        self.state = AvrcpState::Connecting;
         let params = if psm == BROWSING_PSM {
             self.config.browsing_params
         } else {
             self.config.control_params
         };
-        self.push_action(ControlAction::Accept { cid, params })
+        self.push_action(ControlAction::Accept { cid, params })?;
+        self.handle = Some(handle);
+        if psm == BROWSING_PSM {
+            self.state = AvrcpState::BrowsingConnecting;
+            self.browsing.accepted = Some(cid);
+        } else {
+            self.state = AvrcpState::Connecting;
+            self.ended = false;
+            self.control.accepted = Some(cid);
+        }
+        Ok(())
     }
 
     pub(super) fn on_channel_opened(
@@ -194,13 +215,62 @@ impl<
             return Ok(());
         }
 
-        if direction == ChannelDirection::Outbound {
-            self.take_request(handle, psm);
+        let outbound = direction == ChannelDirection::Outbound;
+        if outbound {
+            let requested = self.take_request(handle, psm);
+            if self.handle != Some(handle) {
+                return Ok(());
+            }
+            let wanted = self.role == AvrcpRole::Controller
+                && !self.ended
+                && if psm == CONTROL_PSM {
+                    self.state == AvrcpState::Connecting && !self.control.is_open()
+                } else {
+                    self.state == AvrcpState::BrowsingConnecting
+                        && self.control.is_open()
+                        && !self.browsing.is_open()
+                };
+            if !wanted {
+                if requested || self.ended {
+                    debug!(
+                        "avrcp",
+                        "channel closed",
+                        u16("psm", psm),
+                        text("no longer wanted")
+                    );
+                    return self.push_action(ControlAction::Disconnect { handle, cid });
+                }
+                return Ok(());
+            }
+        } else {
+            if (self.handle.is_some() && self.handle != Some(handle))
+                || self.role != AvrcpRole::Target
+            {
+                return Ok(());
+            }
+            let (accepted, duplicate) = if psm == CONTROL_PSM {
+                let accepted = self.control.accepted.take_if(|accepted| *accepted == cid);
+                (accepted, self.control.is_open())
+            } else {
+                let accepted = self.browsing.accepted.take_if(|accepted| *accepted == cid);
+                (accepted, self.browsing.is_open())
+            };
+            let unwanted =
+                self.ended || duplicate || (psm == BROWSING_PSM && !self.control.is_open());
+            if unwanted {
+                if accepted.is_some() {
+                    debug!(
+                        "avrcp",
+                        "channel closed",
+                        u16("psm", psm),
+                        text("no longer wanted")
+                    );
+                    return self.push_action(ControlAction::Disconnect { handle, cid });
+                }
+                return Ok(());
+            }
+            self.handle = Some(handle);
         }
-        if self.handle.is_some() && self.handle != Some(handle) {
-            return Ok(());
-        }
-        self.handle = Some(handle);
 
         if psm == CONTROL_PSM {
             self.control.open(cid, mtu);
@@ -218,7 +288,6 @@ impl<
                 role: self.role,
             });
             if self.role == AvrcpRole::Controller && self.config.browsing {
-                self.state = AvrcpState::BrowsingConnecting;
                 let Some(handle) = self.handle else {
                     return Err(Error::UnexpectedState);
                 };
@@ -309,11 +378,15 @@ impl<
     ) -> Result<(), Error> {
         if self.control.cid == Some(cid) {
             info!("avrcp", "control channel down", u16("cid", cid.raw()));
+            self.end_session();
             self.control.close();
             self.clear_transactions();
             self.reset_registrations();
             if let Some(browsing) = self.browsing.release() {
-                let _ = self.push_action(ControlAction::Disconnect { cid: browsing });
+                let _ = self.push_action(ControlAction::Disconnect {
+                    handle,
+                    cid: browsing,
+                });
                 self.emit(QueuedEvent::BrowsingDisconnected { handle });
             }
             if self.session_active {
@@ -328,10 +401,40 @@ impl<
             if self.state == AvrcpState::Browsing {
                 self.state = AvrcpState::Connected;
             }
-        } else if self.control.closing == Some(cid) {
-            self.control.closing = None;
-        } else if self.browsing.closing == Some(cid) {
-            self.browsing.closing = None;
+        } else if self
+            .control
+            .accepted
+            .take_if(|accepted| *accepted == cid)
+            .is_some()
+        {
+            if !self.control.is_open() && self.state == AvrcpState::Connecting {
+                self.state = if self.listening {
+                    AvrcpState::Listening
+                } else {
+                    AvrcpState::Idle
+                };
+            }
+        } else if self
+            .browsing
+            .accepted
+            .take_if(|accepted| *accepted == cid)
+            .is_some()
+        {
+            if !self.browsing.is_open() && self.state == AvrcpState::BrowsingConnecting {
+                self.state = if self.control.is_open() {
+                    AvrcpState::Connected
+                } else if self.listening {
+                    AvrcpState::Listening
+                } else {
+                    AvrcpState::Idle
+                };
+            }
+        } else if let Some(index) = self
+            .closing
+            .iter()
+            .position(|closing| *closing == (handle, cid))
+        {
+            let _ = self.closing.remove(index);
         } else if self.role == AvrcpRole::Controller {
             // The SDP probe owns its own channel.
             if let Err(error) = self
@@ -356,6 +459,7 @@ impl<
     fn on_channel_refused(&mut self, handle: ConnHandle, psm: u16, reason: Status) {
         match (psm, self.state) {
             (CONTROL_PSM, AvrcpState::Connecting) => {
+                self.end_session();
                 self.pending_browsing_psm = None;
                 self.state = AvrcpState::Idle;
                 self.emit(QueuedEvent::Disconnected { handle, reason });

@@ -127,7 +127,7 @@ impl<
         self.engine.listen(now)
     }
 
-    /// Closes the AVRCP channels.
+    /// Closes the AVRCP channels, also when they are still opening.
     pub fn disconnect(&mut self, now: Instant) -> Result<(), Error> {
         self.engine.disconnect(now)
     }

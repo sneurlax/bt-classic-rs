@@ -295,7 +295,8 @@ The core still allows one SDP client per link. When two profiles start
 discovery on the same link, the first connect wins and the second returns
 `WouldBlock`; `PendingSdp` keeps each deferred operation with its owner,
 deduplicates connects, disconnects, and continuations per owner, and retries
-in order after the first transaction closes its channel. The shared
+in order after the first transaction closes its channel. A disconnect drops the
+connect its owner still has waiting. The shared
 `SdpProbe`/`Discovery` state machines also ignore events for handles outside
 their active transaction, so broadcast or legacy fan-out does not cross-talk
 into an idle profile.

@@ -117,8 +117,8 @@ impl L2capAction<'_> {
     /// `owner`. Accept and reject may claim a channel that has no owner yet;
     /// send and disconnect require the channel to belong to `owner`. SDP
     /// actions stamp the SDP client and its L2CAP channel with `owner`, and
-    /// search, continue, and disconnect require the transaction to belong to
-    /// `owner`.
+    /// search and continue require the transaction to belong to `owner`. A
+    /// disconnect does nothing when the client belongs to another facade.
     pub fn apply_for<S: HostOps>(
         self,
         owner: OwnerId,

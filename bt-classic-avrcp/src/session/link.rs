@@ -31,6 +31,7 @@ impl<
         reason: Status,
     ) -> Result<(), Error> {
         self.discovery.link_down(handle);
+        self.requests.retain(|(link, _)| *link != handle);
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
@@ -193,6 +194,9 @@ impl<
             return Ok(());
         }
 
+        if direction == ChannelDirection::Outbound {
+            self.take_request(handle, psm);
+        }
         if self.handle.is_some() && self.handle != Some(handle) {
             return Ok(());
         }
@@ -336,7 +340,12 @@ impl<
             {
                 return self.on_discovery_failed(error.into());
             }
-            if direction == ChannelDirection::Outbound && self.handle == Some(handle) {
+            // A later request for the same channel may still succeed.
+            if direction == ChannelDirection::Outbound
+                && self.take_request(handle, psm)
+                && !self.requests.contains(&(handle, psm))
+                && self.handle == Some(handle)
+            {
                 self.on_channel_refused(handle, psm, reason);
             }
         }

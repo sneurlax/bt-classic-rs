@@ -31,11 +31,14 @@ use bt_classic_core::{
     L2capChannelParams, L2capEvent, LinkEvent, SecurityRequirements, SecurityState, sdp::SDP_PSM,
     sdp::SdpProbe, sdp::SdpProbeOutcome,
 };
-use bt_core::collections::Deque;
+use bt_core::collections::{Deque, Vec};
 use bt_core::{BdAddr, ConnHandle, Instant, Status};
 
 /// Maximum number of queued control L2CAP operations.
 const MAX_ACTIONS: usize = 8;
+
+/// Maximum number of channel requests to remember until the peer answers.
+const MAX_REQUESTS: usize = MAX_ACTIONS;
 
 /// Maximum number of outstanding controller transactions.
 const MAX_TRANSACTIONS: usize = 8;
@@ -338,6 +341,8 @@ pub(crate) struct Engine<
     pending_browsing_psm: Option<u16>,
     peer_cover_art_psm: Option<u16>,
     now: Instant,
+    /// The link and the PSM of each channel request that has no answer yet.
+    requests: Vec<(ConnHandle, u16), MAX_REQUESTS>,
     handle: Option<ConnHandle>,
     addr: Option<BdAddr>,
     state: AvrcpState,
@@ -721,6 +726,32 @@ mod tests {
         assert!(engine.poll_action().is_none());
     }
 
+    /// The application disconnects and connects again before the peer answers the
+    /// first request. One of the two may still succeed.
+    #[test]
+    fn an_attempt_ends_with_the_last_refusal() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let mut engine: Engine<512, 512, 672, 512, 16> =
+            Engine::new(AvrcpRole::Controller, AvrcpConfig::default()).unwrap();
+        engine.connect_direct(now, handle).unwrap();
+        while engine.poll_action().is_some() {}
+        engine.disconnect(now).unwrap();
+        engine.connect_direct(now, handle).unwrap();
+
+        // The second request has not left yet.
+        engine.handle_core_event(now, &closed(CONTROL_PSM)).unwrap();
+        assert!(engine.poll_event().is_none());
+        assert_eq!(engine.state(), AvrcpState::Connecting);
+        while engine.poll_action().is_some() {}
+        engine.handle_core_event(now, &closed(CONTROL_PSM)).unwrap();
+        assert!(matches!(
+            engine.poll_event(),
+            Some(AvrcpEvent::Disconnected { .. })
+        ));
+        assert_eq!(engine.state(), AvrcpState::Idle);
+    }
+
     /// The close of the previous channel arrives while the next one is opening.
     #[test]
     fn a_reconnect_does_not_mistake_the_previous_close_for_a_refusal() {
@@ -771,5 +802,22 @@ mod tests {
             .unwrap();
         assert!(engine.poll_event().is_none());
         assert_eq!(engine.state(), AvrcpState::BrowsingConnecting);
+    }
+
+    #[test]
+    fn a_full_request_table_fails_connect_without_mutating_state() {
+        let now = Instant::ZERO;
+        let handle = ConnHandle::new(0x0001).unwrap();
+        let mut engine: Engine<512, 512, 672, 512, 16> =
+            Engine::new(AvrcpRole::Controller, AvrcpConfig::default()).unwrap();
+        for _ in 0..MAX_REQUESTS {
+            engine.connect_direct(now, handle).unwrap();
+            while engine.poll_action().is_some() {}
+            engine.disconnect(now).unwrap();
+        }
+        assert_eq!(engine.state(), AvrcpState::Idle);
+        assert_eq!(engine.connect_direct(now, handle), Err(Error::NoResources));
+        assert_eq!(engine.state(), AvrcpState::Idle);
+        assert!(engine.poll_action().is_none());
     }
 }

@@ -12,8 +12,8 @@ impl<
 > Engine<CONTROL_MESSAGE, BROWSING_MESSAGE, PACKET, METADATA, EVENTS, BROWSING_PACKET>
 {
     pub(super) fn begin_discovery(&mut self, handle: ConnHandle) -> Result<(), Error> {
-        self.state = AvrcpState::Discovering;
         self.discovery.start(handle)?;
+        self.state = AvrcpState::Discovering;
         Ok(())
     }
 
@@ -23,12 +23,12 @@ impl<
         psm: u16,
         browsing_psm: Option<u16>,
     ) -> Result<(), Error> {
-        self.state = AvrcpState::Connecting;
         self.push_action(ControlAction::Connect {
             handle,
             psm,
             params: self.config.control_params,
         })?;
+        self.state = AvrcpState::Connecting;
         if let Some(browsing_psm) = browsing_psm {
             self.pending_browsing_psm = Some(browsing_psm);
         }
@@ -44,12 +44,13 @@ impl<
                 "basic"
             });
         });
-        self.state = AvrcpState::BrowsingConnecting;
         self.push_action(ControlAction::Connect {
             handle,
             psm,
             params: self.config.browsing_params,
-        })
+        })?;
+        self.state = AvrcpState::BrowsingConnecting;
+        Ok(())
     }
 
     pub(super) fn require_controller_connected(&self) -> Result<(), Error> {
@@ -95,10 +96,27 @@ impl<
         self.peer_cover_art_psm = None;
     }
 
+    /// Returns whether a request for this channel had no answer until now.
+    pub(super) fn take_request(&mut self, handle: ConnHandle, psm: u16) -> bool {
+        let request = (handle, psm);
+        let Some(index) = self.requests.iter().position(|other| *other == request) else {
+            return false;
+        };
+        let _ = self.requests.remove(index);
+        true
+    }
+
     pub(super) fn push_action(&mut self, action: ControlAction) -> Result<(), Error> {
+        if matches!(action, ControlAction::Connect { .. }) && self.requests.is_full() {
+            return Err(Error::NoResources);
+        }
         self.actions
             .push_back(action)
-            .map_err(|_| Error::NoResources)
+            .map_err(|_| Error::NoResources)?;
+        if let ControlAction::Connect { handle, psm, .. } = action {
+            let _ = self.requests.push((handle, psm));
+        }
+        Ok(())
     }
 
     pub(super) fn begin_transaction(&mut self, kind: PendingKind) -> Result<u8, Error> {

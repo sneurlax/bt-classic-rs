@@ -14,9 +14,9 @@ use bt_classic_avrcp::{
     },
 };
 use bt_classic_core::{
-    ChannelId, ChannelState, DEFAULT_MTU, ErtmParams, Event, HostConfig, L2capAction,
-    L2capChannelParams, L2capMode, L2capModeMask, PsmPolicy, SdpConfig, SegmentedParams,
-    ServiceRecord, ServiceSet, sdp::SDP_PSM, sdp_services_from_records,
+    ChannelId, ChannelState, ConnectionResult, DEFAULT_MTU, ErtmParams, Event, HostConfig,
+    L2capAction, L2capChannelParams, L2capMode, L2capModeMask, PsmPolicy, SdpConfig,
+    SegmentedParams, ServiceRecord, ServiceSet, sdp::SDP_PSM, sdp_services_from_records,
 };
 use bt_classic_obex::{ImageProperties, ResponseCode, bip_imaging_responder_record};
 use bt_classic_tests::support::avrcp::{Seen, seen, seen_cover_art};
@@ -1033,6 +1033,77 @@ fn a_controller_reports_a_peer_that_refuses_its_channels() {
         "{events:?}"
     );
     assert_eq!(controller.state(), AvrcpState::Idle);
+}
+
+/// The application disconnects and connects again while the first control channel
+/// is opening. The peer counts that channel and refuses the second one, as Zephyr
+/// does.
+#[test]
+fn a_refused_second_channel_does_not_end_the_new_attempt() {
+    const CONFIGURE_REQUEST: u8 = 0x04;
+    let mut pair = Pair::with_configs(1024, HostConfig::default(), HostConfig::default());
+    let (now, handle) = (pair.now, pair.handle);
+    for psm in [CONTROL_PSM, BROWSING_PSM] {
+        let psm = bt_classic_core::Psm::new(psm).unwrap();
+        pair.b.register_psm(psm, PsmPolicy::manual(672)).unwrap();
+    }
+    let mut controller: AvrcpController = AvrcpController::new(AvrcpConfig::default()).unwrap();
+    controller.connect_direct(now, handle).unwrap();
+
+    let mut pending = PendingL2cap::default();
+    let (mut asked, mut late, mut events) = (Vec::new(), Vec::new(), Vec::new());
+    for pass in 0..32 {
+        pending.retry(&mut pair.a, now).unwrap();
+        while let Some(action) = controller.poll_action() {
+            shared_avrcp::apply_action(&mut pair.a, now, action, &mut pending).unwrap();
+        }
+        if pass == 0 {
+            controller.disconnect(now).unwrap();
+            controller.connect_direct(now, handle).unwrap();
+        }
+
+        while let Some(packet) = pair.poll_pdu(true) {
+            pair.deliver(true, packet);
+        }
+        while let Some(event) = pair.b.poll_event() {
+            let Event::L2capChannelRequest { cid, psm, .. } = event else {
+                continue;
+            };
+            if asked.contains(&psm) {
+                let result = ConnectionResult::NoResourcesAvailable;
+                pair.b.l2cap_reject(cid, result).unwrap();
+            } else {
+                let params = L2capChannelParams::basic(DEFAULT_MTU);
+                pair.b.l2cap_accept_with_params(cid, params).unwrap();
+            }
+            asked.push(psm);
+        }
+        // The peer takes a few passes to configure the first channel.
+        while let Some(packet) = pair.poll_pdu(false) {
+            if pass < 4 && packet.2[2..5] == [1, 0, CONFIGURE_REQUEST] {
+                late.push(packet);
+            } else {
+                pair.deliver(false, packet);
+            }
+        }
+        if pass == 4 {
+            for packet in late.drain(..) {
+                pair.deliver(false, packet);
+            }
+        }
+
+        while let Some(event) = pair.a.poll_event() {
+            controller.handle_core_event(now, &event).unwrap();
+        }
+        while let Some(event) = controller.poll_event() {
+            events.push(seen(event));
+        }
+    }
+    assert_eq!(asked, [CONTROL_PSM, CONTROL_PSM, BROWSING_PSM]);
+    assert!(
+        matches!(events[..], [Seen::Connected, Seen::BrowsingConnected]),
+        "{events:?}"
+    );
 }
 
 /// The answer to the search is slow, and the application asks for a direct

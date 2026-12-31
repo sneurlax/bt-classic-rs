@@ -63,8 +63,15 @@ return the one-element array form. Each record builder accepts an optional
   fails (configurable).
 - A controller reports a refused control channel as `Disconnected`. When only the
   browsing channel is refused, it reports `BrowsingDisconnected` and stays
-  connected. It asks for one channel of each kind at a time, so `connect` and
-  `connect_direct` return `UnexpectedState` while an attempt is running.
+  connected. An attempt asks for one channel of each kind, so `connect` and
+  `connect_direct` return `UnexpectedState` while it is running.
+- An application can call `disconnect` and connect again while the control channel
+  is still opening. The device then gets a second request. Zephyr refuses it and
+  keeps the first channel, which the controller uses. BlueZ closes both, so the
+  controller reports `Disconnected` and the application has to connect once more.
+  If a connect fails locally in the host without an `L2capChannelClosed` event
+  (for example on a full channel table or an unknown handle), that request stays
+  counted until the link disconnects.
 
 ## Cover art
 

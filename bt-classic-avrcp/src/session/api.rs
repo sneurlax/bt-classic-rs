@@ -41,6 +41,7 @@ impl<
             pending_browsing_psm: None,
             peer_cover_art_psm: None,
             now: Instant::ZERO,
+            requests: Vec::new(),
             handle: None,
             addr: None,
             state: AvrcpState::Idle,

@@ -49,6 +49,13 @@ depends on the profile crate.
   address. Media or signaling channel loss clears the stream state and returns
   the facade to its resting state, from which a `connect` may follow at once; an
   ACL disconnect emits `Disconnected` once.
+- The first peer that opens AVDTP signaling is the one a facade serves. It
+  replaces a tracked link without signaling, such as the link of a phone that
+  only makes calls. Other peers are refused until the signaling channel closes,
+  and while a `connect(addr)` is under way. Each peer has to meet the security
+  requirements with its own link, and a peer that does not is refused without
+  keeping others out. `SecurityRequired` carries the handle of the peer that asks,
+  which need not be the tracked link.
 - The side that opened the signaling channel sets the stream up, also the next
   one after a `close()`. A `connect` on the other side leaves that to the peer for
   two seconds and then searches for an endpoint itself. It does not start at once,

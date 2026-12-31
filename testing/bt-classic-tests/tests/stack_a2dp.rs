@@ -5,7 +5,7 @@ mod support;
 use bt_classic_a2dp::{A2dpEvent, A2dpSink, A2dpSource, SinkConfig, SourceConfig, rtp, sdp};
 use bt_classic_core::{
     AttributeRange, ChannelDirection, ChannelId, Event, HostConfig, L2capAction, L2capMode,
-    sdp_services,
+    OwnerId, SecurityRequirements, sdp_services,
 };
 use bt_classic_sbc::{BitpoolPolicy, Capabilities, Encoder, MAX_FRAME_LEN, Preferences};
 use bt_classic_tests::support::{
@@ -1665,6 +1665,164 @@ fn source_reconnects_after_a_disconnect_on_the_same_link() {
     harness.wait_for_streaming();
 }
 
+/// The idle link of a device that uses no audio, for example a keyboard.
+fn idle_link() -> (ConnHandle, BdAddr) {
+    (ConnHandle::new(0x0002).unwrap(), BdAddr::new([0x77; 6]))
+}
+
+fn connected((handle, addr): (ConnHandle, BdAddr)) -> Event<'static> {
+    Event::Connected {
+        handle,
+        addr,
+        role: Role::Central,
+        encryption: Default::default(),
+    }
+}
+
+fn disconnected((handle, addr): (ConnHandle, BdAddr)) -> Event<'static> {
+    Event::Disconnected {
+        handle,
+        addr,
+        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
+    }
+}
+
+#[test]
+fn sink_plays_beside_an_idle_link_that_came_first() {
+    let mut harness = Harness::new();
+    let now = harness.pair.now;
+    let source = (harness.pair.handle, support::stack::PEER_A);
+    for event in [
+        disconnected(source),
+        connected(idle_link()),
+        connected(source),
+    ] {
+        harness.sink.handle_core_event(now, &event).unwrap();
+    }
+
+    harness.source.connect(now, support::stack::PEER_B).unwrap();
+    harness.wait_for_streaming();
+    stream_pcm_and_validate(&mut harness);
+
+    harness
+        .sink
+        .handle_core_event(harness.pair.now, &disconnected(idle_link()))
+        .unwrap();
+    assert_eq!(harness.sink.state(), bt_classic_a2dp::SinkState::Streaming);
+}
+
+#[test]
+fn source_streams_on_when_an_idle_link_that_came_first_ends() {
+    let mut harness = Harness::new();
+    let now = harness.pair.now;
+    let sink = (harness.pair.handle, support::stack::PEER_B);
+    for event in [disconnected(sink), connected(idle_link()), connected(sink)] {
+        harness.source.handle_core_event(now, &event).unwrap();
+    }
+
+    harness.sink.connect(now, support::stack::PEER_A).unwrap();
+    harness.wait_for_streaming();
+    assert!(harness.source_events.iter().any(
+        |event| matches!(event, A2dpEvent::Streaming { handle } if *handle == harness.pair.handle)
+    ));
+
+    harness
+        .source
+        .handle_core_event(harness.pair.now, &disconnected(idle_link()))
+        .unwrap();
+    stream_pcm_and_validate(&mut harness);
+}
+
+#[test]
+fn a_peer_beside_an_idle_link_is_asked_for_security() {
+    let avdtp = bt_classic_a2dp::avdtp::SessionConfig {
+        security: SecurityRequirements::encrypted(),
+        ..Default::default()
+    };
+    for by_sink in [false, true] {
+        let (mut source_config, mut sink_config) = (SourceConfig::default(), SinkConfig::default());
+        if by_sink {
+            sink_config.avdtp = avdtp;
+        } else {
+            source_config.avdtp = avdtp;
+        }
+        let mut harness = Harness::with_configs(source_config, sink_config);
+        let (now, handle) = (harness.pair.now, harness.pair.handle);
+        let owner = OwnerId::UNOWNED;
+        if by_sink {
+            let link = (handle, support::stack::PEER_A);
+            let (sink, host) = (&mut harness.sink, &mut harness.pair.b);
+            sink.register_psms(host, owner).unwrap();
+            for event in [disconnected(link), connected(idle_link()), connected(link)] {
+                sink.handle_core_event(now, &event).unwrap();
+            }
+            harness.source.connect(now, support::stack::PEER_B).unwrap();
+        } else {
+            let link = (handle, support::stack::PEER_B);
+            let (source, host) = (&mut harness.source, &mut harness.pair.a);
+            source.register_psms(host, owner).unwrap();
+            for event in [disconnected(link), connected(idle_link()), connected(link)] {
+                source.handle_core_event(now, &event).unwrap();
+            }
+            harness.sink.connect(now, support::stack::PEER_A).unwrap();
+        }
+        harness.drive();
+        let events = if by_sink {
+            &harness.sink_events
+        } else {
+            &harness.source_events
+        };
+        assert!(
+            events.iter().any(
+                |event| matches!(event, A2dpEvent::SecurityRequired { handle: asked, .. } if *asked == handle)
+            ),
+            "by sink: {by_sink}, events {events:?}"
+        );
+    }
+}
+
+#[test]
+fn a_connect_keeps_the_channel_that_the_peer_has_just_opened() {
+    let (source_addr, sink_addr) = (support::stack::PEER_A, support::stack::PEER_B);
+    for passes in 0..8 {
+        for by_sink in [false, true] {
+            let mut harness = Harness::new();
+            let (now, handle) = (harness.pair.now, harness.pair.handle);
+            if by_sink {
+                harness.sink.disconnect(now).unwrap();
+                let source = &mut harness.source;
+                source.connect_direct(now, handle, sink_addr).unwrap();
+            } else {
+                harness.source.disconnect(now).unwrap();
+                let sink = &mut harness.sink;
+                sink.connect_direct(now, handle, source_addr).unwrap();
+            }
+            for _ in 0..passes {
+                harness.pass();
+            }
+            let now = harness.pair.now;
+            // The stream may run already, and there is nothing to connect then.
+            if by_sink && harness.sink.state() == bt_classic_a2dp::SinkState::Idle {
+                harness.sink.connect(now, source_addr).unwrap();
+            } else if !by_sink && harness.source.state() == bt_classic_a2dp::SourceState::Idle {
+                harness.source.connect(now, sink_addr).unwrap();
+            }
+            harness.wait_for_streaming();
+            let events = if by_sink {
+                &harness.source_events
+            } else {
+                &harness.sink_events
+            };
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, A2dpEvent::SignalingClosed { .. })),
+                "by sink: {by_sink}, after {passes} passes, the peer saw {events:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn either_side_connects_again_after_a_closed_stream() {
     let (source_addr, sink_addr) = (support::stack::PEER_A, support::stack::PEER_B);
@@ -1763,26 +1921,9 @@ fn either_side_connects_again_as_soon_as_the_media_channel_is_lost() {
     }
 }
 
-fn connected((handle, addr): (ConnHandle, BdAddr)) -> Event<'static> {
-    Event::Connected {
-        handle,
-        addr,
-        role: Role::Central,
-        encryption: Default::default(),
-    }
-}
-
-fn disconnected((handle, addr): (ConnHandle, BdAddr)) -> Event<'static> {
-    Event::Disconnected {
-        handle,
-        addr,
-        reason: Status::REMOTE_USER_TERMINATED_CONNECTION,
-    }
-}
-
 #[test]
 fn a_connect_that_waits_for_its_link_outlives_another_link() {
-    let other = (ConnHandle::new(0x0002).unwrap(), BdAddr::new([0x77; 6]));
+    let other = idle_link();
     for by_sink in [false, true] {
         let mut harness = Harness::new();
         let now = harness.pair.now;

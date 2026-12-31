@@ -99,6 +99,11 @@ impl Session {
         self.remote_seps.iter().find(|sep| sep.seid == seid)
     }
 
+    /// Returns the ACL link the session serves.
+    pub(crate) const fn handle(&self) -> Option<ConnHandle> {
+        self.handle
+    }
+
     /// Returns the signaling channel, once configured.
     pub const fn signaling_cid(&self) -> Option<ChannelId> {
         self.signaling
@@ -255,19 +260,7 @@ impl Session {
             }
             return Err(Error::UnexpectedState);
         }
-        if self.handle.is_none() {
-            // Bind the ACL link before checking security so state reported for
-            // a different link cannot satisfy this session's requirements.
-            self.handle = Some(handle);
-            if self
-                .security_handle
-                .is_some_and(|current| current != handle)
-            {
-                self.security = SecurityState::NONE;
-                self.security_handle = None;
-            }
-        }
-        if !self.security_ok() {
+        if !self.security_ok_for(handle) {
             warn!(
                 "avdtp",
                 "signaling connect blocked by security",
@@ -290,6 +283,16 @@ impl Session {
         {
             self.pending_outbound.pop_back();
             return Err(error);
+        }
+        if self.handle.is_none() {
+            self.handle = Some(handle);
+            if self
+                .security_handle
+                .is_some_and(|current| current != handle)
+            {
+                self.security = SecurityState::NONE;
+                self.security_handle = None;
+            }
         }
         self.signaling_connecting = true;
         Ok(true)
